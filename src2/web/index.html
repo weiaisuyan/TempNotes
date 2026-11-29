@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>随记</title>
-<link rel="stylesheet" href="style.css?v=2841">
+<link rel="stylesheet" href="style.css?v=2846c">
 </head>
 <body>
 
@@ -30,6 +30,7 @@
       <button id="batchAll">全选</button>
       <button id="batchClean" title="把「已完成」里的全部移入回收站">清理</button>
       <span class="spacer"></span>
+      <button id="batchPri">优先级</button>
       <button id="batchTodo">设待办</button>
       <button id="batchDone">设已办</button>
       <button id="batchDel" class="danger">删除</button>
@@ -69,6 +70,8 @@
 
   <div class="hint" id="hint"></div>
   <div class="colorpop" id="colorpop"></div>
+  <!-- 批量设优先级的菜单（和单条改色同一个外观，位置跟着「优先级」按钮走） -->
+  <div class="colorpop" id="pripop"></div>
 
   <div class="panel" id="settings">
     <div class="box">
@@ -160,7 +163,7 @@
     </div>
   </div>
 
-  <script src="Sortable.min.js?v=2841"></script>
-  <script src="app.js?v=2841"></script>
+  <script src="Sortable.min.js?v=2846"></script>
+  <script src="app.js?v=2846"></script>
 </body>
 </html>

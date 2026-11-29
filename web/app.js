@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-11-19-2844";
+var APPJS_VER = "2026-11-29-2846";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -22,6 +22,7 @@ var APPJS_VER = "2026-11-19-2844";
   var searchBar = document.getElementById("searchbar");
   var batchBar = document.getElementById("batchbar");
   var colorPop = document.getElementById("colorpop");
+  var priPop = document.getElementById("pripop");
   var settingsPanel = document.getElementById("settings");
   var trashPanel = document.getElementById("trashpanel");
   var trashList = document.getElementById("trashlist");
@@ -3474,6 +3475,57 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     syncHotzones();
   });
 
+  /* ---------- 批量设优先级（v2846） ---------- */
+  function closePriPop() {
+    if (!priPop) return;
+    priPop.classList.remove("on");
+    syncHotzones();
+  }
+  function openPriPop(btn) {
+    if (!Object.keys(batchSel).length) { showHint("先选几条"); return; }
+    var html = '<div class="cp-g">';
+    for (var i = 0; i < NOTE_COLORS.length; i++) {
+      var c = NOTE_COLORS[i], nm = (labels[i] || "").trim();
+      html += '<div class="cp-it" data-c="' + c + '">' +
+              '<b style="background:' + c + '"></b>' +
+              (nm ? '<span>' + esc(nm) + '</span>' : '<span class="e">—</span>') +
+              '</div>';
+    }
+    html += '</div><div class="cp-clr" data-c="">清除选中项的优先级</div>';
+    priPop.innerHTML = html;
+    priPop.classList.add("on");
+    // 先显示再量尺寸，跟单条色板同一套夹边逻辑（别让菜单被窗口下沿切掉）
+    var pw = priPop.offsetWidth, ph = priPop.offsetHeight;
+    var r = btn.getBoundingClientRect();
+    priPop.style.left = Math.max(8, Math.min(window.innerWidth - pw - 10, r.left)) + "px";
+    priPop.style.top = Math.max(8, Math.min(window.innerHeight - ph - 10, r.bottom + 8)) + "px";
+    priPop.querySelectorAll("[data-c]").forEach(function (el) {
+      el.onclick = function () {
+        var nc = el.getAttribute("data-c") || "";
+        var ids = Object.keys(batchSel);
+        if (!ids.length) { showHint("先选几条"); return; }
+        // 本地先改：点完立刻看到颜色，C# 随后还会推一次全量校准
+        for (var k = 0; k < ids.length; k++) { var n = find(ids[k]); if (n) n.color = nc; }
+        send("batch|pri|" + nc + "|" + ids.join(","));
+        closePriPop();
+        var lname = labelOf(nc);
+        showHint(nc ? ("已设为" + (lname ? "「" + lname + "」" : "优先级")) : "已清除优先级");
+        enterBatch(false);
+        batchSel = {}; render();
+      };
+    });
+    syncHotzones();
+  }
+  document.addEventListener("mousedown", function (e) {
+    if (!priPop || !priPop.classList.contains("on")) return;
+    if (e.target.closest(".colorpop")) return;   // 菜单自己的点击
+    if (e.target.closest("#batchPri")) return;   // 按钮自己 toggle，别在这里先关
+    closePriPop();
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && priPop && priPop.classList.contains("on")) closePriPop();
+  }, true);
+
   /* ---------- 批量 ---------- */
   function toggleBatchSel(id) {
     if (batchSel[id]) delete batchSel[id]; else batchSel[id] = 1;
@@ -3488,6 +3540,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     batchMode = flag;
     document.body.classList.toggle("batch", flag);
     batchBar.classList.toggle("on", flag);
+    if (priPop) priPop.classList.remove("on");   // 进出批量都收起优先级菜单
     if (!flag) batchSel = {};
     // 批量模式下把附件热区整体撤掉：热区是原生窗，会把点击吃掉（变成打开文件），
     // 撤掉以后整卡任意位置（缩略图、删除角标、正文）都只做「选中」。
@@ -3515,7 +3568,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var off = !!batchMode ||
       (settingsPanel && settingsPanel.classList.contains("on")) ||
       (trashPanel && trashPanel.classList.contains("on")) ||
-      (colorPop && colorPop.classList.contains("on"));
+      (colorPop && colorPop.classList.contains("on")) ||
+      (priPop && priPop.classList.contains("on"));
     try { send("hotzones|" + (off ? 1 : 0)); } catch (e) { }
   }
 
@@ -3634,6 +3688,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   }
 
   /* ---------- 按钮 ---------- */
+  on("batchPri", function () {
+    if (priPop && priPop.classList.contains("on")) { closePriPop(); return; }
+    openPriPop(this);
+  });
   on("batchTodo", function () { doBatch("todo"); });
   on("batchDone", function () { doBatch("done"); });
   on("batchDel", function () { doBatch("delete"); });

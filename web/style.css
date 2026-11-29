@@ -878,8 +878,8 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
 .batchbar{
   /* 批量编辑时顶掉输入框：同一位置、同一条基线，列表不会跳 */
   position:absolute;left:8px;right:8px;top:6px;height:48px;
-  display:flex;align-items:center;gap:8px;
-  min-height:48px;padding:6px 12px;border-radius:10px;
+  display:flex;align-items:center;gap:4px;
+  min-height:48px;padding:6px 8px;border-radius:10px;
   background:color-mix(in srgb,var(--card) 62%,transparent);
   border:1px solid var(--line);
   opacity:0;visibility:hidden;pointer-events:none;
@@ -887,15 +887,19 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
   transition:opacity .16s ease,
              transform .24s cubic-bezier(.22,1,.36,1),
              visibility .24s;
+  /* 7 个按钮在窄窗口里不能靠压缩换行解决：宁可让整条横向滑动 */
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
 }
+.batchbar::-webkit-scrollbar{display:none}
 .batchbar.on{
   opacity:1;visibility:visible;pointer-events:auto;transform:none;
 }
 .batchbar .spacer{flex:1 1 auto}
 .batchbar button{
   background:color-mix(in srgb,#fff 7%,transparent);border:none;
-  color:var(--text);font:inherit;font-size:12px;
-  padding:6px 11px;border-radius:8px;cursor:pointer;
+  color:var(--text);font:inherit;font-size:11.5px;
+  padding:6px 6px;border-radius:8px;cursor:pointer;
+  white-space:nowrap;flex:0 0 auto;
   opacity:0;transform:translateY(5px);
   transition:background .15s, opacity .18s ease,
              transform .26s cubic-bezier(.22,1,.36,1);
@@ -907,8 +911,15 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
 .batchbar.on button:nth-of-type(3){transition-delay:0s,.08s,.08s}
 .batchbar.on button:nth-of-type(4){transition-delay:0s,.11s,.11s}
 .batchbar.on button:nth-of-type(5){transition-delay:0s,.14s,.14s}
+.batchbar.on button:nth-of-type(6){transition-delay:0s,.17s,.17s}
+.batchbar.on button:nth-of-type(7){transition-delay:0s,.20s,.20s}
 .batchbar button:hover{background:color-mix(in srgb,#fff 13%,transparent)}
 .batchbar button.danger:hover{background:color-mix(in srgb,#e0796f 22%,transparent)}
+/* 最窄窗口（352 DIP）必须 7 个按钮全进容器：再收一档字号与内边距 */
+@media (max-width:380px){
+  .batchbar{gap:3px}
+  .batchbar button{font-size:11px;padding:6px 5px}
+}
 
 .panel{
   position:fixed;inset:0;z-index:200000;display:none;   /* 必须高于输入区的 100001，否则输入框会浮在弹窗上 */
@@ -981,6 +992,9 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
   gap:8px;
 }
 .colorpop.on{display:grid}
+/* 批量「优先级」菜单：锚在批量条下方，必须盖过输入区（.composer-area z-index:100001），
+   但仍低于设置/回收站面板（200000）。 */
+#pripop{z-index:100002}
 .colorpop i{
   width:26px;height:26px;border-radius:50%;cursor:pointer;
   border:2px solid transparent;transition:transform .12s;

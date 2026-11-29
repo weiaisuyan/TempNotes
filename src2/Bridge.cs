@@ -339,7 +339,9 @@ namespace TempNotes2
 
                     case "batch":                        // batch|op|id1,id2,…   op = done|todo|delete|clean
                         // clean 不需要 id：把「已完成」里的全部移进回收站
-                        if (p.Length > 1) BatchOp(p[1], p.Length > 2 ? p[2] : "");
+                        // batch|pri|<#RRGGBB 或空>|id1,id2…  —— 批量设优先级（一次改完、一次存盘）
+                        if (p.Length > 3 && p[1] == "pri") BatchColor(p[2], p[3]);
+                        else if (p.Length > 1) BatchOp(p[1], p.Length > 2 ? p[2] : "");
                         break;
 
                     case "pick":
@@ -1060,6 +1062,28 @@ namespace TempNotes2
             // 只有真的改了才落盘：一次全量存盘，而不是每条一次
             if (changed > 0) _store.Save();
             PushAll();
+        }
+
+        /// <summary>
+        /// 批量设优先级：逐条只改字段（SetColorQuiet），最后统一 Save 一次。
+        /// 不要在这里用 Store.Touch —— 它内部就会 Save，100 条等于 100 次全量存盘。
+        /// </summary>
+        private void BatchColor(string color, string idsCsv)
+        {
+            color = color ?? "";
+            var ids = idsCsv.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+            int changed = 0;
+            foreach (var id in ids)
+            {
+                var n = Find(id);
+                if (n == null) continue;
+                if (string.Equals(n.Color ?? "", color, StringComparison.OrdinalIgnoreCase)) continue;
+                _store.SetColorQuiet(n, color);
+                changed++;
+            }
+            if (changed > 0) _store.Save();
+            PushAll();
+            _log("批量设优先级 " + (color.Length == 0 ? "清除" : color) + " n=" + changed);
         }
 
         private void PurgeAllTrash()

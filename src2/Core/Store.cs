@@ -1391,6 +1391,17 @@ namespace TempNotes
         }
 
         /// <summary>
+        /// 批量改优先级：只改字段，不落盘，由调用方最后统一 Save 一次（同 SetStatusQuiet）。
+        /// 逐条 Touch 会 N 次全量存盘，100 条实测 4 秒级卡顿。
+        /// </summary>
+        public void SetColorQuiet(Note n, string color)
+        {
+            if (n == null) return;
+            n.Color = color ?? "";
+            n.UpdatedAt = Note.NowMs();
+        }
+
+        /// <summary>
         /// 永久删除一条笔记：写墓碑（别的机器同步到之后也会删掉，不会再"复活"）、
         /// 删掉这条自己的笔记文件、回收纳管的附件实体。
         /// </summary>

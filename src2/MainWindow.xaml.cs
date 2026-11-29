@@ -1043,7 +1043,7 @@ namespace TempNotes2
                 Store.LogSink = log;
                 EnsureCaptionStyle();   // SourceInitialized 时日志还没接上，这里再补一次并留下记录
                 InstallMessageLog();    // 只在带 --msglog 时生效
-                log("版本 2845 两端数据不一致的根因修复：拉取后不再回写同一份（去写放大）/ 运行期也清冲突副本 / 内容不同的副本按 updated 归一（旧的留档进 notes\\_conflicts）");
+                log("版本 2846 批量编辑新增「优先级」：选中多条一次设成同一优先级（一次改完/一次存盘/一次推送）");
                 ApplyMinWindowSize();   // 必须在第一次布局之后（Loaded 里）算，DesiredSize 才有效
             _store = new Store();
                 _store.Load();
