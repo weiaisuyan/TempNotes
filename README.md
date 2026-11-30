@@ -76,6 +76,13 @@ settings.json       配色、置顶、开机自启等
 
 ## 版本记录
 
+- **v2847**（2026-11-30）**文件类附件缺图标自愈**。现象：在笔记本新建一条只带文件的待办，同步到台式机后卡片停在通用文档图标，重启才正确。
+  根因：`PushAll()` 生成 DTO 那一刻文件实体还没同步下来，`FileIconUrl()` 因 `File.Exists(stored)==false` 返回空；`kind=file` 的卡片既没有 `data-needthumb` 也没有 `onerror`，此后没有任何重试入口。
+  ① C# 新增 `iconneed|<attId,attId…>`：逐条 `SendFileIcon()`，取到图标就 `setAttIcon(id,url?v=ticks)` 只补那一格，取不到就 `iconFail(id)`；两种都写日志。
+  ② 前端 `attHtml()` 给缺图标的文件卡加 `data-needicon`；`askMissingThumbs()` 末尾（3 秒节流、每格每轮最多问一次）发 `iconneed`；`iconFail` 清掉已问标记，窗口 `focus` 时延迟 350ms 重试；`setAttIcon` 把占位框换成 `<img class="sysico">` 并 `has-thumb`，**不重排列表、不碰 `UpdatedAt`**。
+  ③ 版本号三处 2847（`APPJS_VER`、`app.js?v=2847`、启动 banner）。
+  验证：沙盒 harness 4 条断言全过（实体未到→`iconFail`；实体到了→`setAttIcon` 且生成 `ico_v3_<id>.png`；未知 id 不抛异常）；台式机真实窗口该条笔记已显示 md 图标，笔记本日志 `版本 2847`。
+
 - **v2846**（2026-11-29）**批量编辑新增「优先级」**。批量条在「设待办」左边多一个「优先级」按钮，点开是 10 色菜单（末行「清除选中项的优先级」），勾选多条后一次设成同一颜色。
   ① C# 新增 `batch|pri|<#RRGGBB 或空>|<ids>`：`BatchColor()` 逐条 `SetColorQuiet()`（只改字段、不落盘、不 `Touch`），最后统一 `Save()` 一次 + `PushAll()` 一次；同色的条目直接跳过，不改 `UpdatedAt`。
   ② 前端复用 `.colorpop` 的结构做 `#pripop`（`z-index:100002`），锚在按钮下方；外点 / Esc / 进出批量都收起；`APPJS_VER=2026-11-29-2846`。

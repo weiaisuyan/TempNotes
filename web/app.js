@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-11-29-2846";
+var APPJS_VER = "2026-11-30-2847";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -1714,7 +1714,10 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     else if (a.kind === "image") inner = '<span class="ico">' + SVG_IMAGE + '</span>';
     else inner = '<span class="ico">' + SVG_DOC + '</span>';
 
-    return '<div class="att"' + (a.kind === "image" || a.kind === "video" ? ' data-needthumb="1"' : '') +
+    var needAttr = (a.kind === "image" || a.kind === "video")
+      ? ' data-needthumb="1"'
+      : (!a.fileIcon ? ' data-needicon="1"' : '');
+    return '<div class="att"' + needAttr +
            ' data-att="' + esc(a.id) + '" data-kind="' + esc(a.kind || "file") + '" title="' + esc(a.name) + '">' +
            '<div class="thumbbox">' + inner + '</div>' +
            attNameHtml(a.name) +
@@ -1750,7 +1753,33 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       if (id) ids.push(id);
     });
     askThumb(ids);
+    askMissingIcons();
   }
+
+  /* 文件类附件的系统图标自愈：DTO 生成那一刻附件实体还没同步到本机，fileIcon 就是空，
+     卡片会一直停在通用文档图标。这里按「每次运行每格最多问一次 + 3 秒节流」向 C# 要，
+     C# 只补这一格（setAttIcon），不重排列表；没取到（iconFail）就清标记，下次窗口聚焦再试。 */
+  var _iconAsked = {};
+  var _iconAskAt = 0;
+  function askMissingIcons() {
+    if (!listEl) return;
+    var now = Date.now();
+    if (now - _iconAskAt < 3000) return;
+    _iconAskAt = now;
+    var want = [];
+    listEl.querySelectorAll('.att[data-needicon="1"]').forEach(function (a) {
+      var id = a.getAttribute("data-att");
+      if (!id || _iconAsked[id]) return;
+      _iconAsked[id] = 1;
+      want.push(id);
+    });
+    if (want.length) { try { send("iconneed|" + want.join(",")); } catch (e) { } }
+  }
+
+  /* 从别的窗口切回来时补一轮：OneDrive 常常在程序启动之后才把 blob/缩略图落盘 */
+  window.addEventListener("focus", function () {
+    setTimeout(function () { try { askMissingThumbs(); } catch (e) { } }, 350);
+  });
 
   function reportOneAtt(el) {
     if (_sortDragging) return;
@@ -4095,6 +4124,25 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         reportAllAtts(true);
         return true;
       } catch (e) { return false; }
+    },
+    /* 文件类附件补系统图标：只换这一格的图，不动列表其它节点 */
+    setAttIcon: function (id, url) {
+      try {
+        var el = document.querySelector('.att[data-att="' + id + '"]');
+        if (!el || !url) return false;
+        var box = el.querySelector(".thumbbox");
+        if (!box) return false;
+        box.innerHTML = '<img class="sysico" draggable="false" src="' + url + '" alt="">';
+        el.removeAttribute("data-needicon");
+        el.classList.add("has-thumb");
+        delete _iconAsked[id];
+        reportAllAtts(true);
+        return true;
+      } catch (e) { return false; }
+    },
+    /* C# 那边实体还没到 / 取图标失败：清标记，等下次窗口聚焦再问 */
+    iconFail: function (id) {
+      try { delete _iconAsked[id]; } catch (e) { }
     },
     /* 分片上传的终态（C# 回调） */
     upDone: function (token) { upFinish(token, true, ""); },

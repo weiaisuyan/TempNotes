@@ -1043,7 +1043,7 @@ namespace TempNotes2
                 Store.LogSink = log;
                 EnsureCaptionStyle();   // SourceInitialized 时日志还没接上，这里再补一次并留下记录
                 InstallMessageLog();    // 只在带 --msglog 时生效
-                log("版本 2846 批量编辑新增「优先级」：选中多条一次设成同一优先级（一次改完/一次存盘/一次推送）");
+                log("版本 2847 文件类附件缺图标自愈：窗口聚焦时定向补那一格（不重排列表，先开程序后同步也能补上）");
                 ApplyMinWindowSize();   // 必须在第一次布局之后（Loaded 里）算，DesiredSize 才有效
             _store = new Store();
                 _store.Load();

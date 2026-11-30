@@ -337,6 +337,17 @@ namespace TempNotes2
                         }
                         break;
 
+                    case "iconneed":
+                        // iconneed|attid1,attid2… —— 文件类附件缺系统图标时定向补一格。
+                        // 只回 setAttIcon 改那一格，不重排列表；实体还没同步到本机就回 iconFail，
+                        // 页面下次窗口聚焦会再问一次（这样「先开程序、文件后到」也能自愈）。
+                        if (p.Length > 1)
+                        {
+                            foreach (var iid in p[1].Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+                                SendFileIcon(iid.Trim());
+                        }
+                        break;
+
                     case "batch":                        // batch|op|id1,id2,…   op = done|todo|delete|clean
                         // clean 不需要 id：把「已完成」里的全部移进回收站
                         // batch|pri|<#RRGGBB 或空>|id1,id2…  —— 批量设优先级（一次改完、一次存盘）
@@ -2087,6 +2098,30 @@ namespace TempNotes2
             lock (_thumbLock) { _thumbQueued.Remove(attId); }
             QueueThumb(att);
             _log("补缩略图 " + (att.OrigName ?? "") + " 第" + (tries + 1) + "次");
+        }
+
+        private void SendFileIcon(string attId)
+        {
+            try
+            {
+                var a = FindAtt(attId);
+                if (a == null)
+                {
+                    _eval("window.api.iconFail&&window.api.iconFail('" + Js(attId) + "');");
+                    return;
+                }
+                string url = FileIconUrl(a);
+                if (string.IsNullOrEmpty(url))
+                {
+                    _eval("window.api.iconFail&&window.api.iconFail('" + Js(attId) + "');");
+                    _log("补文件图标失败 " + (a.OrigName ?? attId) + "（实体未到或取图标失败）");
+                    return;
+                }
+                string bust = url + (url.IndexOf('?') >= 0 ? "&" : "?") + "v=" + DateTime.UtcNow.Ticks;
+                _eval("window.api.setAttIcon&&window.api.setAttIcon('" + Js(attId) + "','" + Js(bust) + "');");
+                _log("补文件图标 " + (a.OrigName ?? attId) + " 已回推");
+            }
+            catch (Exception ex) { _log("补文件图标异常 " + ex.Message); }
         }
 
         private void QueueThumb(Attachment source)
