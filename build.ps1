@@ -1,0 +1,98 @@
+<#
+  随记（TempNotes）一键构建 / 部署
+
+  用法：
+    .\build.ps1                 只构建
+    .\build.ps1 -Deploy         构建 + 覆盖安装版（备份 → 关进程 → 复制 → 重启 → 校验）
+    .\build.ps1 -Deploy -NoRestart
+
+  说明：
+    · 源码真源是 src2\，产物 src2\bin\Release\随记.exe，前端在 src2\web\
+    · 根目录下的 web\ 是历史副本，构建不读它
+    · .NET Framework 4.8 引用程序集：优先用 _refs\build\，没有就要求本机装了
+      .NET Framework 4.8 Developer Pack（否则 MSB3644）
+#>
+param(
+    [switch]$Deploy,
+    [switch]$NoRestart
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$proj = Join-Path $root 'src2\TempNotes2.csproj'
+$refs = Join-Path $root '_refs\build\'
+$dist = Join-Path $env:LOCALAPPDATA 'Programs\TempNotes'
+
+# ---- 1) 找 MSBuild ----
+$msb = $null
+$candidates = @(
+    'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe',
+    'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe',
+    'C:\Program Files\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\MSBuild.exe',
+    'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe',
+    'C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe'
+)
+foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { $msb = $c; break } }
+if (-not $msb) {
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+        $found = & $vswhere -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' 2>$null | Select-Object -First 1
+        if ($found) { $msb = $found }
+    }
+}
+if (-not $msb) { throw '找不到 MSBuild。请装 Visual Studio（含 .NET 桌面开发），或把 MSBuild.exe 路径写进本脚本。' }
+
+# ---- 2) 构建 ----
+$msbArgs = @($proj, '/p:Configuration=Release', '/p:Platform=x64', '/v:minimal', '/nologo', '/clp:ErrorsOnly')
+if (Test-Path -LiteralPath $refs) {
+    $msbArgs += "/p:TargetFrameworkRootPath=$refs"
+} else {
+    Write-Host '注意：没有 _refs\build\，需要本机安装 .NET Framework 4.8 Developer Pack' -ForegroundColor Yellow
+}
+
+Write-Host "MSBuild：$msb"
+Write-Host "工程：  $proj"
+& $msb @msbArgs
+if ($LASTEXITCODE -ne 0) { throw "构建失败（exit $LASTEXITCODE）" }
+
+$exe = Join-Path $root 'src2\bin\Release\随记.exe'
+if (-not (Test-Path -LiteralPath $exe)) { throw "没有产物：$exe" }
+Write-Host ('产物：' + $exe)
+Write-Host ('SHA256：' + (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash)
+
+if (-not $Deploy) { exit 0 }
+
+# ---- 3) 部署 ----
+if (-not (Test-Path -LiteralPath $dist)) { throw "没找到安装目录：$dist" }
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+Copy-Item -LiteralPath (Join-Path $dist '随记.exe') -Destination (Join-Path $dist "随记.exe.bak-$stamp") -Force
+if (Test-Path -LiteralPath (Join-Path $dist 'web\app.js')) {
+    Copy-Item -LiteralPath (Join-Path $dist 'web\app.js') -Destination (Join-Path $dist "web\app.js.bak-$stamp") -Force
+}
+
+if (-not $NoRestart) {
+    $p = Get-Process -Name '随记' -ErrorAction SilentlyContinue
+    if ($p) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 }
+    $p = Get-Process -Name '随记' -ErrorAction SilentlyContinue
+    if ($p) { Stop-Process -Id $p.Id -Force; Start-Sleep -Seconds 2 }
+}
+
+Copy-Item -LiteralPath $exe -Destination (Join-Path $dist '随记.exe') -Force
+# WebView2 的三个托管依赖：本机装过就在，新机器/重装必须补上，
+# 少了会直接 FileNotFoundException 起不来（2026-11-30 笔记本首次安装踩到）
+foreach ($f in @('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.dll', 'WebView2Loader.dll')) {
+    $s = Join-Path $root "src2\bin\Release\$f"
+    if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s -Destination (Join-Path $dist $f) -Force }
+}
+foreach ($f in @('app.js', 'index.html', 'style.css', 'md-guide.html', 'Sortable.min.js')) {
+    $s = Join-Path $root "src2\web\$f"
+    if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s -Destination (Join-Path $dist "web\$f") -Force }
+}
+
+if (-not $NoRestart) {
+    Start-Process -FilePath (Join-Path $dist '随记.exe') -WorkingDirectory $dist
+    Start-Sleep -Seconds 8
+    $p = Get-Process -Name '随记' -ErrorAction SilentlyContinue
+    if ($p) { Write-Host "已启动 PID=$($p.Id)" } else { Write-Host '进程没起来，检查安装目录的 error.log' -ForegroundColor Red }
+    Write-Host ('安装版 SHA256：' + (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dist '随记.exe')).Hash)
+}
+Write-Host "备份后缀：$stamp"
