@@ -29,29 +29,29 @@ Windows 桌面临时笔记工具。WPF + WebView2 外壳，界面全部用 HTML/
 
 ## 编译
 
-需要：Visual Studio 2019+ 或 MSBuild 16+、.NET Framework 4.8 开发包、x64。
+需要：Visual Studio 2019+ 或 MSBuild 16+、x64。
 
-```bash
-cd src2
-MSBuild TempNotes2.csproj -p:Configuration=Release -p:Platform=x64 "/p:FrameworkPathOverride=$(Resolve-Path .\refs)"
+```powershell
+cd E:\程序\TempNotes
+.\build.ps1          # 只构建 → src2\bin\Release\随记.exe
+.\build.ps1 -Deploy  # 构建 + 部署到本机安装目录并重启
 ```
 
-产物在 `src2/bin/Release/随记.exe`。
+产物 `src2\bin\Release\随记.exe`。脚本自动找 MSBuild，并优先用 `_refs\build\` 当
+`TargetFrameworkRootPath`（本机没装 .NET Framework 4.8 Developer Pack，缺了会报 `MSB3644`）。
 
-> 机器上没装 .NET Framework 4.8 目标包时会报 `MSB3644: 找不到 .NETFramework,Version=v4.8 的引用程序集`，
-> 上面那句 `FrameworkPathOverride` 就是让编译直接吃 `src2/refs/` 里那份引用程序集。
+**关于 `_refs\`**：仓库不含它（111MB 的 .NET Framework 4.8 引用程序集，已 gitignore）。
+新机器上把 `Microsoft.NETFramework.ReferenceAssemblies.net48` 解压到 `_refs\build\`，
+或者直接装 .NET Framework 4.8 Developer Pack。
 
-**关于 `src2/refs/`**：这个仓库不含它（154MB 的 .NET Framework 引用程序集）。本机编译时把
-`C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\` 下的
-`WindowsBase.dll / PresentationCore.dll / PresentationFramework.dll` 等拷进 `src2/refs/` 即可，
-或者把 csproj 里的 `HintPath` 改成引用程序集的实际路径。
-
-**前端**：`src2/web/` 是编译时的资源输入（会复制到输出目录），`web/` 是部署目录里正在跑的那份。
-改完前端要两边同步，否则编译出来的 exe 带的还是旧页面。
+**前端**：`src2\web\` 是唯一来源，编译时作为资源打进输出目录；部署目录里的 `web\` 由
+`build.ps1 -Deploy` 一并覆盖。仓库根原来的 `web\` 已归档到 `_archive\web-旧副本-20261130`，
+不参与构建——改前端只改 `src2\web\`。
 
 ## 数据
 
-默认数据目录在 `%LOCALAPPDATA%\TempNotes2`（可在设置里改）。
+数据根由安装目录的 `root.txt` 决定（首次启动时指定，之后在设置里改），当前两台都指向
+`C:\Users\weiai\OneDrive\文档\数据\随记`。
 
 ```
 notes/<id>.json     一条笔记一个文件（v2810 起）
