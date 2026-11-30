@@ -469,8 +469,49 @@ namespace TempNotes
             catch { return s; }
         }
 
+        /// <summary>单次抓取最多读 2MB。以前是 ReadToEnd()，一个超大响应就能把内存顶上去。</summary>
+        private const int MaxFetchBytes = 2 * 1024 * 1024;
+
+        /// <summary>
+        /// 只允许抓公网 http/https。挡住本机与内网地址，避免「往笔记里粘一个链接」
+        /// 变成对本机服务（比如 127.0.0.1:3425 的模型网关）发请求。
+        /// 残余风险：DNS 解析到内网 IP 的域名仍可能绕过，这里不做 DNS 预解析。
+        /// </summary>
+        private static bool IsFetchableUrl(string url)
+        {
+            Uri u;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+            if (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) return false;
+
+            string h = u.Host;
+            if (string.IsNullOrEmpty(h)) return false;
+            if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return false;
+
+            System.Net.IPAddress ip;
+            if (!System.Net.IPAddress.TryParse(h, out ip)) return true;
+
+            if (System.Net.IPAddress.IsLoopback(ip)) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length == 4)
+            {
+                if (b[0] == 0 || b[0] == 10) return false;
+                if (b[0] == 127) return false;
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
+                if (b[0] == 192 && b[1] == 168) return false;
+                if (b[0] == 169 && b[1] == 254) return false;
+            }
+            else if (b.Length == 16)
+            {
+                if ((b[0] & 0xFE) == 0xFC) return false;                    // fc00::/7
+                if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return false;    // fe80::/10
+            }
+            return true;
+        }
+
         private static string HttpGet(string url, string ua, int timeoutMs)
         {
+            if (!IsFetchableUrl(url)) return "";
+
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = string.IsNullOrEmpty(ua) ? UA_DESKTOP : ua;
             req.Accept = "text/html,application/json;q=0.9,*/*;q=0.8";
@@ -478,11 +519,31 @@ namespace TempNotes
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            req.MaximumAutomaticRedirections = 2;
 
             using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var stream = resp.GetResponseStream())
-            using (var reader = new StreamReader(stream, Encoding.UTF8))
-                return reader.ReadToEnd();
+            {
+                string ct = resp.ContentType ?? "";
+                bool okType = ct.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0
+                           || ct.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) >= 0
+                           || ct.IndexOf("text/plain", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!okType) return "";
+                if (resp.ContentLength > MaxFetchBytes) return "";
+
+                using (var stream = resp.GetResponseStream())
+                using (var ms = new MemoryStream())
+                {
+                    var buf = new byte[16384];
+                    int total = 0, n;
+                    while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        total += n;
+                        if (total > MaxFetchBytes) return "";
+                        ms.Write(buf, 0, n);
+                    }
+                    return Encoding.UTF8.GetString(ms.ToArray());
+                }
+            }
         }
     }
 }

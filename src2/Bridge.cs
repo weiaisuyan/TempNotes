@@ -105,6 +105,19 @@ namespace TempNotes2
             // OCR 的 PowerShell 子进程日志也走同一条桥，方便排查
             OcrHelper.Log = log;
 
+            // 数据层写盘失败要弹到界面上，不能只写日志就算完 —— 否则用户看到的是「已保存」。
+            // 失败可能发生在链接解析等后台线程，必须回到 UI 线程再动 WebView。
+            Store.ErrorSink = m =>
+            {
+                try
+                {
+                    var ui = OnUiThread;
+                    if (ui != null) ui(() => { try { Hint(m); } catch { } });
+                    else Hint(m);
+                }
+                catch { }
+            };
+
             // Shell 缩略图提供程序是 COM，放在 STA 后台线程里最稳；
             // 单线程串行也避免多张大图同时解码把机器拖慢。
             var thumbThread = new Thread(ThumbWorker)
@@ -118,6 +131,23 @@ namespace TempNotes2
 
         // ---------------- 接收 JS 消息 ----------------
 
+        /// <summary>
+        /// 日志里不记正文、不记密钥：add/update 只记长度，setocr 只记引擎名。
+        /// 以前整条命令原文进 bridge.log，等于把全部笔记内容 + OCR 密钥明文写进安装目录，
+        /// 而且这个文件没有上限、不会轮转。
+        /// </summary>
+        private static string SafeLogLine(string cmd, string[] p)
+        {
+            if (cmd == "add")
+                return "add  text=" + (p.Length > 1 ? p[1].Length.ToString() : "0") + " 字符";
+            if (cmd == "update")
+                return "update  id=" + (p.Length > 1 ? p[1] : "") +
+                       "  text=" + (p.Length > 2 ? p[2].Length.ToString() : "0") + " 字符";
+            if (cmd == "setocr")
+                return "setocr  engine=" + (p.Length > 1 ? p[1] : "");
+            return string.Join("|", p);
+        }
+
         public void Handle(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return;
@@ -127,8 +157,10 @@ namespace TempNotes2
             // copy / attrects 是高频命令（attrects 每次悬停和滚动都发，copy 带整段文本）。
             // 每条都 File.AppendAllText 会让快速双击明显发卡 —— 这两类不记。
             // upchunk 一条 2MB base64：写进日志会直接把文件和磁盘打爆，绝对不记。
-            if (cmd != "copy" && cmd != "attrects" && cmd != "atthide" && cmd != "dbg" && cmd != "upchunk")
-                _log("JS→C#  " + raw);
+            // dbg：拖动落点/边界的诊断数字（一次拖动只有 3~4 行，不含正文），
+            // 排查「拖得快才落错位」必须看它，所以放行。
+            if (cmd != "copy" && cmd != "attrects" && cmd != "atthide" && cmd != "upchunk")
+                _log("JS→C#  " + SafeLogLine(cmd, p));
 
             try
             {
@@ -146,6 +178,11 @@ namespace TempNotes2
                     break;
 
                 case "dragbegin":
+                    // 拖动期间必须挡住「磁盘回读 → 重绘」：列表一重建，被拖的那个节点就从 DOM 里消失，
+                    // Sortable 的落点随即算废 —— 表现是「拖到最顶上，最上面几条不让位，
+                    // 松手落在第 2、3 位」，而且只在后台刚好有落盘事件时命中，所以是偶发。
+                    // dragend 那侧原本就在收 OnBusy(false)，这里补上对称的置位。
+                    if (OnBusy != null) OnBusy(true);
                     if (OnDragBegin != null) OnDragBegin();
                     break;
 
@@ -259,7 +296,7 @@ namespace TempNotes2
                                 // 不是用户自己写的 markdown 链接、不是超长正文），就重新生成卡片，
                                 // 否则改一个字就永久退化成一大段原文。
                                 TryMakeLinkCard(n);
-                                _store.Touch(n); _store.Save(); PushAll();
+                                _store.TouchQuiet(n); _store.Save(); PushAll();
                                 // 页面只在「编辑结束（失焦 / Ctrl+Enter）」时发一次 update，
                                 // 所以这里文字为空就是真的清空了 —— 直接判空，不用定时器兜。
                                 if (string.IsNullOrWhiteSpace(n.Text)) PruneIfEmpty(n.Id);
@@ -300,7 +337,7 @@ namespace TempNotes2
                         if (p.Length > 2)
                         {
                             var n = Find(p[1]);
-                            if (n != null) { n.Color = p[2]; _store.Touch(n); _store.Save(); PushAll(); }
+                            if (n != null) { n.Color = p[2]; _store.TouchQuiet(n); _store.Save(); PushAll(); }
                         }
                         break;
 
@@ -461,9 +498,11 @@ namespace TempNotes2
                             string eng = p[1] ?? "space";
                             if (eng != "space" && eng != "baidu" && eng != "system") eng = "space";
                             _store.Settings.OcrEngine = eng;
-                            if (p.Length > 2) _store.Settings.OcrApiKey = Uri.UnescapeDataString(p[2]);
-                            if (p.Length > 3) _store.Settings.OcrSecret = Uri.UnescapeDataString(p[3]);
-                            if (p.Length > 4) _store.Settings.OcrSpaceKey = Uri.UnescapeDataString(p[4]);
+                            // 空值 = 不修改。前端已经不再回显已存的 key，
+                            // 用户打开设置直接点保存时不能把 key 清掉。
+                            if (p.Length > 2 && p[2].Length > 0) _store.Settings.OcrApiKey = Uri.UnescapeDataString(p[2]);
+                            if (p.Length > 3 && p[3].Length > 0) _store.Settings.OcrSecret = Uri.UnescapeDataString(p[3]);
+                            if (p.Length > 4 && p[4].Length > 0) _store.Settings.OcrSpaceKey = Uri.UnescapeDataString(p[4]);
                             _store.SaveSettings();
                             PushState();
                             Hint("截图识别引擎：" + (eng == "baidu" ? "百度 OCR" : eng == "space" ? "OCR.space" : "系统自带"));
@@ -472,13 +511,31 @@ namespace TempNotes2
 
                     case "ocrtest":
                         {
+                            // 网络测试绝不能跑在 UI 线程：百度最多等 15 秒、OCR.space 最多 30 秒，
+                            // 同步跑就是整个窗口卡死。这里丢到后台线程，结果回投 UI。
                             var st1 = _store.Settings;
-                            string msg;
-                            if (st1.OcrEngine == "baidu") msg = OcrHelper.TestBaidu(st1.OcrApiKey, st1.OcrSecret);
-                            else if (st1.OcrEngine == "space") msg = OcrHelper.TestOcrSpace(st1.OcrSpaceKey);
-                            else msg = "当前是系统自带 OCR（离线，无需测试）";
-                            Hint(msg);
-                            _log("OCR 测试：" + msg);
+                            string eng = st1.OcrEngine, ak = st1.OcrApiKey, sk = st1.OcrSecret, space = st1.OcrSpaceKey;
+                            Hint("正在测试，请稍候…");
+                            var testThread = new Thread(() =>
+                            {
+                                string msg;
+                                try
+                                {
+                                    if (eng == "baidu") msg = OcrHelper.TestBaidu(ak, sk);
+                                    else if (eng == "space") msg = OcrHelper.TestOcrSpace(space);
+                                    else msg = "当前是系统自带 OCR（离线，无需测试）";
+                                }
+                                catch (Exception ex) { msg = "测试失败：" + ex.Message; }
+                                Action apply = () =>
+                                {
+                                    Hint(msg);
+                                    _log("OCR 测试：" + msg);
+                                };
+                                if (OnUiThread != null) { try { OnUiThread(apply); } catch { } }
+                                else { try { apply(); } catch { } }
+                            })
+                            { IsBackground = true, Name = "TempNotesOcrTest" };
+                            testThread.Start();
                         }
                         break;
 
@@ -491,7 +548,7 @@ namespace TempNotes2
                             {
                                 n.Pinned = !n.Pinned;
                                 SortToTop(n, n.Pinned);   // 置顶 → 置顶区第一位；取消 → 待办区第一位
-                                _store.Touch(n);
+                                _store.TouchQuiet(n);     // 下面紧接着 SaveAfterPrune，别再单独存一次
                                 _store.SaveAfterPrune();
                                 PushAll();
                             }
@@ -592,9 +649,15 @@ namespace TempNotes2
             _eval("window.api.hint(\"" + t + "\");");
         }
 
+        private string _lastPushJson;   // 上次推送的完整 JSON：数据没变就不重发
+
         public void PushAll()
         {
             string json = NotesJson();
+            // 数据一个字都没变就别发：前端 setNotes 是整表重建，白重建一次不光浪费，
+            // 还会把正在进行的拖动/滚动打断。
+            if (json == _lastPushJson) return;
+            _lastPushJson = json;
             _eval("window.api.setNotes(" + json + ");");
         }
 
@@ -647,6 +710,10 @@ namespace TempNotes2
                         size = a.Size,
                         thumb = thumb,
                         // 图片/视频的占位用页面内置矢量图标，避免同步取系统大图标。
+                        // 注意：这里是同步取图标（SHGetFileInfo + PNG 编码 + 写盘），
+                        // 曾经改成「不在这里生成、留给 iconneed 补」，结果 iconneed 的
+                        // 同步生成会落在拖动/滚动过程中，卡住 UI 线程 → 落点算错。
+                        // 宁可放在推送这一下，也不要落在交互中。
                         fileIcon = string.IsNullOrEmpty(thumb) && !wantsThumb ? FileIconUrl(a) : "",
                         path = a.StoredPath ?? ""
                     };
@@ -1006,7 +1073,7 @@ namespace TempNotes2
                             Size = 0,
                             Linked = true
                         });
-                        _store.Touch(note);
+                        _store.TouchQuiet(note);   // 循环里只盖时间戳，循环外统一存一次
                         added++;
                     }
                     else if (File.Exists(f))
@@ -1241,9 +1308,14 @@ namespace TempNotes2
                 "\"rightDone\":" + (st.RightDone ? "true" : "false") + "," +
                 "\"closeToTray\":" + (st.CloseToTray ? "true" : "false") + "," +
                 "\"ocrEngine\":" + JsonStr(st.OcrEngine ?? "space") + "," +
-                "\"ocrKey\":" + JsonStr(st.OcrApiKey) + "," +
-                "\"ocrSecret\":" + JsonStr(st.OcrSecret) + "," +
-                "\"ocrSpaceKey\":" + JsonStr(st.OcrSpaceKey) + "," +
+                // 密钥不再回传前端：settings.json 常在 OneDrive 同步目录里，
+                // 再经 WebView 传一份等于凭空多两处明文副本。前端拿到空串即「不修改」。
+                "\"ocrKey\":\"\"," +
+                "\"ocrSecret\":\"\"," +
+                "\"ocrSpaceKey\":\"\"," +
+                "\"ocrKeySet\":" + ((st.OcrApiKey ?? "").Length > 0 ? "true" : "false") + "," +
+                "\"ocrSecretSet\":" + ((st.OcrSecret ?? "").Length > 0 ? "true" : "false") + "," +
+                "\"ocrSpaceKeySet\":" + ((st.OcrSpaceKey ?? "").Length > 0 ? "true" : "false") + "," +
                 "\"dataRoot\":" + JsonStr(_store.Root) + "," +
                 "\"dataSize\":" + JsonStr(_store.DataSizeText) + "," +
                 "\"labels\":[" + LabelsJson() + "]," +
@@ -1407,7 +1479,7 @@ namespace TempNotes2
 
                 if (added > 0)
                 {
-                    _store.Touch(note);
+                    _store.TouchQuiet(note);
                     _store.Save();
                     PushAll();
                     Hint(added > 1 ? ("已加入 " + added + " 个文件") : "已加入文件");
@@ -1491,6 +1563,24 @@ namespace TempNotes2
                 u.Fs.Flush();
                 u.Fs.Dispose();
                 u.Fs = null;
+
+                // 分片是 2MB 一条，少一条 / 提前 upend 都不会报错 —— 这里必须自己对总字节数，
+                // 否则缺片的文件会以 Got 为大小落成「完整附件」，用户以为存好了、其实打不开。
+                if (u.Size > 0 && u.Got != u.Size)
+                {
+                    UpFail(u, "传输不完整：收到 " + u.Got + " / " + u.Size + " 字节");
+                    return;
+                }
+                try
+                {
+                    var ti = new FileInfo(u.TempPath);
+                    if (u.Size > 0 && ti.Length != u.Size)
+                    {
+                        UpFail(u, "落盘前校验失败：临时文件 " + ti.Length + " 字节，应为 " + u.Size);
+                        return;
+                    }
+                }
+                catch (Exception ex) { UpFail(u, "临时文件不可读：" + ex.Message); return; }
 
                 // 微信偶尔会拖出一个 0 字节的聊天记录包（内容还没生成好/该卡片不支持导出）。
                 // 这种绝不能落成空白附件卡，直接提示用户重拖。
@@ -1605,7 +1695,7 @@ namespace TempNotes2
                     Linked = false
                 };
                 note.Attachments.Add(a);
-                _store.Touch(note);
+                _store.TouchQuiet(note);
                 _store.Save();
                 _upThumbPending.Add(a);
                 UpBatchStep();
@@ -1735,7 +1825,10 @@ namespace TempNotes2
                         try
                         {
                             if (note.Attachments == null) note.Attachments = new List<Attachment>();
-                            var att = _store.AddAttachment(note, messages[i].MediaPath, true);
+                            // 批量导入：这里不能每条都落盘。以前 AddAttachment 内部 Touch→Save，
+                            // 每张图就触发一次全量合并 + 签名 + 写盘，500 条消息就是 500 次。
+                            // 传 save:false，循环外统一 Save 一次。
+                            var att = _store.AddAttachment(note, messages[i].MediaPath, true, false);
                             if (att != null)
                             {
                                 att.Kind = messages[i].MediaKind ?? "file";
@@ -2058,8 +2151,8 @@ namespace TempNotes2
                 if (index < 0 || index > to.Attachments.Count) to.Attachments.Add(found);
                 else to.Attachments.Insert(index, found);
 
-                if (from != null) _store.Touch(from);
-                _store.Touch(to);
+                if (from != null) _store.TouchQuiet(from);
+                _store.TouchQuiet(to);      // 两条都只盖时间戳，下面统一存一次
                 _store.Save();
                 PushAll();
                 // 附件被拖走的那条如果既没文字也没附件了，整条删掉
@@ -2592,14 +2685,16 @@ namespace TempNotes2
                 if (n.Status == 2) return;                       // 回收站里不自动删
                 if (!string.IsNullOrWhiteSpace(n.Text)) return;   // 还有文字
                 if (n.Attachments != null && n.Attachments.Count > 0) return;  // 还有附件
-                _store.Db.Notes.Remove(n);
-                // 必须跳过合并：Save() 会先 MergeFromDisk，磁盘上这条还在 → 按 id 加回来，删了等于没删。
-                // （这也是以前「空卡片明明该删却一直在」的直接原因。）
-                _store.Save(true);
+                // 必须走 Store 的实现：它会写墓碑 + 删笔记文件。
+                // 以前这里只 Db.Notes.Remove + Save(true)，文件还在磁盘上，
+                // 下一轮合并 / 重启扫描又把它读回来 —— 空卡片「删了又出现」就是这么来的。
+                int removed = _store.PruneEmptyNotes();
+                if (removed <= 0) return;
+                _store.Save(true);   // 必须跳过合并，否则磁盘份会按 id 把它加回来
                 _log("空待办自动移除 " + noteId);
                 PushAll();
             }
-            catch { }
+            catch (Exception ex) { _log("空待办移除失败 " + noteId + "：" + ex.Message); }
         }
 
         private void RemoveAttachment(string attId)
@@ -2623,8 +2718,14 @@ namespace TempNotes2
         private void OpenAttachment(string attId)
         {
             var a = FindAtt(attId);
-            if (a == null || string.IsNullOrEmpty(a.StoredPath)) return;
-            try { System.Diagnostics.Process.Start(a.StoredPath); } catch { }
+            if (a == null || string.IsNullOrEmpty(a.StoredPath)) { Hint("附件记录不完整，找不到文件路径"); return; }
+            if (!File.Exists(a.StoredPath) && !Directory.Exists(a.StoredPath))
+            {
+                Hint("打开失败：文件已被移动或删除（" + a.OrigName + "）");
+                return;
+            }
+            try { System.Diagnostics.Process.Start(a.StoredPath); }
+            catch (Exception ex) { Hint("打开失败：" + ex.Message); }
         }
 
         /// <summary>用默认浏览器打开笔记里的 Markdown 链接。只放行 http/https/mailto，

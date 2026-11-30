@@ -726,8 +726,8 @@ namespace TempNotes2
             }
             catch (Exception ex)
             {
-                try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bridge.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + "  拖入失败 " + ex.Message + Environment.NewLine); } catch { }
+                AppendLogLine(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bridge.log"),
+                    DateTime.Now.ToString("HH:mm:ss.fff") + "  拖入失败 " + ex.Message + Environment.NewLine);
             }
         }
 
@@ -846,6 +846,7 @@ namespace TempNotes2
         private DateTime _dbLastFire = DateTime.MinValue;   // 上次真正重绘的时刻（用来「首个事件立刻刷、后续合并」）
         private bool _dbBusy;                                // 网页端正在编辑/拖拽
         private bool _dbDeferred;                            // 因为 busy 被推迟的刷新
+        private System.Windows.Threading.DispatcherTimer _dbFlushTimer;   // 忙态解除后的延迟补刷（等 reorder 先落盘）
         private int _dbPollTick;                             // 轮询计数（窗口不可见时降频）
 
         // 只认 notes\ 与 deleted\ 下的 json，根目录其它文件（settings.json、backup\ 里的）不算数据变化。
@@ -921,6 +922,7 @@ namespace TempNotes2
             foreach (var w in _dbWatchers) { try { w.EnableRaisingEvents = false; w.Dispose(); } catch { } }
             _dbWatchers.Clear();
             if (_dbTimer != null) { try { _dbTimer.Stop(); } catch { } _dbTimer = null; }
+            if (_dbFlushTimer != null) { try { _dbFlushTimer.Stop(); } catch { } _dbFlushTimer = null; }
             if (_dbPollTimer != null) { try { _dbPollTimer.Stop(); } catch { } _dbPollTimer = null; }
         }
 
@@ -978,7 +980,21 @@ namespace TempNotes2
                 {
                     _dbDeferred = false;
                     _dbLastFire = DateTime.UtcNow;
-                    ReloadFromDisk(LogMsg);
+                    // 拖动刚松手时页面还会紧接着发一条 reorder|。若在这里立刻回读磁盘，
+                    // 读到的是「落点之前」的顺序，会先按旧顺序重绘一次 —— 用户看到卡片弹回原位、
+                    // 再跳上去。往后挪 280ms，让 reorder 先存盘，回读时比对不出差异，自然就不重绘。
+                    if (_dbFlushTimer != null) { try { _dbFlushTimer.Stop(); } catch { } }
+                    if (_dbFlushTimer == null)
+                    {
+                        _dbFlushTimer = new System.Windows.Threading.DispatcherTimer
+                        { Interval = TimeSpan.FromMilliseconds(280) };
+                        _dbFlushTimer.Tick += (s2, e2) =>
+                        {
+                            try { _dbFlushTimer.Stop(); } catch { }
+                            ReloadFromDisk(LogMsg);
+                        };
+                    }
+                    _dbFlushTimer.Start();
                 }
             }
             catch { }
@@ -1026,16 +1042,39 @@ namespace TempNotes2
             }
         }
 
+        private const long LogMaxBytes = 2L * 1024 * 1024;
+        private static readonly object _logLock = new object();
+
+        /// <summary>
+        /// 写日志 + 轮转：超过 2MB 就滚成 bridge.log.1（只留一份旧的）。
+        /// 以前是裸 File.AppendAllText，只增不减 —— 装几个月就是几十 MB，
+        /// 而且每拖一次还会多几行诊断，不封顶迟早把安装目录塞满。
+        /// </summary>
+        internal static void AppendLogLine(string path, string line)
+        {
+            try
+            {
+                lock (_logLock)
+                {
+                    var fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > LogMaxBytes)
+                    {
+                        string bak = path + ".1";
+                        try { if (File.Exists(bak)) File.Delete(bak); } catch { }
+                        try { File.Move(path, bak); } catch { }
+                    }
+                    File.AppendAllText(path, line);
+                }
+            }
+            catch { }
+        }
+
         private async void OnLoaded(object sender, RoutedEventArgs e)
         {
             string root = AppDomain.CurrentDomain.BaseDirectory;
             string logPath = Path.Combine(root, "bridge.log");
 
-            Action<string> log = m =>
-            {
-                try { File.AppendAllText(logPath, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + m + Environment.NewLine); }
-                catch { }
-            };
+            Action<string> log = m => AppendLogLine(logPath, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + m + Environment.NewLine);
 
             try
             {

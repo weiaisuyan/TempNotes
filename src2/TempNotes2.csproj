@@ -74,6 +74,7 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Bridge.cs" />
+    <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="AttDragHost.cs" />
     <Compile Include="Core\Models.cs" />
     <Compile Include="Core\Store.cs" />

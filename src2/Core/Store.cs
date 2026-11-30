@@ -214,9 +214,34 @@ namespace TempNotes
                 }
 
                 // ---- 3) 附件实体 / 缩略图 ----
+                // 先看目标盘放不放得下：放不下就当场拒绝，绝不进入「复制一半」的状态。
+                try
+                {
+                    long need = DirSize(BlobDir) + DirSize(ThumbDir);
+                    string rootPath = Path.GetPathRoot(newRoot);
+                    if (!string.IsNullOrEmpty(rootPath) && rootPath.Length >= 2 && rootPath[1] == ':')
+                    {
+                        var di = new DriveInfo(rootPath);
+                        if (di.AvailableFreeSpace < need + (64L << 20))
+                        {
+                            msg = "目标盘空间不足：需要约 " + SizeText(need) + "，可用 " +
+                                  SizeText(di.AvailableFreeSpace) + "（源目录未动）";
+                            return false;
+                        }
+                    }
+                }
+                catch { }
+
                 int copied = 0, skipped = 0;
-                CopyTreeInto(BlobDir, Path.Combine(newRoot, "blobs"), ref copied, ref skipped);
-                CopyTreeInto(ThumbDir, Path.Combine(newRoot, "thumbs"), ref copied, ref skipped);
+                var copyFailures = new List<string>();
+                CopyTreeInto(BlobDir, Path.Combine(newRoot, "blobs"), ref copied, ref skipped, copyFailures);
+                CopyTreeInto(ThumbDir, Path.Combine(newRoot, "thumbs"), ref copied, ref skipped, copyFailures);
+                if (copyFailures.Count > 0)
+                {
+                    msg = "迁移中止：" + copyFailures.Count + " 个文件没复制成功，源目录未删除（首个：" +
+                          copyFailures[0] + "）";
+                    return false;
+                }
 
                 string targetSet = Path.Combine(newRoot, "settings.json");
                 try
@@ -241,18 +266,57 @@ namespace TempNotes
                 string legacyTarget = Path.Combine(newRoot, "notes.json");
                 try { if (File.Exists(legacyTarget)) File.Move(legacyTarget, legacyTarget + ".migrated-" + DateTime.Now.ToString("yyyyMMdd-HHmmss")); } catch { }
 
+                // 校验不能只看条数：id 集合、附件实体、文件长度都要对上，
+                // 否则「笔记在、附件没了」也会被当成迁移成功，然后源目录被删。
                 var check = ReadNotesFromRoot(newRoot);
-                int want = merged.Notes.Count, got = check.Count;
-                if (got != want) { msg = "校验失败：应写 " + want + " 条，实际读回 " + got + " 条"; return false; }
+                var wantIds = new HashSet<string>(merged.Notes.Select(x => x.Id), StringComparer.OrdinalIgnoreCase);
+                var gotIds = new HashSet<string>(check.Select(x => x.Id), StringComparer.OrdinalIgnoreCase);
+                if (!wantIds.SetEquals(gotIds))
+                {
+                    msg = "校验失败：应写 " + wantIds.Count + " 条，实际读回 " + gotIds.Count +
+                          " 条（id 集合不一致，源目录未删除）";
+                    return false;
+                }
+
+                var attProblems = new List<string>();
+                foreach (var n in merged.Notes)
+                {
+                    if (n == null || n.Attachments == null) continue;
+                    foreach (var a in n.Attachments)
+                    {
+                        if (a == null || a.Linked || string.IsNullOrEmpty(a.StoredPath)) continue;
+                        if (!a.StoredPath.StartsWith(newRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!File.Exists(a.StoredPath)) { attProblems.Add((a.OrigName ?? a.Id) + " 缺失"); continue; }
+                        if (a.Size > 0)
+                        {
+                            try
+                            {
+                                long len = new FileInfo(a.StoredPath).Length;
+                                if (len != a.Size) attProblems.Add((a.OrigName ?? a.Id) + " 长度 " + len + "≠" + a.Size);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                if (attProblems.Count > 0)
+                {
+                    msg = "迁移中止：" + attProblems.Count + " 个附件校验不通过，源目录未删除（首个：" +
+                          attProblems[0] + "）";
+                    return false;
+                }
 
                 // ---- 5) 切换 ----
+                // root.txt 先写：写不进去就整个中止，避免「这次切过去了、重启又回旧的」。
+                try { File.WriteAllText(RootFile, newRoot); }
+                catch (Exception ex) { msg = "写入 root.txt 失败：" + ex.Message + "（源目录未删除）"; return false; }
+
                 string oldRoot = Root;
                 Root = newRoot;
                 EnsureDirs();
-                File.WriteAllText(RootFile, Root);
                 Load();
 
                 // ---- 6) 移动语义：源目录清空（只删数据，不删目录本身）----
+                // 走到这里代表：复制 0 失败、笔记 id 集合一致、附件实体与长度全部通过。
                 try { DeleteDataFiles(oldRoot); } catch { }
 
                 msg = "合并完成：新增 " + added + " 条，重复合并 " + dup + " 条（补进附件 " + mergedAtt +
@@ -263,19 +327,47 @@ namespace TempNotes
             catch (Exception ex) { msg = ex.Message; return false; }
         }
 
-        /// <summary>复制目录树，只补目标缺失的文件（同名不覆盖）。</summary>
-        private static void CopyTreeInto(string from, string to, ref int copied, ref int skipped)
+        /// <summary>
+        /// 复制目录树，只补目标缺失的文件（同名不覆盖）。
+        /// 失败不再吞掉：每个失败都记进 failures，调用方据此决定能不能删源目录。
+        /// </summary>
+        private static void CopyTreeInto(string from, string to, ref int copied, ref int skipped, List<string> failures)
         {
             if (!Directory.Exists(from)) return;
-            Directory.CreateDirectory(to);
+            try { Directory.CreateDirectory(to); }
+            catch (Exception ex) { failures.Add("建目录失败 " + to + "：" + ex.Message); return; }
+
             foreach (var f in Directory.GetFiles(from))
             {
                 string dst = Path.Combine(to, Path.GetFileName(f));
                 if (File.Exists(dst)) { skipped++; continue; }
-                try { File.Copy(f, dst, false); copied++; } catch { }
+                try { File.Copy(f, dst, false); copied++; }
+                catch (Exception ex) { failures.Add(Path.GetFileName(f) + "：" + ex.Message); }
             }
             foreach (var d in Directory.GetDirectories(from))
-                CopyTreeInto(d, Path.Combine(to, Path.GetFileName(d)), ref copied, ref skipped);
+                CopyTreeInto(d, Path.Combine(to, Path.GetFileName(d)), ref copied, ref skipped, failures);
+        }
+
+        /// <summary>目录树总字节数；算不出来返回 0（不做空间判断，保持原行为）。</summary>
+        private static long DirSize(string dir)
+        {
+            long total = 0;
+            try
+            {
+                if (!Directory.Exists(dir)) return 0;
+                foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                { try { total += new FileInfo(f).Length; } catch { } }
+            }
+            catch { }
+            return total;
+        }
+
+        private static string SizeText(long b)
+        {
+            if (b >= 1024L * 1024 * 1024) return (b / 1024.0 / 1024 / 1024).ToString("0.00") + " GB";
+            if (b >= 1024 * 1024) return (b / 1024.0 / 1024).ToString("0.0") + " MB";
+            if (b >= 1024) return (b / 1024.0).ToString("0") + " KB";
+            return b + " B";
         }
 
         /// <summary>删掉某个数据目录里的数据文件（移动成功后清理源目录）。</summary>
@@ -702,18 +794,22 @@ namespace TempNotes
             try { WriteTombstoneFile(id, at); } catch { }
         }
 
-        /// <summary>墓碑留 30 天足够所有机器同步到；过期就删文件，免得目录越堆越多。</summary>
+        /// <summary>
+        /// 墓碑保留 180 天。原来的 30 天建立在「所有机器都会在 30 天内同步」这个假设上，
+        /// 但双机 + OneDrive 时，一台超过 30 天没开机，旧笔记文件随后同步回来、墓碑已经没了，
+        /// 已删除的内容就会复活。墓碑每条不到 100 字节，留久一点比丢删除状态便宜。
+        /// </summary>
         private void PruneTombstones()
         {
             try
             {
                 if (Db.Deleted == null) { Db.Deleted = new List<Tombstone>(); return; }
-                long cutoff = Note.NowMs() - 30L * 24 * 3600 * 1000;
+                long cutoff = Note.NowMs() - 180L * 24 * 3600 * 1000;
                 Db.Deleted.RemoveAll(t => t == null || t.At < cutoff);
                 if (!Directory.Exists(DeletedDir)) return;
                 foreach (var f in Directory.GetFiles(DeletedDir, "*.json"))
                 {
-                    try { if (File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-30)) File.Delete(f); } catch { }
+                    try { if (File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-180)) File.Delete(f); } catch { }
                 }
             }
             catch { }
@@ -773,39 +869,69 @@ namespace TempNotes
             }
         }
 
-        public void Save()
+        /// <summary>写盘失败时的回调（Bridge 挂上去弹提示）。</summary>
+        public static Action<string> ErrorSink { get; set; }
+
+        /// <summary>保存成功返回 true；false 表示有条目没写进磁盘（下一次 Save 会自动重试）。</summary>
+        public bool Save()
         {
-            Save(false);
+            return Save(false);
         }
 
         /// <summary>
         /// skipMerge=true 时不先做磁盘合并 —— 只有「删除类」操作才这么用：
         /// 合并会把「内存里已经删掉、但磁盘上还在」的条目按 id 加回来，删除等于白删。
         /// </summary>
-        public void Save(bool skipMerge)
+        public bool Save(bool skipMerge)
         {
             // v2810 起 Save 只写「内容变了的那几条」，不再整份重写 notes.json。
             // 写前仍先收一眼磁盘（另一台刚改过的条目），避免把对方的新内容覆盖掉。
             if (!skipMerge && !_saving)
             {
                 _saving = true;
-                try { PullFromDiskCore(false); } catch { } finally { _saving = false; }
+                // 回读失败不能静默：说明磁盘上有读不动的文件，继续用内存数据写盘有可能把对方的改动盖掉。
+                // 这里不阻断保存（否则一个坏文件就让整次保存失败），但必须在日志里留痕。
+                try { PullFromDiskCore(false); }
+                catch (Exception ex) { try { Log("保存前回读失败（仍按内存数据写盘）：" + ex.Message); } catch { } }
+                finally { _saving = false; }
             }
-            WriteChanged();
+            return WriteChanged() == 0;
         }
 
-        /// <summary>只为内容有变化的笔记写文件；没变的文件一个都不碰（减少与 OneDrive 同步撞车）。</summary>
-        private void WriteChanged()
+        /// <summary>
+        /// 只为内容有变化的笔记写文件；没变的文件一个都不碰（减少与 OneDrive 同步撞车）。
+        /// 返回失败条数。失败的那几条不更新 _written，下次 Save 会自动重试；
+        /// 同时通过 ErrorSink 让界面知道「这次没存上」，不再假装成功。
+        /// </summary>
+        private int WriteChanged()
         {
+            int failed = 0;
+            string first = null;
             foreach (var n in Db.Notes.ToList())
             {
                 if (n == null || string.IsNullOrEmpty(n.Id)) continue;
                 string sig = Signature(n);
                 string old;
                 if (_written.TryGetValue(n.Id, out old) && old == sig && File.Exists(NotePath(n.Id))) continue;
-                try { WriteNoteFile(n); } catch { }
+                try { WriteNoteFile(n); }
+                catch (Exception ex)
+                {
+                    failed++;
+                    if (first == null) first = ex.Message;
+                    try { Log("写盘失败 " + n.Id + "：" + ex.Message); } catch { }
+                }
+            }
+            if (failed > 0)
+            {
+                var sink = ErrorSink;
+                if (sink != null)
+                {
+                    try { sink("保存失败：" + failed + " 条没写进磁盘（" + first + "），下次操作会自动重试"); }
+                    catch { }
+                }
             }
             _loadedWriteUtc = DateTime.UtcNow;
+            return failed;
         }
 
         /// <summary>
@@ -837,10 +963,10 @@ namespace TempNotes
         }
 
         /// <summary>先清空笔记再落盘：删掉了就跳过合并（否则会被磁盘份合并回来）。</summary>
-        public void SaveAfterPrune()
+        public bool SaveAfterPrune()
         {
             int n = PruneEmptyNotes();
-            Save(n > 0);
+            return Save(n > 0);
         }
 
         /// <summary>
@@ -1173,13 +1299,31 @@ namespace TempNotes
                 bytes = ms.ToArray();
             }
             string tmp = path + ".tmp";
-            File.WriteAllBytes(tmp, bytes);
-            if (File.Exists(path))
+            // 先写进临时文件并刷到磁盘，再原子替换：断电时要么是旧档，要么是新档，不会是空文件。
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                try { File.Replace(tmp, path, null); return; } catch { }
-                try { File.Delete(path); } catch { }
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(true);
             }
-            File.Move(tmp, path);
+            if (!File.Exists(path)) { File.Move(tmp, path); return; }
+
+            // 关键：绝不先删旧档。Replace 失败就退回「留底 + 改名」，任何一步失败都保住旧档。
+            try { File.Replace(tmp, path, null, true); return; }
+            catch { }
+
+            string bak = path + ".bak";
+            try
+            {
+                File.Copy(path, bak, true);
+                File.Move(tmp, path);
+                try { File.Delete(bak); } catch { }
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tmp)) File.Move(tmp, path + ".failed-" + DateTime.Now.ToString("yyyyMMddHHmmss")); }
+                catch { }
+                throw new IOException("原子写入失败：" + Path.GetFileName(path), ex);
+            }
         }
 
         /// <summary>每次启动备份一份（单文件、旧格式，方便人工回滚），只留最近 7 份。</summary>
@@ -1214,9 +1358,15 @@ namespace TempNotes
             return n;
         }
 
-        public void Touch(Note n)
+        /// <summary>只更新时间戳、不落盘。批量操作（如导入聊天记录）用它，循环外统一保存一次。</summary>
+        public void TouchQuiet(Note n)
         {
             n.UpdatedAt = Note.NowMs();
+        }
+
+        public void Touch(Note n)
+        {
+            TouchQuiet(n);
             Save();
         }
 
@@ -1230,7 +1380,7 @@ namespace TempNotes
         /// 外部程序；那时直接把原路径交给系统拖放即可，依然不需要副本。
         /// 如果原文件被移动/删除，界面上会标为失效，而不是留一堆僵尸副本。
         /// </summary>
-        public Attachment AddAttachment(Note n, string sourcePath, bool copyIntoLibrary = false)
+        public Attachment AddAttachment(Note n, string sourcePath, bool copyIntoLibrary = false, bool save = true)
         {
             string storedPath = sourcePath;
             string origName = Path.GetFileName(sourcePath);
@@ -1266,7 +1416,8 @@ namespace TempNotes
                 Linked = !copyIntoLibrary
             };
             n.Attachments.Add(a);
-            Touch(n);
+            TouchQuiet(n);
+            if (save) Save();
             return a;
         }
 

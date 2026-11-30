@@ -77,24 +77,40 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
      C# 那边每秒会扫一次磁盘，但绝不能在用户打字、拖卡片、输入法组词时重绘，
      否则光标会跳、拖动会断。这里只在状态真的变化时才发一条消息，开销可忽略。 */
   var _busySent = false;
+  var _lastTypingAt = 0;
+  function _markTyping() { _lastTypingAt = Date.now(); }
   function _isEditingNow() {
     var a = document.activeElement;
     if (!a) return false;
-    if (a.tagName === "TEXTAREA" || a.tagName === "INPUT") return true;
-    try { return !!(a.closest && a.closest("[contenteditable='true']")); } catch (e) { return false; }
+    var focused = a.tagName === "TEXTAREA" || a.tagName === "INPUT";
+    if (!focused) {
+      try { focused = !!(a.closest && a.closest("[contenteditable='true']")); } catch (e) { focused = false; }
+    }
+    if (!focused) return false;
+    // 以前只要焦点还在输入框就算「正在编辑」，于是一整天不刷新：
+    // 双机场景下另一台改了，这边点着输入框就永远不更新。改成「最近 1.2 秒真的在打字」。
+    return (Date.now() - _lastTypingAt) < 1200;
   }
   function _syncBusy() {
     var busy = false;
     try { busy = _isEditingNow() || !!_sortDragging || !!_attDrag; } catch (e) { busy = _isEditingNow(); }
-    if (busy === _busySent) return;
+    if (busy === _busySent) {
+      // 忙态要定期复核：停手 1.2 秒后应自动放开，否则 C# 永远收不到 busy|0。
+      if (busy) setTimeout(_syncBusy, 1300);
+      return;
+    }
     _busySent = busy;
     try { send("busy|" + (busy ? "1" : "0")); } catch (e2) { }
+    if (busy) setTimeout(_syncBusy, 1300);
   }
   function _syncBusySoon() { setTimeout(_syncBusy, 40); }
   document.addEventListener("focusin", _syncBusySoon, true);
   document.addEventListener("focusout", _syncBusySoon, true);
   document.addEventListener("compositionstart", _syncBusySoon, true);
   document.addEventListener("compositionend", _syncBusySoon, true);
+  document.addEventListener("keydown", _markTyping, true);
+  document.addEventListener("compositionupdate", _markTyping, true);
+  document.addEventListener("input", function () { _markTyping(); setTimeout(_syncBusy, 150); }, true);
   document.addEventListener("mouseup", _syncBusySoon, true);
   document.addEventListener("keyup", function () { setTimeout(_syncBusy, 250); }, true);
   window.addEventListener("blur", function () { setTimeout(_syncBusy, 120); });
@@ -1191,6 +1207,36 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     _dropLineOn = true;
   }
 
+  /* 快速甩动时，指针会一步跨到列表上沿那条「不属于任何卡片的边界带」
+     （输入框底边 = 第一张卡顶边），或一路甩到最底下。SortableJS 在这两处
+     命中不到卡片就整帧跳过，占位停在上一次的位置 —— 用户看到的是
+     「最上面几张不让位，松手落到第 2、3 位」，而且拖得越快越容易中，慢拖看不出来。
+     这里每帧按指针把占位钉到两端，判定口径与 Sortable 一致（越过卡片中线才换位），
+     所以不会跟它打架：它算对了这里是空操作，它跳过了这里补上。
+     松手前还会再钉一次（onEnd 里），避免最后一帧没跑到 rAF。 */
+  function pinDragItemByPointer() {
+    if (!_sortDragging || !_dragItem || !_dragZoneEl) return;
+    var py = pointerY();
+    if (py == null) return;
+    var cards = _dragZoneEl.querySelectorAll(".note");
+    if (!cards.length) return;
+    var first = cards[0];
+    var last = cards[cards.length - 1];
+    if (first !== _dragItem) {
+      var rf = first.getBoundingClientRect();
+      if (py < rf.top + rf.height / 2) {
+        try { _dragZoneEl.insertBefore(_dragItem, first); } catch (e0) { }
+        return;
+      }
+    }
+    if (last !== _dragItem) {
+      var rl = last.getBoundingClientRect();
+      if (py > rl.top + rl.height / 2) {
+        try { _dragZoneEl.appendChild(_dragItem); } catch (e1) { }
+      }
+    }
+  }
+
   /* ---------- 跨区视觉拦截：离开自己那一区就变淡 + 禁止标记 ---------- */
   function updateOutZoneHint() {
     try {
@@ -1287,6 +1333,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
           var rb = forceFallbackPos(fb, rb0);    // 返回钳制后的实际位置
           _lastFbTop = rb ? rb.top : rb0.top;    // 松手回弹的起点必须是「看得见的位置」
           updateLimitHint(rb);
+          pinDragItemByPointer();
         } else if (++dead > 12) {
           // 拖动中幽灵必须一直在。连续 12 帧没了 = 原生层把 mouseup 吞了
           // （热区抢走、窗口失焦、ClipCursor 边界），Sortable 永远收不了尾：
@@ -3049,6 +3096,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           if (outZone && _dragZoneEl) {
             try { outToTop = pointerY() < _dragZoneEl.getBoundingClientRect().top; } catch (e0) { }
           }
+          // 松手前最后钉一次：快甩时最后一帧可能没赶上 rAF，落点必须跟手一致
+          if (!outZone) { try { pinDragItemByPointer(); } catch (ePin) { } }
           _sortDragging = false; document.body.classList.remove("sorting");
           _dragInst = null;
           updateTopButton();
@@ -3625,7 +3674,11 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     // 选了在线引擎但还没填 Key：直接告诉用户去设置里填，别让他粘贴完发现没反应
     if (on) {
       var eng = settings.ocrEngine || "baidu";
-      if (eng === "baidu" && (!settings.ocrKey || !settings.ocrSecret)) {
+      // 密钥不再回显到页面（C# 只回 ocrKeySet 标记），所以判断「有没有配」要看标记，
+      // 不能只看输入框里有没有值，否则配好了也会被这里拦住。
+      var hasKey = !!settings.ocrKey || !!settings.ocrKeySet;
+      var hasSecret = !!settings.ocrSecret || !!settings.ocrSecretSet;
+      if (eng === "baidu" && (!hasKey || !hasSecret)) {
         showHint("先在设置里填百度 OCR 的 API Key / Secret Key", 4200);
         return;
       }
@@ -3895,6 +3948,17 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   /* ---------- C# 入口 ---------- */
   window.api = {
     setNotes: function (arr) {
+      // 拖动中重建列表 = 被拖的节点从 DOM 里消失，Sortable 的落点立刻算废
+      // （拖到最顶却落在第 2、3 位就是这个）。C# 侧 dragbegin 已置 busy 挡住绝大多数，
+      // 这里是兜底：只挡「同一批笔记、只是顺序/内容变了」的推送；
+      // 增删类（id 集合变了）照常放行 —— 宁可打断这次拖动，也不能把笔记弄丢。
+      if (_sortDragging && arr && arr.length === notes.length) {
+        var _sa = {}, _sb = {}, _sameSet = true;
+        for (var _ia = 0; _ia < arr.length; _ia++) _sa[arr[_ia].id] = 1;
+        for (var _ib = 0; _ib < notes.length; _ib++) _sb[notes[_ib].id] = 1;
+        for (var _ka in _sa) { if (!_sb[_ka]) { _sameSet = false; break; } }
+        if (_sameSet) return;
+      }
       var keep = wrapEl ? wrapEl.scrollTop : 0;
       notes = arr || [];
       notes.sort(function (a, b) {
