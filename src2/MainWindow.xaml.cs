@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Web.WebView2.Core;
@@ -132,6 +134,20 @@ namespace TempNotes2
         private const int WM_NCLBUTTONDOWN = 0x00A1;
         private const int WM_NCLBUTTONUP = 0x00A2;
         private const int HTCAPTION = 2;
+
+        // ---- 唤醒 / 显示变更 / DPI 变更后的 WebView2 缩放自检 ----
+        // 进程是 System-DPI-aware（150%）；WebView2 却是独立子窗口 + 独立浏览器进程，
+        // 合成窗口有自己的 DPI 上下文。2026-12-02 实测：S3 唤醒后它停在 96 DPI，整页按 1x
+        // 画在窗口左上 2/3、其余是底色；把窗口真实缩小再还原救不回来（那条路只重设 bounds，
+        // 不动 RasterizationScale）。所以下面这几个时刻必须主动校一次。
+        private const int WM_POWERBROADCAST = 0x0218;
+        private const int WM_DISPLAYCHANGE = 0x007E;
+        private const int WM_DPICHANGED = 0x02E0;
+        private const int PBT_APMRESUMESUSPEND = 0x0007;
+        private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+        private System.Windows.Threading.DispatcherTimer _wvResyncTimer;
+        private string _wvResyncReason = "";
+        private bool _wvResyncBusy;
 
         // ---- 拖窗帧率埋点：只在拖动期间累加，松手打一行日志，不参与任何行为 ----
         private readonly System.Diagnostics.Stopwatch _mvSw = new System.Diagnostics.Stopwatch();
@@ -770,6 +786,8 @@ namespace TempNotes2
                 var hwndState = new WindowInteropHelper(this).Handle;
                 if (hwndState != IntPtr.Zero)
                     LogMsg("窗口状态 " + WindowState + " style=0x" + GetWindowLong(hwndState, GWL_STYLE).ToString("X8"));
+                // 最小化→还原 / 从托盘显示都会走到这里：顺手校一次 WebView2 缩放。
+                if (WindowState != WindowState.Minimized) ScheduleWebViewResync("窗口状态 " + WindowState);
             }
             catch { }
         }
@@ -824,6 +842,215 @@ namespace TempNotes2
                 {
                     try { Web.CoreWebView2.ExecuteScriptAsync(js); } catch { }
                 }));
+            }
+            catch { }
+        }
+
+        // ================= WebView2 缩放自检 =================
+
+        /// <summary>把一次唤醒/显示变更/DPI 变更合并成一次自检：400ms 内多次触发只跑最后一遍。</summary>
+        private void ScheduleWebViewResync(string reason)
+        {
+            try
+            {
+                if (_wvResyncTimer == null)
+                {
+                    _wvResyncTimer = new System.Windows.Threading.DispatcherTimer
+                    {
+                        Interval = TimeSpan.FromMilliseconds(400)
+                    };
+                    _wvResyncTimer.Tick += (s, e) => { _wvResyncTimer.Stop(); RunWebViewResync(); };
+                }
+                _wvResyncReason = reason;
+                _wvResyncTimer.Stop();
+                _wvResyncTimer.Start();
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 量一次页面 innerWidth，和宿主宽度比：对得上就只留一行日志，对不上才动手。
+        /// 修的顺序：重推 RasterizationScale → 重载页面 → 都不行就让用户重启（托盘气泡）。
+        /// </summary>
+        private async void RunWebViewResync()
+        {
+            if (_wvResyncBusy) return;
+            _wvResyncBusy = true;
+            string reason = _wvResyncReason ?? "";
+            try
+            {
+                if (!IsVisible || WindowState == WindowState.Minimized) return;
+                var cw = Web == null ? null : Web.CoreWebView2;
+                if (cw == null || Web.ActualWidth < 10) return;
+
+                double dpi = 1;
+                try { dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { }
+                double zoom = 1;
+                try { zoom = Web.ZoomFactor > 0 ? Web.ZoomFactor : 1; } catch { }
+                double hostCss = Web.ActualWidth / zoom;      // 页面 CSS 宽度本该是这个数
+
+                double pageW = await MeasurePageWidth(cw);
+                double dpr = await MeasureDpr(cw);
+                double ctlScale = GetControllerScale(Web);      // 控制器自己认的缩放（=1 就是没跟上）
+                LogMsg("WebView2 缩放自检（" + reason + "）dpi=" + dpi.ToString("F2") +
+                       " ctl=" + (ctlScale > 0 ? ctlScale.ToString("F2") : "?") +
+                       " 宿主=" + hostCss.ToString("F0") +
+                       " 页面=" + (pageW > 0 ? pageW.ToString("F0") : "?") +
+                       " dpr=" + (dpr > 0 ? dpr.ToString("F2") : "?"));
+                string action = "正常";
+                if (IsScaleOff(pageW, dpr, hostCss, dpi) || (ctlScale > 0 && Math.Abs(ctlScale - dpi) > 0.01))
+                {
+                    // 2026-12-02 那次实测：draw 出来是 1x，但 innerWidth / devicePixelRatio 都还是对的
+                    // （448 / 1.5）—— 页面指标看不出问题，真正能定案的是控制器自己的 RasterizationScale
+                    // （故障时读出来是 1.00，正常 1.50）和内层 D3D 窗口被撑成 1.5 倍。所以这里两条都判。
+                    PushControllerScale(Web, dpi);
+                    action = "已重推缩放";
+                    await Task.Delay(350);
+                    pageW = await MeasurePageWidth(cw);
+                    dpr = await MeasureDpr(cw);
+                    if (IsScaleOff(pageW, dpr, hostCss, dpi))
+                    {
+                        try { cw.Reload(); } catch { }
+                        action = "已重载页面";
+                        await Task.Delay(900);
+                        pageW = await MeasurePageWidth(cw);
+                        dpr = await MeasureDpr(cw);
+                        if (IsScaleOff(pageW, dpr, hostCss, dpi))
+                        {
+                            action = "重载无效，需要重启随记";
+                            try
+                            {
+                                if (_tray != null)
+                                    _tray.ShowBalloonTip(6000, "随记",
+                                        "显示缩放没恢复（WebView2 醒来了但没跟上 150%），点托盘图标退出再开一次。",
+                                        System.Windows.Forms.ToolTipIcon.Warning);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                LogMsg("WebView2 缩放自检结论（" + reason + "）" + action +
+                       " → 页面=" + (pageW > 0 ? pageW.ToString("F0") : "?") +
+                       " dpr=" + (dpr > 0 ? dpr.ToString("F2") : "?"));
+            }
+            catch (Exception ex) { try { LogMsg("WebView2 缩放自检失败 " + ex.Message); } catch { } }
+            finally { _wvResyncBusy = false; }
+        }
+
+        /// <summary>页面视口宽度（CSS px）。</summary>
+        private static async Task<double> MeasurePageWidth(CoreWebView2 cw)
+        {
+            return await MeasureNumber(cw, "window.innerWidth");
+        }
+
+        /// <summary>页面看到的 devicePixelRatio。150% 缩放下应该是 1.5。</summary>
+        private static async Task<double> MeasureDpr(CoreWebView2 cw)
+        {
+            return await MeasureNumber(cw, "window.devicePixelRatio");
+        }
+
+        private static async Task<double> MeasureNumber(CoreWebView2 cw, string js)
+        {
+            try
+            {
+                string raw = await cw.ExecuteScriptAsync(js);
+                double v;
+                if (double.TryParse((raw ?? "").Trim('"'), out v)) return v;
+            }
+            catch { }
+            return -1;
+        }
+
+        private static bool IsScaleOff(double pageW, double dpr, double hostCss, double dpi)
+        {
+            if (pageW > 0 && Math.Abs(pageW - hostCss) > 4) return true;
+            if (dpr > 0 && Math.Abs(dpr - dpi) > 0.05) return true;
+            return false;
+        }
+
+        /// <summary>演练用：只把 RasterizationScale 按下去，不动 ShouldDetectMonitorScaleChanges。
+        /// 注意它压不住：控件下一次布局会把自己的缩放再推回去（实测 400ms 内就回到 1.5），
+        /// 所以这个开关的作用只是验证 FindController 摸得到控制器（日志里 ctl= 有值），不是复现故障。</summary>
+        private static void ForceControllerScale(object webView, double scale)
+        {
+            try
+            {
+                object ctl = FindController(webView);
+                if (ctl == null) return;
+                var p = ctl.GetType().GetProperty("RasterizationScale");
+                if (p != null) p.SetValue(ctl, scale, null);
+            }
+            catch { }
+        }
+
+        /// <summary>控制器当前的 RasterizationScale；取不到返回 -1。</summary>
+        private static double GetControllerScale(object webView)
+        {
+            try
+            {
+                object ctl = FindController(webView);
+                if (ctl == null) return -1;
+                var p = ctl.GetType().GetProperty("RasterizationScale");
+                if (p == null) return -1;
+                return Convert.ToDouble(p.GetValue(ctl, null));
+            }
+            catch { return -1; }
+        }
+
+        /// <summary>
+        /// 从 WPF 控件摸到 CoreWebView2Controller。1.0.4314 里 WebView2 直接继承 HwndHost，
+        /// 真正的实现放在内部的 WebView2Base（显式接口属性 IWebView2Private.webview2Base），
+        /// 控制器再挂在它身上。两步都是非公开成员，名字变了就返回 null，由 Reload 兜底。
+        /// </summary>
+        private static object FindController(object webView)
+        {
+            try
+            {
+                var t = webView.GetType();
+                object host = webView;
+                var pBase = t.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    .FirstOrDefault(p => p.Name.EndsWith("webview2Base", StringComparison.Ordinal)
+                                         && p.GetIndexParameters().Length == 0);
+                if (pBase != null) host = pBase.GetValue(webView, null);
+                if (host == null) return null;
+
+                for (var tt = host.GetType(); tt != null; tt = tt.BaseType)
+                {
+                    var p = tt.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                        .FirstOrDefault(x => x.Name == "CoreWebView2Controller" && x.GetIndexParameters().Length == 0);
+                    if (p != null) return p.GetValue(host, null);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// 重推 CoreWebView2Controller 的缩放：WebView2 的自动重算（ShouldDetectMonitorScaleChanges）
+        /// 在唤醒那一下没触发，这里手动让它重算一遍。值相同时它不会重发，所以先制造一次微小变化。
+        /// 取不到控制器就直接返回，后面还有 Reload 兜底。
+        /// </summary>
+        private static void PushControllerScale(object webView, double scale)
+        {
+            try
+            {
+                object ctl = FindController(webView);
+                if (ctl == null) return;
+                var tc = ctl.GetType();
+                var pScale = tc.GetProperty("RasterizationScale");
+                if (pScale != null)
+                {
+                    double cur = (double)pScale.GetValue(ctl, null);
+                    if (Math.Abs(cur - scale) < 0.001)
+                        pScale.SetValue(ctl, scale > 1 ? scale - 0.01 : 1.01, null);
+                    pScale.SetValue(ctl, scale, null);
+                }
+                var pDetect = tc.GetProperty("ShouldDetectMonitorScaleChanges");
+                if (pDetect != null)
+                {
+                    pDetect.SetValue(ctl, false, null);
+                    pDetect.SetValue(ctl, true, null);
+                }
             }
             catch { }
         }
@@ -1162,6 +1389,29 @@ namespace TempNotes2
                     },
                     // --no-open：自动化验证专用，点缩略图不真的去启动图片查看器
                     Array.IndexOf(Environment.GetCommandLineArgs(), "--no-open") >= 0);
+                // 自愈测试开关（同 --no-open / --msglog 一类的自动化口）：把 WebView2 缩放强制成 1.0，
+                // 复现「唤醒后整页按 1x 画在左上角」的样子，用来验证 RunWebViewResync 能不能修回来。
+                if (Array.IndexOf(Environment.GetCommandLineArgs(), "--break-scale") >= 0)
+                {
+                    cw.NavigationCompleted += (s6, e6) => Dispatcher.BeginInvoke(new Action(async () =>
+                    {
+                        ForceControllerScale(Web, 1.0);
+                        log("--break-scale：页面载入后把 WebView2 缩放强制成 1.0（自检演练），立即读回 ctl=" +
+                            GetControllerScale(Web).ToString("F2"));
+                        await Task.Delay(120);
+                        try
+                        {
+                            string iw = await cw.ExecuteScriptAsync("window.innerWidth");
+                            string dp = await cw.ExecuteScriptAsync("window.devicePixelRatio");
+                            log("--break-scale 复现后：innerWidth=" + iw + " dpr=" + dp);
+                        }
+                        catch { }
+                        // 当场跑，别等 400ms 合并：这个演练状态通常 1 秒内就被控件自愈了
+                        _wvResyncReason = "演练";
+                        RunWebViewResync();
+                    }));
+                }
+
                 _bridge.OnAttRects = _attDragHost.Update;
                 _bridge.OnAttHide = _attDragHost.HideAllForScroll;
                 _bridge.OnExtDrag = on => { try { _attDragHost.SetExternalDrag(on); } catch { } };
@@ -1498,6 +1748,7 @@ namespace TempNotes2
                 if (hwnd != IntPtr.Zero) ShowWindow(hwnd, 5); // SW_SHOW
                 Activate();
                 if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
+                ScheduleWebViewResync("从托盘显示");
                 LogMsg("显示窗口（系统还原动画）");
             }
             catch { try { Show(); } catch { } }
@@ -1634,6 +1885,20 @@ namespace TempNotes2
                     LogMsg("拖窗 " + dur + "ms 移动帧=" + _mvFrames + " 平均=" + avg +
                            "ms 最大=" + _mvMaxGap + "ms 最大滞后=" + _mvMaxLag + "px");
                 }
+            }
+            else if (msg == WM_POWERBROADCAST &&
+                     (wParam.ToInt32() == PBT_APMRESUMEAUTOMATIC || wParam.ToInt32() == PBT_APMRESUMESUSPEND))
+            {
+                LogMsg("系统唤醒：排一次 WebView2 缩放自检");
+                ScheduleWebViewResync("系统唤醒");
+            }
+            else if (msg == WM_DISPLAYCHANGE)
+            {
+                ScheduleWebViewResync("显示变更");
+            }
+            else if (msg == WM_DPICHANGED)
+            {
+                ScheduleWebViewResync("DPI 变更");
             }
             else if (WM_SHOW_INSTANCE != 0 && msg == (int)WM_SHOW_INSTANCE)
             {
