@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-11-30-2847";
+var APPJS_VER = "2026-12-01-2848";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -186,6 +186,13 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     _progEl.id = "prog";
     _progEl.innerHTML = '<div class="pgt"></div><div class="pgs"></div>' +
                         '<div class="pgb"><i></i></div>';
+    /* 等太久（源文件读不出来）时这张卡本身变成「取消」按钮：
+       点一下 = 把这一批没传完的 token 全 upcancel，卡片立刻收掉。 */
+    _progEl.addEventListener("click", function () {
+      if (!_progEl.__cancelable) return;
+      _progEl.__cancelable = false;
+      cancelUploads("已取消上传");
+    });
     document.body.appendChild(_progEl);
     return _progEl;
   }
@@ -201,6 +208,8 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
         el.classList.remove("ind");
         bar.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
       }
+      el.style.pointerEvents = el.__cancelable ? "auto" : "none";
+      el.style.cursor = el.__cancelable ? "pointer" : "";
       el.classList.add("show");
       clearTimeout(_progHideTimer);
     } catch (e) { }
@@ -1860,6 +1869,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
   var _dragFileCount = 1;
   var _dragHintShown = false;   // 一轮拖拽只提示一次「松开后开始导入」
   var _upCount = 0, _upFinished = 0;   // 这一批拖入几个文件、已完成几个（进度条阶段 2→3）
+  var _upCanceled = false;             // 用户点了进度卡取消：整批收尾时别再报「已保存」
   var _upChatZip = false;  // 这一批里有没有微信聊天记录包：那条路的进度由 C# 逐条回报、自己收尾
 var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还是文字/链接
   var _topScrollRaf = 0;
@@ -1966,6 +1976,17 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       _attRects = payload;
       send("attrects|" + payload);
     });
+  }
+
+  /* 「等动画跑完再补报一次」的合并定时器：同一批渲染/动画只留最后一次。
+     force=true 的报一定会穿过消息通道（不受 _attRects 去重影响）。 */
+  var _attResyncTimer = 0;
+  function scheduleAttResync(ms) {
+    if (_attResyncTimer) clearTimeout(_attResyncTimer);
+    _attResyncTimer = setTimeout(function () {
+      _attResyncTimer = 0;
+      try { reportAllAtts(true); } catch (e) { }
+    }, Math.max(80, ms || 0));
   }
 
   function updateTopButton() {
@@ -2576,6 +2597,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     //    同一帧里，浏览器只会画一次，用户看到的第一帧仍然是旧高度，所以不跳。
     // 这段动画靠「布局逐帧变化」带动下面的卡片，所以这一帧不能再叠加 FLIP。
     var boxAnim = false;
+    var animMs = 0;          // 这一轮最长的一段动画：报矩形要等它跑完再报（见 render 末尾）
     if (_flipPrev) {
       listEl.querySelectorAll(".note").forEach(function (c) {
         var p = _flipPrev[c.getAttribute("data-id")];
@@ -2604,6 +2626,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           }
         }
       });
+      if (boxAnim) animMs = Math.max(animMs, ATT_BOX_MS);
     }
 
     if (_flipPrev && !boxAnim) {
@@ -2628,6 +2651,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var m = moves[mi];
         var dist = Math.abs(m.d);
         var dur = Math.round(Math.max(420, Math.min(1200, 300 + dist * 0.55)));
+        if (dur > animMs) animMs = dur;
         try {
           m.el.animate([{ transform: "translateY(" + m.d + "px)" }, { transform: "none" }],
             { duration: dur, easing: "cubic-bezier(.45,0,.25,1)" });
@@ -2637,6 +2661,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     _flipPrev = null;
     syncScrollbarGutter();
     syncAllExpand();
+    /* 上面这一段（FLIP 位移用的是 transform、附件区是 height 过渡）会让
+       getBoundingClientRect 在动画中途就变样。开头那次 reportAllAtts 是 rAF 里量的，
+       正好落在动画刚开始的几帧上 —— 量到的全是「动画中途位置」，而热区是原生小窗，
+       它会照着这个错位摆一整个下午（用户 2026-12-01 实测：点第一条待办打开了另一条的附件）。
+       动画真正停下来之后再强制全量重报一次，把缓存覆盖成最终位置。 */
+    scheduleAttResync(animMs + 120);
   }
 
   /* 滚动条宽度补偿：窗口宽度固定时，滚动条一出现就会把卡片挤窄 6px。
@@ -3999,6 +4029,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
                   ],
                   { duration: 620, easing: "cubic-bezier(.16,1,.3,1)", fill: "none" }
                 );
+                scheduleAttResync(760);   // 新卡这条 620ms 动画跑完再重报一次矩形
               } catch (e1) { }
             }
           } catch (e2) { }
@@ -5435,6 +5466,14 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
      C# 收到哪片写哪片，收完再搬进 blobs 建附件。
      上传卡就长在刚才那个虚线占位槽的位置：进度环 → 完成 → 失败，全在原地表达。 */
   var UP_CHUNK = 8 * 1024 * 1024;   // 8MB：微信聊天记录动辄几百 MB，2MB 一片要几百次往返
+  /* 源文件读不出来时的判据（微信还在下载 / 文件被别的程序占着）：
+     · 连续 UP_STALL_MS 没有一片读成功 → 进度卡换成横扫条 + 「等待源文件」；
+     · 连续 UP_CANCEL_MS → 卡片可点，点一下取消这一批；
+     · 空片/读错误分别重试 UP_EMPTY_RETRY / UP_READ_RETRY 次（各约 1~2 分钟）。 */
+  var UP_STALL_MS = 3000;
+  var UP_CANCEL_MS = 30000;
+  var UP_EMPTY_RETRY = 240;
+  var UP_READ_RETRY = 20;
   var RING_R = 15;
   var RING_C = 2 * Math.PI * RING_R;
   var _uploads = {};          // token → { tile, name, size, done }
@@ -5469,18 +5508,62 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
 
   /* 汇总所有分片的真实字节数 → 进度条上的百分比 */
   function progUpdateUploads() {
-    var total = 0, done = 0, cur = "";
+    var total = 0, done = 0, cur = "", idleMax = 0;
+    var now = Date.now();
     for (var k in _uploads) {
       var u = _uploads[k];
       if (!u) continue;
       total += u.size || 0;
       done += (u.size || 0) * (u.done ? 1 : (u.prog || 0));
-      if (!u.done) cur = u.name || cur;
+      if (!u.done) {
+        cur = u.name || cur;
+        var idle = now - (u.lastAt || now);
+        if (idle > idleMax) idleMax = idle;
+      }
     }
     if (!total) return;
+    /* 真实字节迟迟不动 = 源文件读不出来（微信还在下载 / 被其它程序占着）。
+       以前这里一直显示「0 MB / 128 MB」+ 一条 0% 的死条，看上去就是卡死。
+       现在换成横扫条 + 说明 + 已等秒数，30 秒后卡片可点取消。 */
+    if (idleMax >= UP_STALL_MS) {
+      if (_progEl) _progEl.__cancelable = idleMax >= UP_CANCEL_MS;
+      progShow("等待源文件…",
+        fmtMB(done) + " / " + fmtMB(total) + (cur ? ("   " + cur) : "") +
+        "   已等 " + Math.round(idleMax / 1000) + " 秒" +
+        (idleMax >= UP_CANCEL_MS ? "（点这里取消）" : "（可能还在下载）"), null);
+      return;
+    }
+    if (_progEl) _progEl.__cancelable = false;
     var pct = done / total * 100;
     progShow("② 正在传输",
       fmtMB(done) + " / " + fmtMB(total) + (cur ? ("   " + cur) : ""), pct);
+  }
+
+  /* 只要还有没传完的，就每秒刷一次进度卡：卡住的也能自己变成「等待源文件」。 */
+  var _upWatchTimer = 0;
+  function ensureUpWatch() {
+    if (_upWatchTimer) return;
+    _upWatchTimer = setInterval(function () {
+      var any = false;
+      for (var k in _uploads) { if (_uploads[k] && !_uploads[k].done) { any = true; break; } }
+      if (!any) { clearInterval(_upWatchTimer); _upWatchTimer = 0; return; }
+      try { progUpdateUploads(); } catch (e) { }
+    }, 1000);
+  }
+
+  /* 取消这一批还没传完的：告诉 C# 删临时文件，占位块标失败、卡片收起。 */
+  function cancelUploads(why) {
+    var any = false;
+    for (var k in _uploads) { if (_uploads[k] && !_uploads[k].done) { any = true; break; } }
+    if (!any) return;
+    _upCanceled = true;             // 先立旗：upFinish 收尾时才不会报「已保存」
+    for (var k2 in _uploads) {
+      var u = _uploads[k2];
+      if (!u || u.done) continue;
+      try { send("upcancel|" + k2); } catch (e) { }
+      upFinish(k2, false, why || "已取消上传");
+    }
+    try { progHide(200); } catch (e2) { }
   }
 
   function shelfAdd(tiles) {
@@ -5514,7 +5597,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (pc) pc.textContent = ok ? "✓" : "!";
     if (!ok) {
       st.tile.title = why || "复制失败";
-      showHint("复制失败：" + (why || st.name), 3600);
+      // 「已取消上传」不算失败：不弹那声「复制失败：…」，否则取消一下像出错了
+      if (!(why && why.indexOf("已取消") === 0)) showHint("复制失败：" + (why || st.name), 3600);
       // 失败的块点一下就撤掉，不留在列表里碍眼
       st.tile.addEventListener("click", function () {
         try { if (st.tile.parentNode) st.tile.parentNode.removeChild(st.tile); } catch (e) { }
@@ -5525,8 +5609,13 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     shelfIdle();
     _upFinished++;
     if (_upCount > 0 && _upFinished >= _upCount) {
-      var batchN = _upCount, isChat = _upChatZip;
-      _upCount = 0; _upFinished = 0; _upChatZip = false;
+      var batchN = _upCount, isChat = _upChatZip, canceled = _upCanceled;
+      _upCount = 0; _upFinished = 0; _upChatZip = false; _upCanceled = false;
+      if (canceled) {
+        // 整批被用户取消：别再报「已保存」，直接收卡片
+        progHide(120);
+        return;
+      }
       if (isChat) {
         // 微信聊天记录包：C# 拿到文件后开始解压拆条，会在这条提示上按真实条数回报，
         // 拆完自己发 progStage(0) 收掉（见 Bridge.UpBatchStep）。这里只管先把话说明白。
@@ -5546,11 +5635,11 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     // 微信「多选消息 → 拖出」生成的是 聊天记录_20261119_110916.zip（C# 的 WeChatRecord.NameRx 同一套规则）。
     // 只有这类包才需要「正在解压并建立待办」那句话，别的文件传完就结束了。
     try { if (/^聊天记录[_-]?\d{8}[_-]\d{6}\.zip$/i.test(String(file.name || ""))) _upChatZip = true; } catch (e0) { }
-    _uploads[token] = { tile: tile, name: file.name, size: file.size, done: false };
+    _uploads[token] = { tile: tile, name: file.name, size: file.size, done: false, lastAt: Date.now() };
     var name = String(file.name || "file").replace(/[|\r\n]/g, "_");
     send("upbegin|" + token + "|" + targetId + "|" + name + "|" + file.size);
 
-    var off = 0;
+    var off = 0, emptyTry = 0, errTry = 0;
     function step() {
       var st = _uploads[token];
       if (!st || st.done) return;
@@ -5566,22 +5655,39 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       fr.onload = function () {
         var s = String(fr.result || "");
         var k = s.indexOf(",");
-        send("upchunk|" + token + "|" + (k >= 0 ? s.slice(k + 1) : ""));
+        var payload = k >= 0 ? s.slice(k + 1) : "";
+        /* 源文件还没写完时读回来是空串。绝不能推进 off —— 否则缺字节的文件会被
+           当成完整附件落盘（C# 的总字节校验也会对不上）。原地等，等微信写完再读。 */
+        if (!payload && end > off) {
+          if (emptyTry++ < UP_EMPTY_RETRY) { setTimeout(step, 500); return; }
+          try { send("upcancel|" + token); } catch (e2) { }
+          upFinish(token, false, "源文件读不出内容（可能还在下载）");
+          return;
+        }
+        emptyTry = 0;
+        errTry = 0;
+        send("upchunk|" + token + "|" + payload);
         off = end;
+        st.lastAt = Date.now();
         upProgress(token, off / Math.max(1, file.size));
         setTimeout(step, 0);
       };
       fr.onerror = function () {
+        /* 微信/网盘还在写文件时单片读取会直接报错：先重试一段时间，
+           别一秒就把「还在下载」判成「复制失败」。 */
+        if (errTry++ < UP_READ_RETRY) { setTimeout(step, 600); return; }
         try { send("upcancel|" + token); } catch (e2) { }
-        upFinish(token, false, "文件读取失败");
+        upFinish(token, false, "文件读取失败（可能还在下载/被占用）");
       };
       try { fr.readAsDataURL(file.slice(off, end)); }
       catch (err) {
+        if (errTry++ < UP_READ_RETRY) { setTimeout(step, 600); return; }
         try { send("upcancel|" + token); } catch (e3) { }
-        upFinish(token, false, "文件读取失败");
+        upFinish(token, false, "文件读取失败（可能还在下载/被占用）");
       }
     }
     step();
+    ensureUpWatch();
   }
 
   document.addEventListener("drop", function (e) {

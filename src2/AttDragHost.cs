@@ -53,6 +53,13 @@ namespace TempNotes2
             /// 光标离开或本程序被别的程序盖住时必须立刻收回去。
             /// </summary>
             public bool HoverOnly;
+            /// <summary>
+            /// 最近一轮页面上报里还有它（= 这个附件此刻真的在屏幕上）。
+            /// 页面不再上报时必须置 false：坐标缓存随之作废，悬停计时器不许再把它
+            /// 在旧位置「复活」—— 否则就是一颗隐形按钮：点第一条待办的正文，
+            /// 打开的是另一条待办的附件（2026-12-01 实测）。
+            /// </summary>
+            public bool GeoOk;
         }
 
         /// <summary>删除角标热区边长（CSS 像素，锚在附件方块右上角）</summary>
@@ -232,7 +239,22 @@ namespace TempNotes2
             // 系统移动循环被卡住，窗口就会一顿一顿地追鼠标。
             // 坐标不会丢：拖动结束 320ms 后的 RestoreAfterMove 会让页面重新全量上报。
             if (_ownerMoving || _settlePending) return;
-            if (string.IsNullOrEmpty(payload)) { HideAll("页面没有可见附件"); return; }
+            if (string.IsNullOrEmpty(payload))
+            {
+                // 页面说「一个可见附件都没有」：所有热区的旧坐标一律作废。
+                // 以前这里只把窗口收到屏幕外、坐标原样留着，于是早就滚走的附件
+                // 还能在旧位置被悬停计时器「复活」—— 那就是一颗隐形按钮：
+                // 点第一条待办的正文，打开的是另一条待办的附件（2026-12-01 实测）。
+                foreach (var kv in _live)
+                {
+                    var e0 = kv.Value;
+                    e0.GeoOk = false;
+                    e0.HoverOnly = false;
+                    e0.Raised = false;
+                }
+                HideAll("页面没有可见附件");
+                return;
+            }
             // 批量模式：一条热区都不建，页面自己接管全部点击（只做选中）
             if (_noHotzones) return;
 
@@ -271,6 +293,7 @@ namespace TempNotes2
                     _live[id] = e;
                     tCreate += _perfWatch.ElapsedTicks - tMark;
                 }
+                e.GeoOk = true;          // 本轮页面还在报它：坐标可信
                 e.Path = _pathOf(id);
                 e.CssX = x;
                 e.CssY = y;
@@ -332,6 +355,7 @@ namespace TempNotes2
             {
                 var e0 = kv.Value;
                 if (seen.Contains(kv.Key)) { e0.UnseenAt = DateTime.MinValue; continue; }
+                e0.GeoOk = false;      // 本轮没上报 = 页面上看不到它，坐标作废（不许复活）
                 if (IsBusy(e0)) continue;
                 if (e0.UnseenAt == DateTime.MinValue) { e0.UnseenAt = nowAt; continue; }
                 if ((nowAt - e0.UnseenAt).TotalMilliseconds > 1500) dead.Add(kv.Key);
@@ -550,6 +574,14 @@ namespace TempNotes2
                 try
                 {
                     if (e.Win == null) continue;
+                    // 只摆「此刻还在页面上」的那些：以前无条件 Place，等于把已经滚走的
+                    // 附件热区一起搬回屏幕（拖一下窗口就凭空多出一批隐形按钮）。
+                    if (!e.GeoOk)
+                    {
+                        e.PlacedX = double.NaN; e.PlacedY = double.NaN;
+                        if (!e.Parked) Park(e);
+                        continue;
+                    }
                     e.PlacedX = double.NaN; e.PlacedY = double.NaN;
                     Place(e, e.CssX, e.CssY);
                 }
@@ -698,6 +730,19 @@ namespace TempNotes2
                     {
                         var e = kv.Value;
                         if (e.Win == null) continue;
+                        // 页面最新一轮没报过它（附件已经不在屏幕上）：这条热区是幽灵，
+                        // 既不许「悬停唤起」，也先把临时亮起来的那一个收回去。
+                        if (!e.GeoOk)
+                        {
+                            if (e.HoverOnly)
+                            {
+                                SetHover(e, false);
+                                e.HoverOnly = false;
+                                e.Raised = false;
+                                Park(e);
+                            }
+                            continue;
+                        }
                         // 用摆位时缓存的屏幕矩形，省掉每 110ms 对每个窗各一次 GetWindowRect。
                         double l = e.ScrL, t = e.ScrT, r2 = e.ScrR, b2 = e.ScrB;
                         if (r2 <= l || b2 <= t)
