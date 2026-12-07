@@ -40,4 +40,18 @@ web.bak-*/
 *.mp4
 
 # ===== 旧版 v1 外壳（已废弃，仅留本地） =====
-src/
+# 只忽略仓库根下的 src/，安卓工程的 app/src 不能跟着被吞
+/src/
+
+# ===== 安卓端（Gradle 产物不入库） =====
+android/build/
+android/.gradle/
+android/local.properties
+android/.idea/
+android/app/build/
+*.jks
+*.keystore
+
+# 例外：安卓资源里的图片要入库（上面的 *.png 通配会把图标吞掉）
+!android/app/src/main/res/**
+!android/app/src/main/res/**/*.png
