@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>随记</title>
-<link rel="stylesheet" href="style.css?v=2846c">
+<link rel="stylesheet" href="style.css?v=2851.1b">
 </head>
 <body>
 
@@ -73,57 +73,79 @@
   <!-- 批量设优先级的菜单（和单条改色同一个外观，位置跟着「优先级」按钮走） -->
   <div class="colorpop" id="pripop"></div>
 
+  <!-- 确认弹窗：和设置/回收站同一套面板外观（原来是系统 confirm()，
+       在 WebView2 里会飘到页面顶部、还是浅色系统样式，跟整页不搭） -->
+  <div class="panel" id="askdlg">
+    <div class="box">
+      <div class="hd"><b id="askTitle">确认</b></div>
+      <div class="bd">
+        <div class="asktext" id="askText"></div>
+      </div>
+      <div class="askft">
+        <button class="ghost" id="askCancel" type="button">取消</button>
+        <button class="primary" id="askOk" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
   <div class="panel" id="settings">
     <div class="box">
       <div class="hd"><b>设置</b><span class="x" id="setClose">✕</span></div>
       <div class="bd">
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">配色</div>
-        <div class="palettes" id="palettes"></div>
-        <div class="row" style="margin-top:12px"><span class="k">拖到边界的提示色</span><span class="edgecols" id="edgeColors"></span></div>
-        <div class="row"><span class="k">提示闪烁节奏</span><span class="edgepulse" id="edgePulses"></span></div>
+        <div class="sgroup">
+          <div class="sgt">外观</div>
+          <div class="palettes" id="palettes"></div>
+          <div class="row"><span class="k">拖到边界的提示色</span><span class="edgecols" id="edgeColors"></span></div>
+          <div class="row"><span class="k">提示闪烁节奏</span><span class="edgepulse" id="edgePulses"></span></div>
+        </div>
 
-        <div class="sep"></div>
-        <div class="secttl">优先级名称</div>
-        <div class="labelgrid" id="labelGrid"></div>
-        <div class="datanote">给每条优先级起个名字（最多 5 个字），它会显示在待办条左上角，也可以拿来筛选；留空就不显示。名字属于颜色本身，两端共用同一份。</div>
+        <div class="sgroup">
+          <div class="sgt">分类名称</div>
+          <div class="labelgrid" id="labelGrid"></div>
+          <div class="datanote">给每条分类起个名字（最多 5 个字），它会显示在待办条左上角，也可以拿来筛选；留空就不显示。名字属于颜色本身，桌面和手机共用同一份。</div>
+        </div>
 
-        <div style="height:14px"></div>
-        <div class="row"><span class="k">开机自启</span><span class="switch" id="swAuto"><i></i></span></div>
-        <div class="row"><span class="k">右键设为已完成</span><span class="switch" id="swRight"><i></i></span></div>
-        <div class="row"><span class="k">回收站</span><span class="go" id="rowTrash">打开 ›</span></div>
-        <div class="row"><span class="k">关闭窗口时收进托盘</span><span class="switch" id="swClose"><i></i></span></div>
+        <div class="sgroup">
+          <div class="sgt">操作习惯</div>
+          <div class="row"><span class="k">开机自启</span><span class="switch" id="swAuto"><i></i></span></div>
+          <div class="row"><span class="k">右键设为已完成</span><span class="switch" id="swRight"><i></i></span></div>
+          <div class="row"><span class="k">关闭窗口时收进托盘</span><span class="switch" id="swClose"><i></i></span></div>
+        </div>
 
-        <div class="sep"></div>
-        <div class="secttl">截图识别（OCR）</div>
-        <div class="row"><span class="k">识别引擎</span>
-          <select class="ocrsel" id="ocrEngine">
-            <option value="baidu">百度 OCR（免费 1000 次/月）</option>
-            <option value="space">OCR.space（免注册）</option>
-            <option value="system">Windows 自带（离线）</option>
-          </select>
+        <div class="sgroup">
+          <div class="sgt">截图识别（OCR）</div>
+          <div class="row"><span class="k">识别引擎</span>
+            <select class="ocrsel" id="ocrEngine">
+              <option value="baidu">百度 OCR（免费 1000 次/月）</option>
+              <option value="space">OCR.space（免注册）</option>
+              <option value="system">Windows 自带（离线）</option>
+            </select>
+          </div>
+          <div class="ocrtune" id="ocrSpaceBox" style="display:none">
+            <input class="lgin ocrkey" id="ocrSpaceKey" type="text" spellcheck="false" autocomplete="off" placeholder="OCR.space Key（留空用免费演示额度）">
+          </div>
+          <div class="ocrtune" id="ocrBaiduBox">
+            <input class="lgin ocrkey" id="ocrKey" type="text" spellcheck="false" autocomplete="off" placeholder="百度 API Key">
+            <input class="lgin ocrkey" id="ocrSecret" type="text" spellcheck="false" autocomplete="off" placeholder="百度 Secret Key">
+          </div>
+          <div class="datarow">
+            <button id="btnOcrSave">保存</button>
+            <button id="btnOcrTest" class="btnghost">测试</button>
+          </div>
+          <div class="datanote">百度：登录 cloud.baidu.com → 文字识别 → 创建应用，把 API Key / Secret Key 填进来，每月 1000 次免费。OCR.space 不用注册（演示额度有频率限制）。</div>
         </div>
-        <div class="ocrtune" id="ocrSpaceBox" style="display:none">
-          <input class="lgin ocrkey" id="ocrSpaceKey" type="text" spellcheck="false" autocomplete="off" placeholder="OCR.space Key（留空用免费演示额度）">
-        </div>
-        <div class="ocrtune" id="ocrBaiduBox">
-          <input class="lgin ocrkey" id="ocrKey" type="text" spellcheck="false" autocomplete="off" placeholder="百度 API Key">
-          <input class="lgin ocrkey" id="ocrSecret" type="text" spellcheck="false" autocomplete="off" placeholder="百度 Secret Key">
-        </div>
-        <div class="datarow" style="margin-top:6px">
-          <button id="btnOcrSave">保存</button>
-          <button id="btnOcrTest" style="background:transparent;border:1px solid var(--line);color:var(--text)">测试</button>
-        </div>
-        <div class="datanote">百度：登录 cloud.baidu.com → 文字识别 → 创建应用，把 API Key / Secret Key 填进来，每月 1000 次免费。OCR.space 不用注册（演示额度有频率限制）。</div>
 
-        <div class="sep"></div>
-        <div class="secttl">数据目录</div>
-        <div class="dataroot" id="dataRootPath">—</div>
-        <div class="datarow">
-          <button id="btnDataRoot">更改目录…</button>
-          <span class="dsize" id="dataSize">—</span>
+        <div class="sgroup">
+          <div class="sgt">数据</div>
+          <div class="dataroot" id="dataRootPath">—</div>
+          <div class="datarow">
+            <button id="btnDataRoot">更改目录…</button>
+            <span class="dsize" id="dataSize">—</span>
+          </div>
+          <div class="datanote">改成 OneDrive 里的文件夹即可跨端同步；换目录会把当前待办<b>移动</b>过去（源目录清空），并与目标目录已有数据按 id 合并去重。</div>
+          <div class="row" style="margin-top:8px"><span class="k">清理无主附件</span><span class="go" id="rowOrphan">检查 ›</span></div>
+          <div class="row"><span class="k">回收站（删除的待办，可恢复）</span><span class="go" id="rowTrash">打开 ›</span></div>
         </div>
-        <div class="row"><span class="k">清理无主附件</span><span class="go" id="rowOrphan">检查 ›</span></div>
-        <div class="datanote">改成 OneDrive 里的文件夹即可跨端同步；换目录会把当前待办<b>移动</b>过去（源目录清空），并与目标目录已有数据按 id 合并去重。</div>
       </div>
     </div>
   </div>
@@ -133,8 +155,8 @@
       <div class="hd"><b>回收站</b><span class="thmeta" id="trashMeta"></span><span class="x" id="trashClose">✕</span></div>
       <div class="bd">
         <div id="trashlist"></div>
-        <div style="margin-top:12px;text-align:right">
-          <button id="trashEmpty" style="background:transparent;border:1px solid var(--line);color:#e0796f;font:inherit;font-size:12px;padding:6px 12px;border-radius:8px;cursor:pointer">清空回收站</button>
+        <div class="trashft">
+          <button id="trashEmpty" class="btnghost" style="color:#e0796f;font-size:12px;padding:6px 12px;border-radius:8px;cursor:pointer">清空回收站</button>
         </div>
       </div>
     </div>
@@ -164,6 +186,6 @@
   </div>
 
   <script src="Sortable.min.js?v=2846"></script>
-  <script src="app.js?v=2847"></script>
+  <script src="app.js?v=2851.1a"></script>
 </body>
 </html>

@@ -38,6 +38,8 @@ web.bak-*/
 # ===== 截图 / 录屏 =====
 *.png
 *.mp4
+*.jpg
+*.jpeg
 
 # ===== 旧版 v1 外壳（已废弃，仅留本地） =====
 # 只忽略仓库根下的 src/，安卓工程的 app/src 不能跟着被吞
@@ -46,11 +48,23 @@ web.bak-*/
 # ===== 安卓端（Gradle 产物不入库） =====
 android/build/
 android/.gradle/
+android/.kotlin/
 android/local.properties
 android/.idea/
 android/app/build/
 *.jks
 *.keystore
+
+# ===== 安卓端构建产物 / 测试残留（不入库） =====
+android/*.apk
+*.apk
+android/big12.*
+android/_shots/
+android/_f84/
+android/_r84/
+android/_empty-blobs-*.txt
+android/_order-before.json
+android/_*.xml
 
 # 例外：安卓资源里的图片要入库（上面的 *.png 通配会把图标吞掉）
 !android/app/src/main/res/**

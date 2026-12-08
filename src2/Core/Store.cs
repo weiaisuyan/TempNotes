@@ -445,6 +445,20 @@ namespace TempNotes
 
             ApplyTombstones();                        // 别的机器删掉的，这里不要复活
             PruneTombstones();
+
+            // 假置顶清洗：已完成 / 回收站里的笔记不该带 pinned。老版本或同步写入会留下
+            // status!=0 && pinned=true，平时看不出来，一旦「取消完成」就会自己跳进置顶区。
+            int fakePins = 0;
+            foreach (var n in Db.Notes)
+            {
+                if (n == null || n.Status == 0 || !n.Pinned) continue;
+                n.Pinned = false;
+                n.UpdatedAt = Note.NowMs();
+                fakePins++;
+                try { WriteAtomic(NotePath(n.Id), NoteSer, n); } catch { }
+            }
+            if (fakePins > 0) Log("已清理 " + fakePins + " 条假置顶（非待办却带 pinned）");
+
             foreach (var n in Db.Notes) _written[n.Id] = Signature(n);
 
             int prunedOnLoad = PruneEmptyNotes();     // 启动即清掉历史遗留的空卡片
@@ -1422,20 +1436,59 @@ namespace TempNotes
         }
 
         /// <summary>附件实体移进 Windows 回收站（可从系统回收站恢复）。</summary>
+        /// <summary>
+        /// 把附件从待办上摘下来 —— 进「附件回收站」（Note.Removed），不删原文件。
+        /// 以前删了就是直接消失，只能靠「清理未引用文件」把它当孤儿扫出来；
+        /// 现在跟移动端一致：先能恢复，用户点了「彻底删除」才动磁盘。
+        /// </summary>
         public void DeleteAttachment(Note n, Attachment a, bool physical = true)
         {
             n.Attachments.Remove(a);
+            a.RemovedAt = Note.NowMs();
+            if (n.Removed == null) n.Removed = new List<Attachment>();
+            n.Removed.Add(a);
             Touch(n);
-            // 只有"纳管副本"才删实体；引用模式绝不碰用户的原始文件
             if (physical && !a.Linked)
             {
                 try
                 {
-                    if (File.Exists(a.StoredPath)) Native.RecycleBin.DeleteToRecycleBin(a.StoredPath);
+                    if (System.IO.File.Exists(a.StoredPath)) Native.RecycleBin.DeleteToRecycleBin(a.StoredPath);
                 }
                 catch { }
             }
             DeleteThumbFiles(a);
+        }
+
+        /// <summary>回收站里恢复一个附件：挪回 Attachments 末尾，文件一直在，不用搬。</summary>
+        public void RestoreAttachment(Note n, Attachment a)
+        {
+            if (n.Removed == null) return;
+            n.Removed.Remove(a);
+            a.RemovedAt = 0;
+            if (n.Attachments == null) n.Attachments = new List<Attachment>();
+            n.Attachments.Add(a);
+            Touch(n);
+            DeleteThumbFiles(a);   // 缩略图缓存作废，下一帧重新生成
+        }
+
+        /// <summary>
+        /// 彻底删掉回收站里的附件：这一步才动文件。
+        /// 纳管副本进 Windows 回收站（还能从系统那边捞回来）；引用模式绝不碰用户的原始文件。
+        /// 注意引用模式下只是从记录里抹掉，这是有意的 —— 不是我们复制进来的东西，不该由我们删。
+        /// </summary>
+        public void PurgeAttachment(Note n, Attachment a)
+        {
+            if (n.Removed != null) n.Removed.Remove(a);
+            if (!a.Linked)
+            {
+                try
+                {
+                    if (System.IO.File.Exists(a.StoredPath)) Native.RecycleBin.DeleteToRecycleBin(a.StoredPath);
+                }
+                catch { }
+            }
+            DeleteThumbFiles(a);
+            Touch(n);
         }
 
         public void MoveAttachment(Note n, Attachment a, int newIndex)
@@ -1559,7 +1612,11 @@ namespace TempNotes
         public void Purge(Note n)
         {
             if (n == null) return;
-            foreach (var a in (n.Attachments ?? new List<Attachment>()).ToList())
+            // 还挂着的 + 摘下来没收走的，都要处理：漏了 Removed 就会在 blobs 里留一批孤儿
+            var all = new List<Attachment>();
+            all.AddRange(n.Attachments ?? new List<Attachment>());
+            all.AddRange(n.Removed ?? new List<Attachment>());
+            foreach (var a in all)
             {
                 if (!a.Linked)
                 {
@@ -1570,11 +1627,23 @@ namespace TempNotes
             MarkDeleted(n.Id, Math.Max(Note.NowMs(), n.UpdatedAt));
             DeleteNoteFile(n.Id);
             Db.Notes.Remove(n);
+            // blobs\<noteId>\ 整个目录清干净：只删「空目录」是不够的，
+            // 上面按附件记录删，换了路径/历史遗留的文件会剩下，越积越多。
             try
             {
                 string dir = Path.Combine(BlobDir, n.Id);
-                if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0)
-                    Directory.Delete(dir);
+                if (Directory.Exists(dir))
+                {
+                    foreach (var f in Directory.GetFiles(dir))
+                    {
+                        try { Native.RecycleBin.DeleteToRecycleBin(f); } catch { }
+                    }
+                    foreach (var d in Directory.GetDirectories(dir))
+                    {
+                        try { Directory.Delete(d, true); } catch { }
+                    }
+                    if (Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
+                }
             }
             catch { }
         }
@@ -1644,7 +1713,32 @@ namespace TempNotes
                 foreach (var a in n.Attachments)
                 {
                     if (a == null || a.Linked || string.IsNullOrEmpty(a.StoredPath)) continue;
-                    if (File.Exists(a.StoredPath)) continue;
+                    if (File.Exists(a.StoredPath))
+                    {
+                        // 路径还在，但挂在「别的笔记」的 blob 目录下（复制/拆分笔记留下的）。
+                        // 桌面端能直接打开，手机端按 noteId 拼云端路径就会 404 → 这里补一份到本笔记目录。
+                        int bi = a.StoredPath.ToLowerInvariant().IndexOf("\\blobs\\");
+                        if (bi >= 0)
+                        {
+                            string rel0 = a.StoredPath.Substring(bi + 7);
+                            int sep0 = rel0.IndexOf('\\');
+                            if (sep0 > 0 && !string.Equals(rel0.Substring(0, sep0), n.Id, StringComparison.OrdinalIgnoreCase))
+                            {
+                                string own = Path.Combine(BlobDir, n.Id, Path.GetFileName(a.StoredPath));
+                                try
+                                {
+                                    if (!File.Exists(own))
+                                    {
+                                        Directory.CreateDirectory(Path.Combine(BlobDir, n.Id));
+                                        File.Copy(a.StoredPath, own, false);
+                                    }
+                                    a.StoredPath = own; fixedCount++;
+                                }
+                                catch { }
+                            }
+                        }
+                        continue;
+                    }
                     string cand = Path.Combine(BlobDir, n.Id, Path.GetFileName(a.StoredPath));
                     if (File.Exists(cand)) { a.StoredPath = cand; fixedCount++; }
                 }
@@ -1665,7 +1759,12 @@ namespace TempNotes
             foreach (var n in Db.Notes)
             {
                 if (n == null) continue;
-                foreach (var a in (n.Attachments ?? new List<Attachment>()))
+                // Removed 里的也要算「还在用」：它们在附件回收站里，随时可能被恢复，
+                // 漏了这一步「清理未引用文件」就会把回收站里的附件当孤儿删掉。
+                var inUse = new List<Attachment>();
+                inUse.AddRange(n.Attachments ?? new List<Attachment>());
+                inUse.AddRange(n.Removed ?? new List<Attachment>());
+                foreach (var a in inUse)
                 {
                     if (a == null) continue;
                     if (!string.IsNullOrEmpty(a.StoredPath))

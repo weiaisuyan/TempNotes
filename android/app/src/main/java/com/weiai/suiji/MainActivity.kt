@@ -1,0 +1,1962 @@
+package com.weiai.suiji
+
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var oauth: OAuthManager
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private var phase by mutableStateOf(Phase.BOOT)
+    private var email by mutableStateOf("")
+    private var notes by mutableStateOf<List<Note>>(emptyList())
+
+    /**
+     * 用户头像。基础包只申请了 Files.ReadWrite，没有 User.Read，`/me/photo` 会 403，
+     * 所以微软账号那张拿不到 —— 头像由用户自己从相册选，落在 filesDir/avatar.jpg。
+     * 没选过就显示账号首字母占位。
+     */
+    private var avatarBmp by mutableStateOf<ImageBitmap?>(null)
+    private fun avatarFile(): java.io.File = java.io.File(filesDir, "avatar.jpg")
+
+    private val pickAvatar = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.use { ins ->
+                        avatarFile().outputStream().use { outs -> ins.copyTo(outs) }
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+            if (ok) {
+                val bmp = withContext(Dispatchers.IO) {
+                    runCatching { BitmapFactory.decodeFile(avatarFile().absolutePath) }.getOrNull()
+                }
+                avatarBmp = bmp?.asImageBitmap()
+                banner = "头像已更新"
+            }
+        }
+    }
+
+    /** 回收站（status ≥ 2）。列表页只铺 status<2，所以这里单独存一份。 */
+    private var trashNotes by mutableStateOf<List<Note>>(emptyList())
+
+    /**
+     * 回收站里的附件：从所有笔记的 `removed` 汇总，带上宿主（恢复/彻底删都要写回那条笔记）。
+     * 按摘下来的时间倒序，最近删的在最上面。
+     */
+    private val trashAtts: List<TrashAtt>
+        get() = (notes + trashNotes)
+            .flatMap { n -> n.removed.map { TrashAtt(n, it) } }
+            .sortedByDescending { it.att.removedAt }
+    private var trashOpen by mutableStateOf(false)
+
+    /** 待确认「彻底删除」的回收站笔记。 */
+    private var purgeTarget by mutableStateOf<Note?>(null)
+
+    /** 待确认「清空回收站」。 */
+    private var emptyConfirm by mutableStateOf(false)
+
+    /** 待确认「清理」：把「已完成」里的全部移入回收站（跟桌面端 batchbar 的清理一致）。 */
+    private var cleanConfirm by mutableStateOf(false)
+
+    /** 待确认删除的附件（笔记 + 附件）。 */
+    private var attDeleteTarget by mutableStateOf<Pair<Note, Att>?>(null)
+
+    /** 附件上传 / 删除在飞。编辑页据此显示「正在上传…」并挡住重复点。 */
+    private var uploading by mutableStateOf(false)
+
+    /**
+     * 附件写入必须一条一条来：addAttachment / removeAttachment 都是
+     * 「读当前 json → 改 atts → 整份 PUT」，并发两次后写会吃掉先写的那条。
+     */
+    private val uploadLock = Mutex()
+
+    /** 多选（桌面端 batchbar 那套）：进入后点卡片=勾选，不再打开预览。 */
+    private var batchMode by mutableStateOf(false)
+    private var selected by mutableStateOf<Set<String>>(emptySet())
+
+    /**
+     * 拖动排序模式（桌面端 Sortable 那套）：进入后顶部只剩「取消 / 完成」，
+     * 卡片把手变三道横线，整卡只有上下拖这一种手势。
+     */
+    private var sortMode by mutableStateOf(false)
+    private var busy by mutableStateOf(false)
+
+    /** 只有「正在拉列表」才显示下拉圈；保存/删除/置顶不再触发刷新指示器。 */
+    private var refreshing by mutableStateOf(false)
+
+    /** 首屏同步进度：已到条数 / 总条数。都为 0 表示不显示进度条。 */
+    private var syncLoaded by mutableStateOf(0)
+    private var syncTotal by mutableStateOf(0)
+
+    /**
+     * 附件下载：一律在文件格里显示（进度环 / 下载按钮），不再占用顶部。
+     * key 是附件 id；离开表就是「没在下」。
+     */
+    private val dlProgress = androidx.compose.runtime.mutableStateMapOf<String, AttDl>()
+    /** 用户主动点开的、还没下完的附件：下载完成后才自动用外部 App 打开。预取/预览不碰它。 */
+    private val openAfterDownload = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    /** 用户点了「分享」但原件还没在本地：下完再弹分享面板（和上面的自动打开同一条通道）。 */
+    private val shareAfterDownload = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val dlJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val dlCancelled = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** 本次会话已经自动下过（成功或失败）的附件，避免每次刷新都重来一遍。 */
+    private val autoTried = java.util.HashSet<String>()
+    /** 缓存是否变化（下完 / 取消 / 删掉）：读它的组合会重算「已下载」 */
+    private var attVersion by mutableIntStateOf(0)
+    /** 超过这个大小的附件，点下载要先弹一次确认。 */
+    private var dlConfirm by mutableStateOf<Pair<Note, Att>?>(null)
+
+    private var banner by mutableStateOf<String?>(null)
+    private var editor by mutableStateOf<EditorState?>(null)
+
+    /* ---------- 设置（对齐桌面端 设置面板，落 SharedPreferences） ---------- */
+    private val prefs by lazy { getSharedPreferences("suiji_prefs", android.content.Context.MODE_PRIVATE) }
+    /** 个人中心 / 设置面板是否打开 */
+    private var settingsOpen by mutableStateOf(false)
+    private var themeId by mutableIntStateOf(9)
+    private var swipeToDone by mutableStateOf(true)
+    private var autoDl by mutableStateOf(true)
+    /** 链接默认打开方式：false = 系统默认浏览器，true = App 内 WebView（设置里可切） */
+    private var linkInApp by mutableStateOf(false)
+    /** 附件缓存占用（打开设置时算一次） */
+    private var cacheText by mutableStateOf("—")
+
+    /** 优先级名字（云端 随记/labels.json，和桌面端同一份）：顶部筛选条用它画「重要/工作/…」 */
+    private var labels by mutableStateOf(NotesRepo.EMPTY_LABELS)
+
+    /** 待确认删除的笔记：点「删除」先弹确认，同意后才改云端。 */
+    private var deleteTarget by mutableStateOf<Note?>(null)
+
+    /** 图片预览：哪条笔记、从第几张看起。 */
+    private var viewer by mutableStateOf<Pair<Note, String>?>(null)
+
+    /** 底部提示条（可撤销）。 */
+    private var snackbarMsg by mutableStateOf<String?>(null)
+    private var snackbarToken by mutableIntStateOf(0)
+
+    /** 这条提示能不能「撤销」。彻底删除是物理删除，不能给撤销按钮。 */
+    private var snackbarUndo by mutableStateOf(true)
+    private var pendingUndo: (() -> Unit)? = null
+
+    /**
+     * 系统分享进来的内容。登录/同步没就绪时先挂在这里，
+     * 等 READY 之后由 maybeApplyShare() 落地，避免「分享完没反应」。
+     */
+    private var sharedPayload by mutableStateOf<SharedPayload?>(null)
+
+    /** 分享进来的纯文字：塞进输入框让用户先看一眼再保存。 */
+    private var composerPrefill by mutableStateOf("")
+    private var composerPrefillToken by mutableLongStateOf(0L)
+
+    private data class SharedPayload(val text: String, val uris: List<Uri>)
+
+    /** 目录 ID 的缓存失效（404）后最多自愈一次，避免死循环重试。 */
+    private var folderIdReloaded = false
+
+    /** 在飞的列表加载。用它做互斥，避免多路 refresh 互相覆盖。 */
+    private var loadJob: Job? = null
+
+    private var graph: GraphClient? = null
+    private var folderId: String? = null
+    private var blobsId: String? = null
+    private var deletedId: String? = null
+
+    private fun noteCache(): java.io.File = java.io.File(cacheDir, "notes")
+    private fun thumbCache(): java.io.File = java.io.File(cacheDir, "thumbs")
+
+    /**
+     * 收键盘。从输入框直接进笔记页时，键盘会留在屏幕上把内容挡掉一半；
+     * 这里顺手把焦点也清掉，否则 Compose 的输入框会立刻把键盘抢回来。
+     */
+    private fun hideIme() {
+        runCatching {
+            val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
+            currentFocus?.let {
+                imm.hideSoftInputFromWindow(it.windowToken, 0)
+                it.clearFocus()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        oauth = OAuthManager(this)
+
+        // 先恢复设置再 setContent：主题色一进场就是用户选的那套，不会闪一下默认绿
+        themeId = prefs.getInt("theme", 9)
+        applyTheme(themeId)
+
+        // 头像：读上次从相册选的那张（没有就保持首字母占位）
+        scope.launch {
+            avatarBmp = withContext(Dispatchers.IO) {
+                runCatching {
+                    val f = avatarFile()
+                    if (f.exists()) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+                }.getOrNull()
+            }
+        }
+        swipeToDone = prefs.getBoolean("swipe_done", true).also { SwipeToDone = it }
+        autoDl = prefs.getBoolean("auto_dl", true).also { AutoDownloadSmall = it }
+        linkInApp = prefs.getBoolean("link_inapp", false).also { LinkInApp = it }
+        // 卡片正文里的链接：统一点这里分发（系统浏览器 / App 内 WebView）
+        LinkHandler = { url -> runOnUiThread { openLink(url) } }
+        // 附件分享角标：先确保原件在本地，再交给系统分享
+        ShareAttHandler = { n, a -> runOnUiThread { requestShare(n, a) } }
+
+        setContent {
+            SuijiTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
+                    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
+                    SuijiApp(
+                        phase = phase,
+                        email = email,
+                        notes = notes,
+                        trashNotes = trashNotes,
+                        trashAtts = trashAtts,
+                        trashOpen = trashOpen,
+                        purgeTarget = purgeTarget,
+                        busy = busy,
+                        refreshing = refreshing,
+                        labels = labels,
+                        // 先本地生效（拖完立刻按新顺序排，不等云端回包），再后台写 labels.json
+                onLabelOrder = { order ->
+                    labels = labels.copy(order = order)
+                    saveLabelOrder(order)
+                },
+                        syncLoaded = syncLoaded,
+                        syncTotal = syncTotal,
+                        // 下载进度与状态在下面统一接线（dlProgress / isAttCached / onDownloadAtt）
+                        dlProgress = dlProgress,
+                        isAttCached = { n, a -> isAttCached(n, a) },
+                        onDownloadAtt = { n, a -> requestDownload(n, a) },
+                        onPrefetchMedia = { n, a -> startDownload(n, a) },
+                        onCancelDownload = { n, a -> cancelDownload(n, a) },
+                        banner = banner,
+                        editor = editor,
+                        deleteTarget = deleteTarget,
+                        viewer = viewer,
+                        snackbar = snackbarMsg,
+                        snackbarToken = snackbarToken,
+                        snackbarUndo = snackbarUndo,
+                        onLogin = { login() },
+                        onRefresh = { refresh(feedback = true) },
+                        onLogout = { logout() },
+                        onDismissBanner = { banner = null },
+                        onCreate = { text -> quickCreate(text) },
+                        onOpen = { n -> hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = false) },
+                        onEdit = { n -> hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = true) },
+                        onPin = { n -> togglePin(n) },
+                        onDone = { n -> toggleDone(n) },
+                        onColor = { n, hex -> setColor(n, hex) },
+                        onDeleteRequest = { n -> editor = null; deleteTarget = n },
+                        onDeleteConfirm = { deleteTarget?.let { trash(it) } },
+                        onDeleteCancel = { deleteTarget = null },
+                        onOpenTrash = { trashOpen = true },
+                        onOpenProfile = {
+                            settingsOpen = true
+                            refreshCacheSize()
+                        },
+                        avatar = avatarBmp,
+                        onCloseTrash = { trashOpen = false; purgeTarget = null },
+                        onRestoreTrash = { n -> restoreFromTrash(n) },
+                        onRestoreTrashAtt = { n, a -> restoreTrashAtt(n, a) },
+                        onPurgeTrashAtt = { n, a -> purgeTrashAtt(n, a) },
+                        onPurgeRequest = { n -> purgeTarget = n },
+                        onPurgeConfirm = { purgeTarget?.let { purge(it) } },
+                        onPurgeCancel = { purgeTarget = null },
+                        emptyConfirm = emptyConfirm,
+                        onEmptyRequest = { emptyConfirm = true },
+                        onEmptyConfirm = { emptyTrash() },
+                        onEmptyCancel = { emptyConfirm = false },
+                        batchMode = batchMode,
+                        selected = selected,
+                        onSelect = { n -> if (!batchMode) enterBatch(n) else toggleSelect(n) },
+                        onBatchExit = { exitBatch() },
+                        onBatchEnter = { hideIme(); enterBatch() },
+                        onBatchAll = { selected = notes.map { it.itemId }.toSet() },
+                        onBatchStatus = { st -> batchStatus(st) },
+                        onBatchColorPick = { hex -> batchColor(hex) },
+                        onBatchDelete = { batchTrash() },
+                        onBatchCleanRequest = { cleanConfirm = true },
+                        cleanConfirm = cleanConfirm,
+                        onCleanConfirm = { cleanDone() },
+                        onCleanCancel = { cleanConfirm = false },
+                        attDeleteTarget = attDeleteTarget,
+                        onAttDeleteRequest = { n, a -> attDeleteTarget = n to a },
+                        onAttDeleteNow = { n, a -> removeAttachment(n, a) },
+                        onAttDeleteConfirm = { attDeleteTarget?.let { (n, a) -> removeAttachment(n, a) } },
+                        onAttDeleteCancel = { attDeleteTarget = null },
+                        uploading = uploading,
+                        onAddPicked = { uri -> addPicked(uri) },
+                        onCreateWithFiles = { text, uris -> createWithFiles(text, uris) },
+                        dlConfirm = dlConfirm,
+                        onDownloadConfirm = {
+                            dlConfirm?.let { (n, a) -> dlConfirm = null; startDownload(n, a) }
+                        },
+                        onDownloadCancel = { dlConfirm = null },
+                        sortMode = sortMode,
+                        composerPrefill = composerPrefill,
+                        composerPrefillToken = composerPrefillToken,
+                        onSortEnter = {
+                            hideIme()
+                            selected = emptySet()
+                            batchMode = false
+                            sortMode = true
+                        },
+                        onSortDone = { ordered ->
+                            sortMode = false
+                            applyOrder(ordered)
+                        },
+                        onSortCancel = { sortMode = false },
+                        onOpenMedia = { n, attId -> viewer = n to attId },
+                        onOpenFile = { n, a -> openAttachment(n, a) },
+                        onCloseViewer = { viewer = null },
+                        onSave = { text -> saveEditor(text) },
+                        onEditorClose = { hideIme(); editor = null },
+                        onUndo = { undoLast() },
+                        onCopyText = { text ->
+                            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("随记", text))
+                            showTip(if (text.isBlank()) "这条没有正文" else "已复制正文")
+                        },
+                        loadThumb = { n, name -> loadThumb(n, name) },
+                        loadFullImage = { n, a -> loadFullImage(n, a) },
+                        loadVideoFile = { n, a -> attFile(n, a)?.takeIf { it.exists() && it.length() > 0 } },
+                        attVersion = attVersion
+                    )
+
+                    if (settingsOpen) {
+                        SettingsSheet(
+                            email = email,
+                            version = BuildConfig.VERSION_NAME,
+                            themeId = themeId,
+                            onTheme = { id ->
+                                themeId = id
+                                applyTheme(id)
+                                prefs.edit().putInt("theme", id).apply()
+                            },
+                            swipeToDone = swipeToDone,
+                            onSwipeToDone = {
+                                swipeToDone = it
+                                SwipeToDone = it
+                                prefs.edit().putBoolean("swipe_done", it).apply()
+                            },
+                            autoDl = autoDl,
+                            onAutoDl = {
+                                autoDl = it
+                                AutoDownloadSmall = it
+                                prefs.edit().putBoolean("auto_dl", it).apply()
+                            },
+                            linkInApp = linkInApp,
+                            onLinkInApp = {
+                                linkInApp = it
+                                LinkInApp = it
+                                prefs.edit().putBoolean("link_inapp", it).apply()
+                            },
+                            labels = labels,
+                            onSaveLabels = { names -> saveLabels(names) },
+                            cacheText = cacheText,
+                            onClearCache = { clearAttCache() },
+                            trashCount = trashNotes.size + trashAtts.size,
+                            onOpenTrash = { settingsOpen = false; trashOpen = true },
+                            onLogout = { settingsOpen = false; logout() },
+                            onClose = { settingsOpen = false },
+                            avatar = avatarBmp,
+                            avatarLetter = email.substringBefore('@').take(1).uppercase(),
+                            onPickAvatar = { pickAvatar.launch("image/*") },
+                            onResetAvatar = {
+                                runCatching { avatarFile().delete() }
+                                avatarBmp = null
+                                banner = "已恢复默认头像"
+                            }
+                        )
+                    }
+                    }
+                }
+            }
+        }
+
+        scope.launch {
+            bootstrap()
+            maybeApplyShare()
+        }
+        consumeShareIntent(intent)
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    /** singleTask：应用已经在前台时再分享一次，走这里而不是重建 Activity。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeShareIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        oauth.consumeError()?.let { msg -> banner = msg }
+        if (phase == Phase.LOGIN && oauth.isSignedIn()) {
+            // 回调页换完 token 后才会有 refresh_token；刚回来时可能还没写完
+            oauth.email().takeIf { it.isNotBlank() }?.let { email = it }
+            phase = Phase.READY
+            refresh()
+        }
+        maybeApplyShare()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 退到后台/被系统收走前一定收键盘、清焦点：Compose 的输入框状态不能跨进程/任务恢复，
+        // 否则再进来光标还会在闪（用户报的就是这个）。
+        hideIme()
+        window.decorView.clearFocus()
+    }
+
+    private suspend fun bootstrap() {
+        // 上次没下完的半截文件先清掉，别让「下到一半的缓存」留在手机上
+        withContext(Dispatchers.IO) { cleanPartialDownloads() }
+        val signed = withContext(Dispatchers.IO) {
+            oauth.isSignedIn() && runCatching { oauth.accessToken() }.isSuccess
+        }
+        if (!signed) {
+            phase = Phase.LOGIN
+            return
+        }
+        email = oauth.email()
+        // 优先级名字也先铺缓存那份（否则首屏筛选条要等一轮网络才出现）
+        withContext(Dispatchers.IO) {
+            getSharedPreferences("suiji_labels", MODE_PRIVATE).getString("json", null)
+        }?.let { json -> NotesRepo.parseLabels(json)?.let { labels = it } }
+        // 先把上次缓存的笔记铺出来（毫秒级），网络同步在后台接着跑；离线也能看
+        val cached = withContext(Dispatchers.IO) { runCatching { NotesRepo.loadFromCache(noteCache()) }.getOrNull() }
+            .orEmpty()
+        cached.filter { it.status < 2 }.takeIf { it.isNotEmpty() }?.let { notes = it }
+        trashNotes = cached.filter { it.status >= 2 }.sortedWith(trashOrder)
+        phase = Phase.READY
+        refresh(clearBanner = false)
+    }
+
+    private fun login() {
+        banner = null
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, oauth.begin()))
+        } catch (t: Throwable) {
+            banner = "打不开浏览器：${t.message}"
+        }
+    }
+
+    /**
+     * 刷新列表。互斥：上一次还没回来就直接忽略，
+     * 否则下拉、顶部按钮、onResume 三路并发，谁后到谁覆盖。
+     */
+    private fun refresh(clearBanner: Boolean = true, feedback: Boolean = false) {
+        if (loadJob?.isActive == true) {
+            // 上一次还没回来：下拉手势已经收了，至少给个「在跑」的回执，别让人以为没反应
+            if (feedback) showTip("正在同步…")
+            return
+        }
+        loadJob = scope.launch {
+            if (clearBanner) banner = null
+            // 下拉一触发就先给回执；不要等网络回来、也不要再为了「让按钮转够 700ms」硬压着。
+            if (feedback) showTip("正在同步…")
+            refreshing = true
+            busy = true
+            val before = notes.size + trashNotes.size
+            var failed = false
+            try {
+                doRefresh()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                failed = true
+                report(t)
+            } finally {
+                refreshing = false
+                busy = false
+                // 下拉刷新的收尾回执：做完立刻给结论，不再人为延后。
+                if (feedback) {
+                    val after = notes.size + trashNotes.size
+                    showTip(
+                        when {
+                            failed -> "刷新失败，已保留当前内容"
+                            after != before -> "刷新完成 · 共 $after 条"
+                            else -> "已是最新 · 共 $after 条"
+                        }
+                    )
+                }
+                // graph / 目录 id 这时才齐；分享进来的文件要等到这里才落地
+                maybeApplyShare()
+            }
+        }
+    }
+
+    private suspend fun doRefresh() {
+        var healed = false
+        var retriedNet = false
+        while (true) {
+            try {
+                loadOnce()
+                return
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                // 目录 id 过期（被删/重建）→ 清缓存自愈一次，再重来
+                val notFound = t is ApiException && t.code == 404
+                if (notFound && !healed && !folderIdReloaded) {
+                    healed = true
+                    folderIdReloaded = true
+                    getSharedPreferences("suiji_ids", MODE_PRIVATE).edit().clear().apply()
+                    folderId = null
+                    blobsId = null
+                    deletedId = null
+                    continue
+                }
+                // 网络抖一下（超时/连不上）就别急着喊「网络不通」：静默再试一次
+                if (!retriedNet && isTransientNet(t)) {
+                    retriedNet = true
+                    delay(800)
+                    continue
+                }
+                throw t
+            }
+        }
+    }
+
+    /** 值得自动重试一次的临时性故障：超时、连不上、断连、限流、5xx。 */
+    private fun isTransientNet(t: Throwable): Boolean {
+        if (t is ApiException) return t.code == 429 || t.code in 500..599
+        if (t is AuthExpiredException || t is ConflictException) return false
+        val m = (t.message ?: "").lowercase()
+        return t is java.io.IOException ||
+            m.contains("timeout") || m.contains("timed out") ||
+            m.contains("unable to resolve host") || m.contains("failed to connect") ||
+            m.contains("connection reset") || m.contains("econnreset") ||
+            m.contains("broken pipe") || m.contains("stream reset")
+    }
+
+    private suspend fun loadOnce() {
+        val g = graph ?: GraphClient(
+            tokenProvider = { oauth.accessToken() },
+            forceRefresh = { oauth.forceRefresh() }
+        ).also { graph = it }
+
+        val ids = getSharedPreferences("suiji_ids", MODE_PRIVATE)
+        val fid = withContext(Dispatchers.IO) {
+            folderId ?: ids.getString("notes", null)
+                ?: NotesRepo.resolveFolderId(g).also { ids.edit().putString("notes", it).apply() }
+        }
+        folderId = fid
+        // 优先级名字（随记/labels.json，和桌面端是同一份文件）：拉列表时顺手更新一次
+        withContext(Dispatchers.IO) { runCatching { NotesRepo.loadLabels(g, fid) }.getOrNull() }?.let { (lb, raw) ->
+            if (lb.names != labels.names || lb.order != labels.order) labels = lb
+            withContext(Dispatchers.IO) {
+                getSharedPreferences("suiji_labels", MODE_PRIVATE).edit()
+                    .putString("json", raw).apply()
+            }
+        }
+        if (blobsId == null) {
+            blobsId = withContext(Dispatchers.IO) {
+                ids.getString("blobs", null)
+                    ?: runCatching { NotesRepo.resolveBlobsFolderId(g) }.getOrNull()
+                        ?.also { ids.edit().putString("blobs", it).apply() }
+            }
+        }
+        val result = NotesRepo.load(g, fid, noteCache()) { partial, loaded, total ->
+            // 每批回来就往上长：首屏不再等 147 条全下完
+            notes = partial.filter { it.status < 2 }
+            trashNotes = partial.filter { it.status >= 2 }.sortedWith(trashOrder)
+            syncLoaded = loaded
+            syncTotal = total
+        }
+        notes = result.notes.filter { it.status < 2 }
+        trashNotes = result.notes.filter { it.status >= 2 }.sortedWith(trashOrder)
+        // 未完成的小附件（<10MB）自动下到本地；已完成的一律不下，点下载才下
+        autoDownloadSmall(notes.filter { it.status == 0 })
+        syncLoaded = 0
+        syncTotal = 0
+        if (result.failed > 0) banner = "有 ${result.failed} 条笔记读取失败，已跳过"
+
+        if (email.isBlank()) {
+            val label = withContext(Dispatchers.IO) {
+                // /me 需要 User.Read，我们只申请了 Files.ReadWrite → 403；用 drive owner 兜底
+                val me = runCatching { g.me() }.getOrNull()
+                val a = me?.optString("mail").orEmpty()
+                    .ifBlank { me?.optString("userPrincipalName").orEmpty() }
+                if (a.isNotBlank()) a else runCatching {
+                    g.driveOwner().optJSONObject("owner")
+                        ?.optJSONObject("user")
+                        ?.let { u -> u.optString("email").ifBlank { u.optString("displayName") } }
+                        .orEmpty()
+                }.getOrNull().orEmpty()
+            }
+            if (label.isNotBlank()) {
+                email = label
+                withContext(Dispatchers.IO) { oauth.saveEmail(label) }
+            }
+        }
+    }
+
+    /**
+     * 顶部输入框的「＋」：一步建好。
+     * 与桌面端 Enter 新建走同一条路（create 一步写内容，不先建空文件）。
+     */
+    private fun quickCreate(text: String) {
+        val g = graph ?: run { banner = "还在连接，稍等一下再试。"; return }
+        val fid = folderId ?: run { banner = "还在同步中，等列表出来再建这条。"; return }
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, trimmed, noteCache()) }
+                notes = (notes + saved).sortedWith(noteOrder)
+                showUndo("已新建笔记") { trash(saved) }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            }
+        }
+    }
+
+    private fun saveEditor(text: String) {
+        val g = graph ?: return
+        val fid = folderId
+        if (fid == null) {
+            banner = "还在同步中，等列表出来再保存这条。"
+            return
+        }
+        val st = editor ?: return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+
+        // 保存前掐掉在飞的加载：否则那份「保存前的云端快照」回来会把刚改好的内容盖回去。
+        loadJob?.cancel()
+        loadJob = null
+        refreshing = false
+
+        scope.launch {
+            busy = true
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    if (st.note == null) NotesRepo.create(g, fid, trimmed, noteCache())
+                    else NotesRepo.update(g, st.note, trimmed, noteCache())
+                }
+                val next = if (st.note == null) notes + saved
+                else notes.map { if (it.itemId == saved.itemId) saved else it }
+                notes = next.sortedWith(noteOrder)
+                hideIme()
+                editor = null
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+                // 冲突时编辑器里是旧内容，留着只会反复 412，关掉让用户基于新内容重改
+                if (t is ConflictException) editor = null
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun togglePin(n: Note) {
+        val g = graph ?: return
+        // 乐观更新：点了就先把本地这张翻过来，界面立刻重排（跨区也是立刻滑走），
+        // 云端成功再对齐真实返回值，失败就整体回滚 + 顶部报错。
+        val before = notes
+        notes = notes.map {
+            if (it.itemId == n.itemId) {
+                // 置顶 = 排到置顶区第一条：排序键跟着刷新，否则会按创建时间插到区中间
+                n.copy(pinned = !n.pinned, sort = if (!n.pinned) System.currentTimeMillis() else n.sort)
+            } else it
+        }.sortedWith(noteOrder)
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { NotesRepo.togglePinned(g, n, noteCache()) }
+                notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+                showUndo(if (saved.pinned) "已置顶" else "已取消置顶") {
+                    restore(saved, n.status, n.pinned, sort = n.sort)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                notes = before
+                report(t)
+                showTip("置顶没写进云端，已还原")
+            }
+        }
+    }
+
+    private fun toggleDone(n: Note) {
+        val g = graph ?: return
+        // 乐观更新：勾上就先本地改 status（非 0 顺手清置顶，跟 NotesRepo.toggleDone 一致），
+        // 列表马上按新分区重排滑过去，不等网络。失败回滚并报错。
+        val before = notes
+        val next = if (n.status >= 1) 0 else 1
+        val optimistic = n.copy(
+            status = next,
+            pinned = if (next != 0) false else n.pinned,
+            // 排序键一起改：乐观更新这一帧就要把它排到目标区第一条，不等云端回包
+            sort = System.currentTimeMillis(),
+            updated = System.currentTimeMillis()
+        )
+        notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { NotesRepo.toggleDone(g, n, noteCache()) }
+                notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+                showUndo(if (saved.status >= 1) "已标记完成" else "已回到待办") {
+                    restore(saved, n.status, n.pinned, sort = n.sort)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                notes = before
+                report(t)
+                showTip("状态没写进云端，已还原")
+            }
+        }
+    }
+
+    /** 确认后：移入回收站（status 2），本地列表立刻撤掉这条。 */
+    private fun trash(n: Note) {
+        val g = graph ?: return
+        deleteTarget = null
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { NotesRepo.moveToTrash(g, n, noteCache()) }
+                notes = notes.filter { it.itemId != n.itemId }
+                trashNotes = (trashNotes + saved).sortedWith(trashOrder)
+                showUndo("已移入回收站") { restore(saved, n.status, n.pinned, reinsert = true) }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            }
+        }
+    }
+
+    /** 把一条笔记改回指定 status / pinned（撤销用）。 */
+    private fun restore(cur: Note, status: Int, pinned: Boolean, reinsert: Boolean = false, sort: Long? = null) {
+        val g = graph ?: return
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.restore(g, cur, status, pinned, sort, cacheDir = noteCache())
+                }
+                notes = (if (reinsert) notes + saved else notes.map {
+                    if (it.itemId == saved.itemId) saved else it
+                }).filter { it.status < 2 }.sortedWith(noteOrder)
+                trashNotes = trashNotes.filter { it.itemId != saved.itemId }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            }
+        }
+    }
+
+    /** 改优先级颜色（#RRGGBB，空串=不用颜色）。桌面端读同一字段。 */
+    private fun setColor(n: Note, hex: String, silent: Boolean = false) {
+        val g = graph ?: return
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { NotesRepo.setColor(g, n, hex, noteCache()) }
+                notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                trashNotes = trashNotes.map { if (it.itemId == saved.itemId) saved else it }
+                editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+                if (!silent) {
+                    showUndo(if (hex.isBlank()) "已去掉颜色" else "已设置颜色") {
+                        setColor(saved, n.color, silent = true)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            }
+        }
+    }
+
+    /** 从回收站恢复：status 回 0、取消置顶（跟桌面端恢复一致）。 */
+    private fun restoreFromTrash(n: Note) {
+        val g = graph ?: return
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { NotesRepo.restore(g, n, 0, false, cacheDir = noteCache()) }
+                trashNotes = trashNotes.filter { it.itemId != saved.itemId }
+                notes = (notes + saved).sortedWith(noteOrder)
+                showUndo("已恢复到列表") { trash(saved) }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            }
+        }
+    }
+
+    /** 回收站里恢复一个附件：从 removed 挪回 atts，文件一直没动，挂回去就能用。 */
+    private fun restoreTrashAtt(n: Note, a: Att) {
+        val g = graph ?: return
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.restoreAttachment(g, n, a, noteCache())
+                }
+                applyNote(saved)
+                showTip("已恢复附件 ${a.name}")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            }
+        }
+    }
+
+    /** 彻底删除回收站里的附件：这一步才真删云端文件（进 OneDrive 站点回收站）。 */
+    private fun purgeTrashAtt(n: Note, a: Att) {
+        val g = graph ?: return
+        scope.launch {
+            busy = true
+            try {
+                val b = withContext(Dispatchers.IO) { blobsFolder(g) }
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.purgeAttachment(g, b, n, a, noteCache(), thumbCache())
+                }
+                applyNote(saved)
+                showTip("已彻底删除附件 ${a.name}")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** 同一条笔记的新版本写回三个地方：主列表、回收站、正在开的编辑器。 */
+    private fun applyNote(saved: Note) {
+        notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+        trashNotes = trashNotes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(trashOrder)
+        editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+    }
+
+    /** deleted/ 目录 id：内存 → SharedPreferences → 现查，三级兜底。 */
+    private suspend fun deletedFolderId(g: GraphClient): String? = withContext(Dispatchers.IO) {
+        deletedId ?: getSharedPreferences("suiji_ids", MODE_PRIVATE)
+            .getString("deleted", null)
+            ?: runCatching { NotesRepo.resolveDeletedFolderId(g) }.getOrNull()?.also { id ->
+                deletedId = id
+                getSharedPreferences("suiji_ids", MODE_PRIVATE).edit()
+                    .putString("deleted", id).apply()
+            }
+    }
+
+    /**
+     * 彻底删除：DELETE 云端 json，并在 deleted/ 写墓碑。
+     * 不可撤销 —— 提示条不给「撤销」按钮。
+     */
+    private fun purge(n: Note) {
+        val g = graph ?: return
+        purgeTarget = null
+        scope.launch {
+            busy = true
+            try {
+                val folder = deletedFolderId(g)
+                val b = withContext(Dispatchers.IO) { blobsFolder(g) }
+                withContext(Dispatchers.IO) { NotesRepo.purge(g, n, folder, noteCache(), b) }
+                trashNotes = trashNotes.filter { it.itemId != n.itemId }
+                showTip("已彻底删除")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /**
+     * 清空回收站：逐条走同一个 purge。
+     * 一条失败不影响后面的（弱网常态），最后按成功/失败给不同提示，
+     * 失败的条目留在回收站里可以重试。
+     */
+    private fun emptyTrash() {
+        val g = graph ?: return
+        val targets = trashNotes
+        // 回收站里还有一堆「从活着的待办上摘下来的附件」，清空时也要一起清掉
+        val attTargets = trashAtts
+        emptyConfirm = false
+        if (targets.isEmpty() && attTargets.isEmpty()) return
+        scope.launch {
+            busy = true
+            var ok = 0
+            var fail = 0
+            try {
+                val folder = deletedFolderId(g)
+                val b = withContext(Dispatchers.IO) { blobsFolder(g) }
+                for (n in targets) {
+                    try {
+                        withContext(Dispatchers.IO) { NotesRepo.purge(g, n, folder, noteCache(), b) }
+                        trashNotes = trashNotes.filter { it.itemId != n.itemId }
+                        ok++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        fail++
+                    }
+                }
+                // 附件逐条走：一条失败不影响后面的，最后统一报数
+                val gone = HashSet<String>()
+                for (t in attTargets) {
+                    val key = "${t.note.itemId}/${t.att.name}"
+                    if (!gone.add(key)) continue
+                    try {
+                        val host = (notes + trashNotes).firstOrNull { it.itemId == t.note.itemId } ?: continue
+                        val saved = withContext(Dispatchers.IO) {
+                            NotesRepo.purgeAttachment(g, b, host, t.att, noteCache(), thumbCache())
+                        }
+                        applyNote(saved)
+                        ok++
+                    } catch (x: Throwable) {
+                        if (x is CancellationException) throw x
+                        fail++
+                    }
+                }
+                when {
+                    fail == 0 -> showTip("回收站已清空（$ok 项）")
+                    ok == 0 -> banner = "清空失败：" + (targets.size + attTargets.size) + " 项都没删掉，检查网络后重试"
+                    else -> banner = "已清 $ok 项，$fail 项没删掉，可重试"
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /* ------------------------------ 多选 ------------------------------ */
+
+    private fun enterBatch(n: Note? = null) {
+        batchMode = true
+        selected = if (n == null) emptySet() else setOf(n.itemId)
+    }
+
+    private fun exitBatch() {
+        batchMode = false
+        selected = emptySet()
+    }
+
+    private fun toggleSelect(n: Note) {
+        selected = if (n.itemId in selected) selected - n.itemId else selected + n.itemId
+    }
+
+    /** 批量改状态：0 待办 / 1 已办。逐条写云端，一条失败不影响其余。 */
+    private fun batchStatus(status: Int) {
+        val g = graph ?: return
+        val targets = notes.filter { it.itemId in selected }
+        if (targets.isEmpty()) return
+        val op = if (status == 1) "已设为已办" else "已设为待办"
+        scope.launch {
+            busy = true
+            var ok = 0
+            var fail = 0
+            try {
+                // 批量完成也按「目标区最上面」排：给每条一个递减的排序键，
+                // 处理到的那条就压在前一条上面，整批整齐地落在区首，不会散回创建时间里
+                val base = System.currentTimeMillis() + targets.size
+                for ((idx, n) in targets.withIndex()) {
+                    try {
+                        val saved = withContext(Dispatchers.IO) {
+                            NotesRepo.setStatus(g, n, status, noteCache(), sort = base - idx)
+                        }
+                        notes = notes.map { if (it.itemId == saved.itemId) saved else it }
+                        ok++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        fail++
+                    }
+                }
+                notes = notes.sortedWith(noteOrder)
+                exitBatch()
+                if (fail == 0) showTip("$op（$ok 条）")
+                else banner = "$op $ok 条，$fail 条失败，可重试"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** 批量改颜色。颜色是同一个值，所以走一条成功一条的写。 */
+    private fun batchColor(hex: String) {
+        val g = graph ?: return
+        val targets = notes.filter { it.itemId in selected }
+        if (targets.isEmpty()) return
+        scope.launch {
+            busy = true
+            var ok = 0
+            var fail = 0
+            try {
+                for (n in targets) {
+                    try {
+                        val saved = withContext(Dispatchers.IO) {
+                            NotesRepo.setColor(g, n, hex, noteCache())
+                        }
+                        notes = notes.map { if (it.itemId == saved.itemId) saved else it }
+                        ok++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        fail++
+                    }
+                }
+                exitBatch()
+                val what = if (hex.isBlank()) "已取消颜色" else "已设置颜色"
+                if (fail == 0) showTip("$what（$ok 条）")
+                else banner = "$what $ok 条，$fail 条失败，可重试"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** 批量删除 = 全部移入回收站（不物理删），可整体撤销。 */
+    private fun batchTrash() {
+        val g = graph ?: return
+        val targets = notes.filter { it.itemId in selected }
+        if (targets.isEmpty()) return
+        scope.launch {
+            busy = true
+            var ok = 0
+            var fail = 0
+            // 记住每条原来的 status / pinned：撤销要回原样，不能一律当待办
+            val moved = ArrayList<Triple<Note, Int, Boolean>>()
+            try {
+                for (n in targets) {
+                    try {
+                        val saved = withContext(Dispatchers.IO) {
+                            NotesRepo.moveToTrash(g, n, noteCache())
+                        }
+                        notes = notes.filter { it.itemId != n.itemId }
+                        trashNotes = (trashNotes + saved).sortedWith(trashOrder)
+                        moved.add(Triple(saved, n.status, n.pinned))
+                        ok++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        fail++
+                    }
+                }
+                exitBatch()
+                if (fail > 0) banner = "已移入回收站 $ok 条，$fail 条失败，可重试"
+                else showUndo("已移入回收站（$ok 条）") {
+                    // 撤销：把这一批都改回原状态并放回列表
+                    scope.launch {
+                        moved.forEach { (m, st, pin) ->
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    NotesRepo.restore(g, m, st, pin, cacheDir = noteCache())
+                                }
+                            }
+                        }
+                        refresh()
+                    }
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /**
+     * 批量「清理」：把「已完成」里的全部移进回收站。
+     * 跟桌面端 Bridge.BatchOp("clean") 完全一致 —— 不用先勾选，也不是物理删除，
+     * 回收站里还能一条条恢复。手机上是误触更高的触屏，所以多一层确认。
+     */
+    private fun cleanDone() {
+        cleanConfirm = false
+        val g = graph ?: return
+        val targets = notes.filter { it.status == 1 }
+        if (targets.isEmpty()) {
+            exitBatch()
+            showTip("已完成里没有可清理的")
+            return
+        }
+        scope.launch {
+            busy = true
+            var ok = 0
+            var fail = 0
+            try {
+                for (n in targets) {
+                    try {
+                        val saved = withContext(Dispatchers.IO) {
+                            NotesRepo.moveToTrash(g, n, noteCache())
+                        }
+                        notes = notes.filter { it.itemId != n.itemId }
+                        trashNotes = (trashNotes + saved).sortedWith(trashOrder)
+                        ok++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        fail++
+                    }
+                }
+                exitBatch()
+                if (fail == 0) showTip("已清理 $ok 条到回收站")
+                else banner = "已清理 $ok 条，$fail 条失败，可重试"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /* ------------------------------ 拖动排序 ------------------------------ */
+
+    /**
+     * 提交拖动结果：只写 `sort`，不碰 `updated`（和桌面端 Store.ApplyOrder 一致）。
+     *
+     * 桌面端 ApplyOrder 会把整区压成连续整数（now+count+10-i，间隔 1），所以我们不能指望
+     * 「两邻居之间有空隙」永远成立。策略是：先试在窗口间隙里均匀插值，缝隙不够就把这一区
+     * 整段按 10000 的间距重排 —— 从此这一区又能插很多次。写回只动变化的那几条，
+     * 并且并发 6 条（每条是独立的 json，互不影响）。
+     */
+    private fun applyOrder(ordered: List<Note>) {
+        val g = graph ?: return
+        if (ordered.isEmpty()) return
+
+        fun zoneOf(n: Note) = when {
+            n.status == 1 -> 2
+            n.pinned -> 0
+            else -> 1
+        }
+
+        fun sortOf(n: Note) = if (n.sort > 0L) n.sort else n.created
+
+        val now = System.currentTimeMillis()
+        val newByZone = ordered.groupBy { zoneOf(it) }
+        val oldByZone = notes.sortedWith(noteOrder).groupBy { zoneOf(it) }
+        val changes = LinkedHashMap<String, Long>()
+
+        for ((zone, list) in newByZone) {
+            val old = oldByZone[zone] ?: continue
+            if (list.size != old.size) continue
+            if (list.map { it.itemId } == old.map { it.itemId }) continue
+
+            // 只有一条被移动 → 换位窗口就是「最长相同前缀」到「最长相同后缀」之间
+            var pre = 0
+            while (pre < list.size && list[pre].itemId == old[pre].itemId) pre++
+            var suf = 0
+            while (suf < list.size - pre && list[list.size - 1 - suf].itemId == old[old.size - 1 - suf].itemId) suf++
+            val end = list.size - suf
+            val need = end - pre
+            if (need <= 0) continue
+
+            val up = if (pre > 0) sortOf(list[pre - 1]) else null
+            val low = if (end < list.size) sortOf(list[end]) else null
+            val room = if (up != null && low != null) up - low - 1 else Long.MAX_VALUE
+
+            if (room >= need) {
+                val gap = if (up != null && low != null) (up - low) / (need + 1) else 1L
+                for (i in 0 until need) {
+                    val v = when {
+                        up != null && low != null -> low + (need - i) * gap
+                        up != null -> up - (i + 1)
+                        low != null -> low + (need - i)
+                        else -> now + (need - i) * 1000L
+                    }
+                    changes[list[pre + i].itemId] = v
+                }
+            } else {
+                val base = maxOf(now, sortOf(list[0]) + need * 10_000L)
+                for (i in list.indices) changes[list[i].itemId] = base - i * 10_000L
+            }
+        }
+
+        if (changes.isEmpty()) return
+
+        // 先本地更新，界面立刻是新顺序；写云端在后台跑
+        val touched = notes.map { n ->
+            val v = changes[n.itemId] ?: return@map n
+            n.copy(sort = v)
+        }
+        notes = touched.sortedWith(noteOrder)
+
+        scope.launch {
+            busy = true
+            var ok = 0
+            var fail = 0
+            try {
+                val items = changes.entries.toList()
+                items.chunked(6).forEach { chunk ->
+                    chunk.map { (itemId, v) ->
+                        async(Dispatchers.IO) {
+                            val n = notes.firstOrNull { it.itemId == itemId } ?: return@async false
+                            runCatching { NotesRepo.setSort(g, n, v, noteCache()) }.isSuccess
+                        }
+                    }.awaitAll().forEach { if (it) ok++ else fail++ }
+                }
+                // 松手自动保存是「顺手做完」，不弹提示条；只有失败才报
+                if (fail > 0) banner = "顺序已保存 $ok 条，$fail 条失败，下拉刷新会显示云端真实顺序"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /* ------------------------------ 系统分享进来 ------------------------------ */
+
+    /**
+     * 浏览器 / 相册 / 别的 App「分享 → 随记」的入口（ACTION_SEND / SEND_MULTIPLE）。
+     *
+     * 分两种：
+     * - 只有文字（浏览器分享网页最常见）：塞进顶部输入框，用户看一眼再点 ＋；
+     *   不直接落库，避免把分享面板里的标题/副标题一起当笔记存下来。
+     * - 带文件（图片、PDF、音频…）：直接新建一条笔记再把它们当附件传上去，
+     *   否则「分享一张图」等于什么都没发生。
+     */
+    private fun consumeShareIntent(intent: Intent?) {
+        val act = intent?.action ?: return
+        if (act != Intent.ACTION_SEND && act != Intent.ACTION_SEND_MULTIPLE) return
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        // 浏览器有时只给 HTML
+        val html = intent.getStringExtra(Intent.EXTRA_HTML_TEXT).orEmpty()
+        val body = if (text.isNotBlank()) text else html.trim()
+        @Suppress("DEPRECATION")
+        val uris: List<Uri> = when (act) {
+            Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+            else -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.take(9) ?: emptyList()
+        }
+        if (body.isBlank() && uris.isEmpty()) {
+            showTip("这次分享没带内容")
+            return
+        }
+        sharedPayload = SharedPayload(body.take(20000), uris)
+        maybeApplyShare()
+    }
+
+    /** 有分享内容、并且已经登录 + 拿到目录 id 时，才真正落地。 */
+    private fun maybeApplyShare() {
+        val p = sharedPayload ?: return
+        if (phase != Phase.READY) return
+        // 纯文字是本地状态，不需要 graph；只有带文件才要等客户端连上
+        if (p.uris.isEmpty()) {
+            sharedPayload = null
+            composerPrefill = p.text
+            composerPrefillToken = System.nanoTime()
+            // 分享过来时用户可能正停在回收站/预览页，先退回首页，否则看不到落进去的文字
+            if (editor == null) {
+                trashOpen = false
+                viewer = null
+                showTip("已接收分享，确认内容后点 ＋ 保存")
+            } else {
+                // 正在写别的笔记：不打断、不丢草稿，等回到首页自然生效
+                showTip("分享已放进首页输入框，先存下当前这条")
+            }
+            return
+        }
+        val g = graph ?: return
+        sharedPayload = null
+        shareWithAttachments(g, p)
+    }
+
+    /** 分享带文件：先建一条笔记，再把文件逐个传成附件（串行，别互相覆盖 atts）。 */
+    private fun shareWithAttachments(g: GraphClient, p: SharedPayload) {
+        val fid = folderId ?: run {
+            // 目录还没解析好（极少见）：退回只处理文字，别把附件悄悄丢掉
+            composerPrefill = p.text
+            composerPrefillToken = System.nanoTime()
+            banner = "还在同步，文件先没接收；文字已放进输入框。"
+            return
+        }
+        scope.launch {
+            uploadLock.withLock {
+                uploading = true
+                var cur: Note
+                var ok = 0
+                var fail = 0
+                var firstErr = ""
+                try {
+                    cur = withContext(Dispatchers.IO) {
+                        NotesRepo.create(g, fid, p.text, noteCache())
+                    }
+                    notes = (notes + cur).sortedWith(noteOrder)
+                    val b = blobsFolder(g)
+                    for (u in p.uris) {
+                        var picked: Picked? = null
+                        try {
+                            picked = withContext(Dispatchers.IO) { readPicked(u) }
+                            val p = picked!!
+                            if (b == null) throw GraphException("云端没找到 blobs 附件目录")
+                            val saved = withContext(Dispatchers.IO) {
+                                NotesRepo.addAttachment(
+                                    g, b, cur, p.name, p.mime, p.file,
+                                    noteCache(), thumbCache()
+                                )
+                            }
+                            cur = saved
+                            notes = notes.map { if (it.itemId == saved.itemId) saved else it }
+                                .sortedWith(noteOrder)
+                            ok++
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            fail++
+                            if (firstErr.isBlank()) firstErr = t.message ?: t.javaClass.simpleName
+                        } finally {
+                            picked?.file?.delete()
+                        }
+                    }
+                    when {
+                        ok == 0 && fail == 0 -> showTip("已新建笔记")
+                        fail == 0 -> showTip("已存为笔记，附带 $ok 个附件")
+                        ok == 0 -> banner = "笔记已建好，附件没传上去：$firstErr"
+                        else -> banner = "笔记已建好，$ok 个附件成功、$fail 个失败：$firstErr"
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    report(t)
+                } finally {
+                    uploading = false
+                }
+            }
+        }
+    }
+
+    /* ------------------------------ 附件上传 ------------------------------ */
+
+    /** blobs 目录 id：内存 → SharedPreferences → 现查。缩略图和上传共用。 */
+    private fun blobsFolder(g: GraphClient): String? = blobsId ?: runCatching {
+        val ids = getSharedPreferences("suiji_ids", MODE_PRIVATE)
+        ids.getString("blobs", null) ?: NotesRepo.resolveBlobsFolderId(g)?.also { id ->
+            blobsId = id
+            ids.edit().putString("blobs", id).apply()
+        }
+    }.getOrNull()?.also { blobsId = it }
+
+    /**
+     * 输入框加号挑的文件：先建一条待办（正文 = 输入的文字，没文字就用文件名），
+     * 再把文件按顺序挂上去。整条流程串行，避免并发写同一条笔记。
+     */
+    private fun createWithFiles(text: String, uris: List<Uri>) {
+        val g = graph ?: run { banner = "还在连接，稍等一下再试。"; return }
+        val fid = folderId ?: run { banner = "还在同步中，等列表出来再建。"; return }
+        scope.launch {
+            uploadLock.withLock {
+                uploading = true
+                try {
+                    // 只选附件、没打字时正文就留空。以前这里拿第一个文件名顶正文，
+                    // 结果「加了两张图」变成正文里多出一行图片名 —— 文件名只是文件名，不往正文里塞。
+                    val body = text.trim()
+                    var saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, body, noteCache()) }
+                    notes = (notes + saved).sortedWith(noteOrder)
+                    val b = blobsFolder(g)
+                        ?: throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认「随记」已同步。")
+                    uris.forEach { u ->
+                        val before = saved
+                        val picked = withContext(Dispatchers.IO) { readPicked(u) }
+                        try {
+                            saved = withContext(Dispatchers.IO) {
+                                NotesRepo.addAttachment(g, b, saved, picked.name, picked.mime, picked.file, noteCache(), thumbCache())
+                            }
+                            // 本地挑进来的原件直接落进本机缓存：本来就是这台机器上的东西，
+                            // 之后预览不该再「下载原图」。超大文件不复制第二份，预览时按需下载。
+                            val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
+                            if (added != null && picked.size <= CACHE_ORIGINAL_MAX) {
+                                cacheOriginal(saved.id, added, picked.file.readBytes())
+                            }
+                            notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                        } finally {
+                            picked.file.delete()
+                        }
+                    }
+                    showTip(if (uris.size == 1) "已新建，带 1 个文件" else "已新建，带 ${uris.size} 个文件")
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    report(t)
+                } finally {
+                    uploading = false
+                }
+            }
+        }
+    }
+
+    /** 相册/文件选择器回来的 uri：在 IO 线程读名字、类型、字节，再串行进上传队列。 */    private fun addPicked(uri: Uri) {
+        val g = graph ?: run { banner = "还在连接，稍等一下再试。"; return }
+        scope.launch {
+            uploadLock.withLock {
+                val st = editor
+                val n = st?.note ?: run {
+                    banner = "先保存这条笔记，再往里加附件。"
+                    return@withLock
+                }
+                uploading = true
+                try {
+                    val picked = withContext(Dispatchers.IO) { readPicked(uri) }
+                    try {
+                        val b = blobsFolder(g)
+                            ?: throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认「随记」已同步。")
+                        val saved = withContext(Dispatchers.IO) {
+                            NotesRepo.addAttachment(g, b, n, picked.name, picked.mime, picked.file, noteCache(), thumbCache())
+                        }
+                        notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                        editor = editor?.let { if (it.note?.itemId == saved.itemId) it.copy(note = saved) else it }
+                        val added = saved.atts.firstOrNull { a -> n.atts.none { it.id == a.id } }
+                        if (added != null && picked.size <= CACHE_ORIGINAL_MAX) {
+                            cacheOriginal(saved.id, added, picked.file.readBytes())
+                        }
+                        showTip(if (added != null) "已添加 ${added.name}" else "已添加附件")
+                    } finally {
+                        picked.file.delete()
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    report(t)
+                } finally {
+                    uploading = false
+                }
+            }
+        }
+    }
+
+    /**
+     * 摘附件：只是从这条待办上摘下来，文件留在原处，能到回收站里恢复。
+     * 摘完这条待办既没文字又没附件了 → 整条进回收站，而不是留在列表里当空壳。
+     */
+    private fun removeAttachment(n: Note, a: Att) {
+        attDeleteTarget = null
+        val g = graph ?: return
+        scope.launch {
+            uploadLock.withLock {
+                uploading = true
+                try {
+                    val b = blobsFolder(g) ?: throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认同步。")
+                    val saved = withContext(Dispatchers.IO) {
+                        NotesRepo.removeAttachment(g, b, n, a, noteCache(), thumbCache())
+                    }
+                    applyNote(saved)
+                    if (saved.text.isBlank() && saved.atts.isEmpty()) {
+                        // 空壳不留：跟着进回收站，附件和宿主一起能恢复
+                        trash(saved)
+                    } else {
+                        showTip("已把附件 ${a.name} 放进回收站")
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    report(t)
+                } finally {
+                    uploading = false
+                }
+            }
+        }
+    }
+
+    /**
+     * 读一个选中的 uri：只把名字和类型读出来，内容边读边落到本机临时文件。
+     *
+     * 以前是整份读进 ByteArray，所以强行卡了 30MB。现在走 createUploadSession 分片，
+     * 内存里只有一块 10MB 的缓冲，附件大小只受 OneDrive 配额限制。
+     */
+    private fun readPicked(uri: Uri): Picked {
+        val mime = contentResolver.getType(uri)
+            ?: android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(uri.lastPathSegment?.substringAfterLast('.', "").orEmpty())
+            ?: "application/octet-stream"
+        var name = ""
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) name = c.getString(0).orEmpty()
+            }
+        }
+        if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+        if (name.isBlank()) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+            name = "随记-${System.currentTimeMillis()}.$ext"
+        }
+
+        val tmp = java.io.File(cacheDir, "upload_${System.nanoTime()}.bin")
+        // 分享来源千奇百怪：content:// 走 ContentResolver，个别浏览器/旧 App 会给 file://
+        val ins: java.io.InputStream = (if (uri.scheme == "file") {
+            uri.path?.let { p -> runCatching { java.io.FileInputStream(p) }.getOrNull() }
+        } else {
+            runCatching { contentResolver.openInputStream(uri) }.getOrNull()
+        }) ?: throw GraphException("读不到这个文件，换一个再试。")
+        try {
+            ins.use { input ->
+                java.io.FileOutputStream(tmp).use { out -> input.copyTo(out, 64 * 1024) }
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw GraphException("读这个文件时断开了：${t.message ?: t.javaClass.simpleName}")
+        }
+        if (tmp.length() <= 0) {
+            tmp.delete()
+            throw GraphException("这个文件是空的，没东西可加。")
+        }
+        return Picked(name, mime, tmp)
+    }
+
+    private data class Picked(val name: String, val mime: String, val file: java.io.File) {
+        val size: Long get() = file.length()
+    }
+
+    private companion object {
+        /** 超过这个大小的本地原件不再复制第二份进预览缓存，按需下载。 */
+        const val CACHE_ORIGINAL_MAX = 64L * 1024 * 1024
+        /** 小于这个的附件，未完成笔记进列表时自动下（已完成的一律不下）。 */
+        const val AUTO_DL_BYTES = 10L * 1024 * 1024
+        /** 超过这个大小，点下载要先确认一次。 */
+        const val DL_CONFIRM_BYTES = 200L * 1024 * 1024
+    }
+
+    private fun showUndo(msg: String, action: () -> Unit) {        pendingUndo = action
+        snackbarUndo = true
+        snackbarMsg = msg
+        snackbarToken++
+    }
+
+    /** 不可撤销的提示（没有「撤销」按钮）。 */
+    private fun showTip(msg: String) {
+        pendingUndo = null
+        snackbarUndo = false
+        snackbarMsg = msg
+        snackbarToken++
+    }
+
+    private fun undoLast() {
+        val action = pendingUndo ?: return
+        pendingUndo = null
+        snackbarMsg = null
+        action()
+    }
+
+    private fun loadThumb(n: Note, name: String): ByteArray? {
+        val g = graph ?: return null
+        // blobs 目录 id 可能还没解析好（冷启动那一两秒），这里自己补一次，
+        // 否则首屏缩略图会一直停在「图片」占位。
+        val b = blobsId ?: runCatching {
+            val ids = getSharedPreferences("suiji_ids", MODE_PRIVATE)
+            ids.getString("blobs", null) ?: NotesRepo.resolveBlobsFolderId(g)?.also { id ->
+                blobsId = id
+                ids.edit().putString("blobs", id).apply()
+            }
+        }.getOrNull()
+        if (b == null) {
+            android.util.Log.w("SuijiThumb", "blobs 目录 id 还没解析出来")
+            return null
+        }
+        return try {
+            NotesRepo.thumbnail(g, b, n.id, name, thumbCache())
+        } catch (t: Throwable) {
+            android.util.Log.w("SuijiThumb", "${n.id}/$name 取缩略图失败：${t.message}")
+            null
+        }
+    }
+
+    /** 点文件附件：已缓存就直接开；没缓存就下（下完自动开，这是用户主动点的）。 */
+    private fun openAttachment(n: Note, att: Att) {
+        if (attFile(n, att)?.let { it.exists() && it.length() > 0 } == true) {
+            openLocalFile(attFile(n, att)!!)
+            return
+        }
+        requestDownload(n, att, openAfter = true)
+    }
+
+    /** 用户点「下载」或点没缓存的文件格：超过 200MB 先确认，其余直接下。 */
+    private fun requestDownload(n: Note, att: Att, openAfter: Boolean = false) {
+        if (att.size > DL_CONFIRM_BYTES) {
+            dlConfirm = n to att
+            return
+        }
+        if (openAfter) openAfterDownload.add(att.id)
+        startDownload(n, att)
+    }
+
+    private fun attDir(noteId: String) = java.io.File(cacheDir, "attachments/$noteId")
+
+    /* ------------------------------ 设置：分类名 / 缓存 ------------------------------ */
+
+    /** 分类名字写回云端 labels.json（桌面端读同一份），成功后本地也换掉。 */
+    private fun saveLabels(names: List<String>) {
+        val g = graph ?: return
+        val fid = folderId
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    NotesRepo.saveLabels(g, fid, NotesRepo.Labels(names, labels.order))
+                }.getOrDefault(false)
+            }
+            if (ok) {
+                labels = labels.copy(names = names)
+                showTip("分类名字已保存，桌面端会同步")
+            } else {
+                showTip("保存失败，检查网络后再试")
+            }
+        }
+    }
+
+    /** 长按拖动分类条之后，把新的 order 写回云端 labels.json（桌面端读同一份，排序两边一致）。 */
+    private fun saveLabelOrder(order: List<Int>) {
+        val g = graph ?: return
+        val fid = folderId
+        val names = labels.names
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { NotesRepo.saveLabels(g, fid, NotesRepo.Labels(names, order)) }
+                    .getOrDefault(false)
+            }
+            if (ok) labels = labels.copy(order = order)
+            else showTip("排序没存上，检查网络后再试")
+        }
+    }
+
+    /** 附件缓存占用：给设置里显示一行「已用 x MB」 */
+    private fun refreshCacheSize() {
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    var n = 0L
+                    java.io.File(cacheDir, "attachments").walkTopDown().forEach { if (it.isFile) n += it.length() }
+                    n
+                }.getOrDefault(0L)
+            }
+            cacheText = when {
+                bytes <= 0L -> "空"
+                bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+                else -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
+            }
+        }
+    }
+
+    /** 清空已下载的附件（云端原件不动，需要时会重新下）。 */
+    private fun clearAttCache() {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { java.io.File(cacheDir, "attachments").deleteRecursively() }
+            }
+            attVersion++
+            refreshCacheSize()
+            showTip("附件缓存已清空")
+        }
+    }
+
+    private fun attFile(n: Note, att: Att): java.io.File? {
+        // 读一下 attVersion，缓存变了这里会重新算
+        @Suppress("UNUSED_EXPRESSION") attVersion
+        return java.io.File(attDir(n.id), att.name)
+    }
+
+    /** 这个附件是否已完整落在本地（length 对得上；老数据没记大小就只认非空）。 */
+    private fun isAttCached(n: Note, att: Att): Boolean {
+        @Suppress("UNUSED_EXPRESSION") attVersion
+        val f = java.io.File(attDir(n.id), att.name)
+        return f.exists() && f.length() > 0 && (att.size <= 0L || f.length() == att.size)
+    }
+
+    /**
+     * 大图查看器用的原图：读本地缓存里的原文件再解码。
+     * 以前这里只给 256px 缩略图（thumbs/），放大就是糊的 —— 原图必须走 blob 缓存。
+     * 按目标 2048px 抽样解码，避免 4000px 手机原图直接吃满内存。
+     */
+    /**
+     * 原图解码缓存：翻页来回看、关了再开，不再反复读盘 + 解码。
+     * key 里带「长度 + 修改时间」：文件被替换或重下后自动失效，不会拿到旧图。
+     * 按像素字节计额（ARGB_8888 = w*h*4），上限 48MB，超出按 LRU 淘汰。
+     */
+    private val fullCache = object : android.util.LruCache<String, ImageBitmap>(48 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width * value.height * 4 / 1024).coerceAtLeast(1)
+    }
+
+    private fun loadFullImage(n: Note, att: Att): ImageBitmap? {
+        @Suppress("UNUSED_EXPRESSION") attVersion
+        val f = java.io.File(attDir(n.id), att.name)
+        if (!f.exists() || f.length() <= 0L) return null
+        val key = n.id + "/" + att.name + ":" + f.length() + ":" + f.lastModified()
+        fullCache.get(key)?.let { return it }
+        return runCatching {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(f.absolutePath, opts)
+            var sample = 1
+            val longest = maxOf(opts.outWidth, opts.outHeight)
+            while (longest / sample > 2048) sample *= 2
+            val real = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            android.graphics.BitmapFactory.decodeFile(f.absolutePath, real)?.asImageBitmap()
+        }.getOrNull()?.also { fullCache.put(key, it) }
+    }
+
+    /** 从相册/文件选择器加进来的原件直接写进本机缓存，本地东西不再需要「下载原图」。 */
+    private suspend fun cacheOriginal(noteId: String, att: Att, bytes: ByteArray) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val f = java.io.File(attDir(noteId), att.name)
+                f.parentFile?.mkdirs()
+                if (f.exists()) f.delete()
+                f.writeBytes(bytes)
+            }
+        }
+        attVersion++
+    }
+
+    private fun startDownload(n: Note, att: Att) {
+        val g = graph ?: return
+        val b = blobsId ?: return
+        if (dlJobs.containsKey(att.id)) return
+        if (isAttCached(n, att)) return
+        dlCancelled[att.id] = false
+        dlProgress[att.id] = AttDl(0L, att.size)
+        val job = scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    NotesRepo.downloadAttachment(
+                        g, b, n.id, att, attDir(n.id),
+                        onProgress = { done, total ->
+                            // 回调在 IO 线程，写 Compose 状态要回主线程
+                            runOnUiThread {
+                                if (dlCancelled[att.id] != true) {
+                                    dlProgress[att.id] = AttDl(done, if (total > 0) total else att.size)
+                                }
+                            }
+                        },
+                        isCancelled = { dlCancelled[att.id] == true }
+                    )
+                }
+                if (dlCancelled[att.id] == true) {
+                    file.delete()
+                } else if (openAfterDownload.remove(att.id) == true) {
+                    // 只有「用户点了这个文件」才在下载完之后自动打开。
+                    // 预取/预览触发的下载绝不能自己弹一个外部 App —— 那正是「退出预览后
+                    // 莫名其妙跳出别的应用、格子上还挂着 100%」的根源。
+                    openLocalFile(file)
+                } else if (shareAfterDownload.remove(att.id) == true) {
+                    // 同理：只有用户按了分享键才弹分享面板，预取不算
+                    shareFile(file, att)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) return@launch
+                if (dlCancelled[att.id] != true) {
+                    banner = (t.message ?: "附件下载失败").take(160)
+                }
+            } finally {
+                dlProgress.remove(att.id)
+                dlJobs.remove(att.id)
+                dlCancelled.remove(att.id)
+                attVersion++
+            }
+        }
+        dlJobs[att.id] = job
+    }
+
+    /** 取消：置位 + 掐掉协程 + 删掉半截的 .part，回到「可再次下载」状态。 */
+    private fun cancelDownload(n: Note, att: Att) {
+        dlCancelled[att.id] = true
+        dlProgress.remove(att.id)
+        dlJobs.remove(att.id)?.cancel()
+        attVersion++
+        scope.launch(Dispatchers.IO) {
+            attDir(n.id).listFiles()?.forEach { f ->
+                if (f.name.endsWith(".part")) f.delete()
+            }
+        }
+    }
+
+    /** 小于 10MB 且未完成的附件：进列表后自动下，省一次点击。 */
+    private fun autoDownloadSmall(todo: List<Note>) {
+        if (graph == null || blobsId == null) return
+        if (!AutoDownloadSmall) return   // 设置里关掉「自动下载」就一条都不预取
+        todo.take(40).forEach { n ->
+            n.atts.filter { it.size in 1..AUTO_DL_BYTES }.forEach { a ->
+                val key = "${n.id}/${a.id}"
+                if (autoTried.add(key) && !isAttCached(n, a)) {
+                    startDownload(n, a)
+                }
+            }
+        }
+    }
+
+    private fun openLocalFile(file: java.io.File) {
+        val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", file)
+        val ext = file.name.substringAfterLast('.', "").lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(intent)
+        } catch (t: android.content.ActivityNotFoundException) {
+            banner = "没有能打开 ${file.name} 的应用；文件已下到本地，可以在文件管理器里找，或到桌面端打开。"
+        }
+    }
+
+    /**
+     * 分享角标：原件在本地就直接弹系统分享面板；还没下就先下，下完由 startDownload 收尾时补弹。
+     * 不复制、不转码 —— 发出去的就是那条笔记里的原文件。
+     */
+    private fun requestShare(n: Note, att: Att) {
+        val f = attFile(n, att)
+        if (f != null && f.exists() && f.length() > 0) {
+            shareFile(f, att)
+            return
+        }
+        shareAfterDownload.add(att.id)
+        if (dlJobs.containsKey(att.id)) {
+            banner = "正在下载「${att.name}」，完成后自动弹出分享"
+        } else {
+            startDownload(n, att)
+            banner = "正在下载「${att.name}」，完成后自动弹出分享"
+        }
+    }
+
+    private fun shareFile(file: java.io.File, att: Att) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", file)
+            val ext = file.name.substringAfterLast('.', "").lowercase()
+            val mime = when (ext) {
+                "heic", "heif" -> "image/heic"
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "mp4" -> "video/mp4"
+                "mov" -> "video/quicktime"
+                "pdf" -> "application/pdf"
+                "txt", "md" -> "text/plain"
+                else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                    ?: "application/octet-stream"
+            }
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_TITLE, att.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "分享「${att.name}」"))
+        }.onFailure {
+            banner = "分享失败：${it.message ?: "没有可用的分享目标"}"
+        }
+    }
+
+    /**
+     * 卡片正文里的链接：按设置分发。
+     *  · 系统浏览器：ACTION_VIEW，交给用户设的默认浏览器（Chrome / 夸克 / 自带都行）
+     *  · App 内：开内置 WebView 查看器
+     * 手机上没装任何浏览器时退回内置查看器 —— 点了没反应是最差的结果。
+     */
+    private fun openLink(url: String) {
+        if (linkInApp) {
+            LinkViewerUrl = url
+            return
+        }
+        val ok = runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.isSuccess
+        if (!ok) LinkViewerUrl = url
+    }
+
+    /** 清掉上次没下完的半截文件：刷新/重启后不留垃圾缓存。 */
+    private fun cleanPartialDownloads() {
+        runCatching {
+            java.io.File(cacheDir, "attachments").walkTopDown().forEach { f ->
+                if (f.isFile && f.name.endsWith(".part")) f.delete()
+            }
+        }
+    }
+
+    private fun logout() {
+        scope.launch {
+            loadJob?.cancel()
+            loadJob = null
+            withContext(Dispatchers.IO) {
+                oauth.logout()
+                // 不清缓存的话，换账号登录会先把上一个账号的笔记铺在屏幕上
+                NotesRepo.clearCache(noteCache(), thumbCache(), java.io.File(cacheDir, "attachments"))
+            }
+            getSharedPreferences("suiji_ids", MODE_PRIVATE).edit().clear().apply()
+            folderIdReloaded = false
+            graph = null
+            folderId = null
+            blobsId = null
+            deletedId = null
+            notes = emptyList()
+            trashNotes = emptyList()
+            trashOpen = false
+            purgeTarget = null
+            email = ""
+            editor = null
+            viewer = null
+            refreshing = false
+            busy = false
+            banner = null
+            phase = Phase.LOGIN
+        }
+    }
+
+    /** 统一错误出口：冲突（412）时顺手刷新一遍，让列表回到云端最新状态。 */
+    private fun report(t: Throwable) {
+        banner = friendly(t)
+        when (t) {
+            is ConflictException -> refresh(clearBanner = false)
+            is AuthExpiredException -> {
+                // 刷新失败 = refresh_token 都废了，只能回登录页
+                oauth.logout()
+                graph = null
+                phase = Phase.LOGIN
+            }
+            else -> Unit
+        }
+    }
+
+    private fun friendly(t: Throwable): String = when (t) {
+        is ConflictException -> "${t.message} 已重新拉取云端内容，确认后再改一次。"
+        is AuthExpiredException -> "登录过期了，请重新登录。${t.message.orEmpty().takeIf { it != "登录已失效，请重新登录" }?.let { "\n$it" }.orEmpty()}"
+        is ApiException -> when (t.code) {
+            401 -> "登录过期了，请重新登录。"
+            403 -> "授权不足。确认 API 权限里已添加 Microsoft Graph · 委托的 Files.ReadWrite，然后重新登录同意一次。"
+            404 -> "云端找不到这条内容（可能已被删除或移动）。\n${t.body.take(120)}"
+            429 -> "微软服务器在限流，稍后再试。"
+            in 500..599 -> "微软服务器暂时不可用（${t.code}），稍后再试。"
+            else -> "请求失败（${t.code}）。\n${t.body.take(160)}"
+        }
+        else -> {
+            val raw = (t.message ?: t.javaClass.simpleName).trim()
+            when {
+                raw.contains("AADSTS50011") ->
+                    "重定向 URI 不匹配（AADSTS50011）。去 Azure 核对 msauth:// 那条与 App 里的是否完全一致。\n$raw"
+                raw.contains("invalid_client") ->
+                    "客户端 ID 对不上（invalid_client）。核对 Application (client) ID。\n$raw"
+                raw.contains("AADSTS65001") -> "授权不足，重新登录同意一次。\n$raw"
+                raw.contains("Unable to resolve host") ->
+                    "连不上 OneDrive：域名解析失败，检查网络或代理。已保留当前内容，下拉可重试。"
+                raw.contains("timeout") || raw.contains("timed out") ||
+                    raw.contains("Failed to connect") || raw.contains("Connection reset") ||
+                    raw.contains("broken pipe") ->
+                    "连不上 OneDrive：网络超时（已自动重试过一次）。已保留当前内容，下拉可重试。"
+                else -> raw
+            }
+        }
+    }
+}

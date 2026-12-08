@@ -74,6 +74,9 @@ body{
 }
 .composer-wrap{
   position:relative;
+  /* 宽屏限宽：原来输入框跟着窗口拉到 ~2540px，卡片却限在 1080 居中，两边完全不对齐。
+     这里跟 #list 同一个宽度上限，一起居中。 */
+  width:100%; max-width:1080px; margin:0 auto;
   transition:opacity .16s ease, transform .2s cubic-bezier(.22,1,.36,1), visibility .2s;
 }
 /* 进批量：输入框原地淡出并微微上移，批量条在同一位置接上（高度不变，列表不跳） */
@@ -242,6 +245,9 @@ body.batch .composer-ocr{display:none}
      syncScrollbarGutter() 在没有滚动条时把 padding-right 从 4 加到 10，
      有滚动条时回到 4 —— 两种状态下卡片宽度完全一致，滚动条也不会压内容。 */
   padding:6px 4px 64px 4px; position:relative;   /* 右 18→11→4：卡片加宽 */
+  /* 限宽居中交给父级 flex：只写 margin:auto 在 WebView2 里实测靠右对齐，
+     这里用 align-items:center 保证两端（浏览器 / WebView2）行为一致。 */
+  display:flex; flex-direction:column; align-items:center;
 }
 .list-wrap.limit-top{
   /* 边缘提示已改由 .edge-glow 叠层绘制（大范围渐变），这里不再画 box-shadow */
@@ -366,30 +372,33 @@ body.limit-bottom .edge-glow.bottom i{opacity:1;animation:var(--edge-pulse-anim)
 }
 body.batch .totop{opacity:0!important;pointer-events:none!important}
 
-#list{display:flex;flex-direction:column;gap:8px;padding-left:5px}   /* 2→5：左边框与待办圈的间距回来一点（介于前两版之间） */   /* 与 .zone 内部的卡片间距一致 */
+#list{
+  display:flex;flex-direction:column;gap:9px;padding-left:5px;   /* 2→5：左边框与待办圈的间距回来一点（介于前两版之间） */   /* 与 .zone 内部的卡片间距一致 */
+  /* 宽屏限宽：2560 屏上原来卡片被拉到 ~2540px，一张卡横跨整个屏幕，根本看不出「卡片」。
+     限到 1080 居中，和移动端（800dp 平板）保持同一种阅读节奏。 */
+  width:100%;max-width:1080px;margin:0;
+}
 
 .note{
   background-color:var(--card-soft);
-  /* 背景是纯色（--bg），模糊看不出任何差别，却让每张卡都变成独立合成层：
-     25 张卡滚轮滚动时每帧重绘，这是列表卡顿的主因。去掉。
-     玻璃感改由「左上角一团很淡的反光 + 底部轻微压暗 + 上沿 1px 亮边」表达，
-     全部是静态绘制，滚动时零额外成本。 */
+  /* 只有一层竖向渐变（上白下黑），横向完全均匀 —— 同一张卡从左到右一个色。
+     原来还叠了一层左上角径向高光 rgba(255,255,255,.11)@10% -10%，投影到横向就是
+     「左边发白、右边发深」，两端已经统一去掉。 */
   background-image:
-    radial-gradient(130% 120% at 10% -10%, rgba(255,255,255,.115) 0%, rgba(255,255,255,.036) 34%, rgba(255,255,255,0) 68%),
-    linear-gradient(180deg, rgba(255,255,255,.022) 0%, rgba(0,0,0,.10) 100%);
+    linear-gradient(180deg, rgba(255,255,255,.02) 0%, rgba(0,0,0,.10) 100%);
   box-shadow:
     inset 0 1px 0 rgba(255,255,255,.12),
     inset 0 -1px 0 rgba(0,0,0,.20),
     0 2px 3px rgba(0,0,0,.20),
     0 14px 30px -20px rgba(0,0,0,.85);
   border-radius:13px;
-  padding:11px 13px 11px 15px;
+  padding:11px 13px 11px 40px;   /* 左边留 40px：勾选框搬进卡片后占位（12 + 21 + 7） */
   display:flex; align-items:flex-start; gap:10px;
-  border:1px solid rgba(255,255,255,.085); position:relative;
+  border:1px solid rgba(255,255,255,.075); position:relative;
   /* translate/scale 用独立属性：不和 FLIP / Sortable 用的 transform 打架 */
   transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,
              translate .14s ease,scale .14s ease;
-  margin-left:20px;   /* 23→20：卡片再左移一点（圈与卡片间距仍 8px） */
+  margin-left:0;   /* 圈搬进卡片了，外侧不再需要留 20px 让位 */
 }
 /* 右键按住整条待办：整卡轻微下压（和「按住待办圈」同一套压感） */
 .note.pressing{
@@ -421,7 +430,7 @@ body:not(.sorting):not(.scrolling) .note.hovering{                 /* 指针压�
 .note.done .text{color:var(--text-done)}
 
 .note .bar{
-  position:absolute; left:4px; top:16px; bottom:16px; width:4px;
+  position:absolute; left:5px; top:15px; bottom:15px; width:3px;
   border-radius:2px; background:color-mix(in srgb, var(--line) 45%, transparent);
   cursor:pointer; transition:opacity .15s ease, filter .15s ease; opacity:.3;
 }
@@ -429,10 +438,13 @@ body:not(.sorting):not(.scrolling) .note.hovering{                 /* 指针压�
 .note .bar:hover{opacity:1;filter:brightness(1.2)}
 
 .ring{
-  /* 在卡片外面（旧版 WPF 的布局）：绝对定位到卡片左侧外沿 */
-  position:absolute; left:-26px; top:10px;
-  width:17px;height:17px;border-radius:5px;
-  border:2.2px solid color-mix(in srgb, var(--text) 40%, transparent);
+  /* 搬进卡片左上角（原来在卡片左侧外沿）：竖直方向对准正文第一行的中线。
+     left 从卡片 padding 边算，12px ≈ 边框内 13px；top 11.5 + 半高 10.7 = 22.2，正文首行中线 22.45。 */
+  position:absolute; left:12px; top:15px;
+  width:17px;height:17px;border-radius:50%;
+  /* 圆比方框清楚：只有一条连续圆弧，没有四角斜向抗锯齿。描边加粗到 2.4、白色提到 66%，
+     压在近黑卡片上边界才立得住。 */
+  border:2.2px solid color-mix(in srgb, var(--text) 78%, transparent);
   cursor:pointer;
   transition:border-color .34s ease,background .16s ease,transform .12s ease,box-shadow .34s ease,
              opacity .16s ease, visibility .2s;
@@ -465,10 +477,10 @@ body:not(.sorting):not(.scrolling) .note.hovering{                 /* 指针压�
 }
 
 .chk{
-  /* 和 .ring 完全同一坐标（卡片左侧外沿），批量模式切换时卡片内容不会左右跳 */
-  position:absolute;left:-26px;top:10px;
-  width:17px;height:17px;border-radius:5px;
-  border:2px solid color-mix(in srgb, var(--text) 38%, transparent);
+  /* 和 .ring 完全同一坐标（都在卡片里左上角），批量模式切换时不会跳 */
+  position:absolute;left:12px;top:15px;
+  width:17px;height:17px;border-radius:50%;
+  border:2px solid color-mix(in srgb, var(--text) 72%, transparent);
   cursor:pointer;display:flex;
   align-items:center;justify-content:center;
   font-size:11px;color:var(--bg);font-weight:700;
@@ -482,7 +494,7 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
 .chk.on{background:var(--accent);border-color:var(--accent)}
 
 .body{flex:1 1 auto;min-width:0}
-.text{line-height:1.55;white-space:pre-wrap;word-break:break-word;padding:1px 0;
+.text{font-size:14.5px;line-height:1.58;white-space:pre-wrap;word-break:break-word;padding:1px 0;
   display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:15;overflow:hidden}
 .text[contenteditable="true"]{-webkit-line-clamp:unset;display:block}
 .hl{background:color-mix(in srgb,var(--accent) 28%,transparent);color:inherit;border-radius:3px;padding:0 1px}
@@ -491,7 +503,7 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
    pre-wrap 会把块之间的换行再画一遍，所以这里切回 normal；
    15 行折叠从 -webkit-box 换成 max-height（块级内容不能用 box 布局钳行数）。 */
 .text.md{display:block;-webkit-line-clamp:unset;white-space:normal;
-  max-height:calc(15 * 1.55em);overflow:hidden}
+  max-height:calc(15 * 1.58em);overflow:hidden}
 .text.md p{margin:0 0 .42em}
 .text.md p:last-child{margin-bottom:0}
 .text.md .md-h{margin:.42em 0 .28em;line-height:1.35;font-weight:650;letter-spacing:.2px}
@@ -596,20 +608,20 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
 /* ===== 附件 =====
    不要外框：缩略图＝一个正方形铺满；文件＝系统图标在上、名字在下。
    图标与缩略图都由 C# 按高清源生成，这里只做等比缩放。 */
-.atts{display:flex;gap:11px;margin-top:10px;flex-wrap:wrap;align-items:flex-start}
+.atts{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:flex-start}
 .atts:empty{display:none;margin:0}
 
 .att{
-  width:78px;position:relative;cursor:pointer;
+  width:72px;position:relative;cursor:pointer;
   display:flex;flex-direction:column;align-items:center;
 }
 .att .thumb{
-  width:78px;height:78px;object-fit:cover;display:block;border-radius:10px;
+  width:72px;height:72px;object-fit:cover;display:block;border-radius:10px;
   transition:transform .34s cubic-bezier(.22,1,.36,1),box-shadow .3s ease,filter .3s ease;
 }
 .att .thumbbox{
-  /* 和缩略图同一个 78×78 画面区：一行里的文件名才会落在同一条基线上 */
-  width:78px;height:78px;
+  /* 和缩略图同一个 72×72 画面区：一行里的文件名才会落在同一条基线上 */
+  width:72px;height:72px;
   display:flex;align-items:center;justify-content:center;
   transition:transform .34s cubic-bezier(.22,1,.36,1),filter .3s ease;
 }
@@ -624,7 +636,7 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
 
   /* 视频还没抽到首帧时的占位：深色玻璃块 + 小播放标（不再用 40px 的大播放器图标） */
   .att .vidph{
-    width:78px;height:78px;border-radius:10px;
+    width:72px;height:72px;border-radius:10px;
     display:flex;align-items:center;justify-content:center;
     color:#fff;
     background:
@@ -945,6 +957,46 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
 .panel .bd::-webkit-scrollbar{width:6px}
 .panel .bd::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--text) 14%,transparent);border-radius:3px}
 
+/* ---- 设置面板：按类别分卡片，别再堆成一条长列表 ---- */
+#settings .box{width:min(100%,430px)}
+.sgroup{
+  background:rgba(255,255,255,.025);
+  border:1px solid var(--line);border-radius:12px;
+  padding:8px 12px 10px;margin-bottom:9px;
+}
+.sgroup:last-child{margin-bottom:2px}
+.sgroup .sgt{font-size:11.5px;color:var(--muted);letter-spacing:.2px;margin:2px 0 6px}
+.sgroup .row{padding:7px 0}
+.sgroup .row + .row{border-top:1px solid rgba(255,255,255,.045)}
+.sgroup .palettes{margin-bottom:2px}
+.sgroup .datanote{margin-top:6px}
+.btnghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+
+/* ---- 回收站：占满窗口高度，列表能长就长 ---- */
+#trashpanel .box{width:min(100%,560px);height:100%}
+#trashpanel .bd{display:flex;flex-direction:column;flex:1;min-height:0}
+#trashpanel #trashlist{flex:1;min-height:0;overflow-y:auto;padding-right:2px}
+#trashpanel .trashft{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);text-align:right}
+
+/* ---- 页内确认弹窗（替代系统 confirm()） ---- */
+#askdlg .box{width:min(100%,360px)}
+#askdlg .bd{padding:15px 16px 6px}
+.asktext{font-size:12.5px;line-height:1.6}
+.asktext .quote{
+  margin-top:9px;padding:8px 10px;border-radius:9px;
+  background:rgba(255,255,255,.05);border:1px solid var(--line);
+  color:var(--muted);font-size:12px;line-height:1.5;
+  max-height:76px;overflow:hidden;
+}
+.asktext .tip{margin-top:9px;color:var(--faint);font-size:11.5px;line-height:1.5}
+.askft{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line);background:rgba(0,0,0,.16)}
+.askft button{font:inherit;font-size:12.5px;padding:7px 14px;border-radius:9px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer}
+.askft button:hover{background:rgba(255,255,255,.08)}
+.askft button.primary{background:var(--accent);border-color:transparent;color:#06140e;font-weight:600}
+.askft button.primary:hover{filter:brightness(1.08)}
+.askft button.danger{background:#c9554c;border-color:transparent;color:#fff;font-weight:600}
+.askft button.danger:hover{filter:brightness(1.08)}
+
 .row{display:flex;align-items:center;justify-content:space-between;padding:9px 0;font-size:12.5px}
 .row .k{color:var(--muted)}
 .switch{
@@ -976,11 +1028,24 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
 .trashitem .t{font-size:12.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word;
   /* v2835：最多两行，超了省略。正文再长也不会把回收站撑成一屏一屏的 */
   display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.trashitem .t .tfaint{color:var(--faint)}
+.trashitem .tatt{
+  margin-top:4px;font-size:11.5px;line-height:1.45;color:var(--muted);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
 .trashitem .a .ln{color:var(--accent);opacity:.85;margin-right:8px}
 .trashitem .a{display:flex;gap:10px;margin-top:7px;font-size:11.5px}
 .trashitem .a span{cursor:pointer;color:var(--muted);padding:2px 6px;border-radius:5px}
 .trashitem .a span:hover{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
 .trashitem .a span.del:hover{color:#e0796f}
+/* 回收站分区标题：待办 / 附件两块分开列 */
+.trashsec{
+  font-size:11px;color:var(--faint);letter-spacing:.04em;
+  padding:10px 2px 6px;
+}
+.trashsec:first-child{padding-top:2px}
+/* 附件行：缩略图位用纸夹代替，标题单行 */
+.trashitem.att .t{white-space:nowrap;text-overflow:ellipsis;-webkit-line-clamp:1}
 
 .colorpop{
   position:fixed;z-index:90;display:none;
@@ -1060,7 +1125,7 @@ body:not(.sorting):not(.scrolling) .note.hovering .foot .acts span{opacity:1}   
   pointer-events:none;
 }
 #droppreview .npthumb{
-  width:78px;height:78px;flex:0 0 auto;border-radius:10px;position:relative;
+  width:72px;height:72px;flex:0 0 auto;border-radius:10px;position:relative;
   border:1.5px dashed color-mix(in srgb,var(--accent) 55%,transparent);
   background:color-mix(in srgb,var(--accent) 10%,transparent);
 }
@@ -1274,7 +1339,8 @@ body:not(.sorting):not(.scrolling) .note.hovering .pin{opacity:.72}
   flex:0 0 auto;
   display:inline-flex;align-items:center;gap:5px;
   height:22px;padding:0 9px;
-  border-radius:999px;border:1px solid var(--line);
+  /* 全圆胶囊改成 8px 小圆角：卡片 13、缩略图 10，胶囊跟这套方圆语言统一，不再独一份跑道圆 */
+  border-radius:8px;border:1px solid var(--line);
   background:transparent;color:var(--muted);
   font:inherit;font-size:11px;line-height:1;
   cursor:pointer;white-space:nowrap;

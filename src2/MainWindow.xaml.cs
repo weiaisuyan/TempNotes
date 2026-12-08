@@ -1415,7 +1415,12 @@ namespace TempNotes2
                 _bridge.OnAttRects = _attDragHost.Update;
                 _bridge.OnAttHide = _attDragHost.HideAllForScroll;
                 _bridge.OnExtDrag = on => { try { _attDragHost.SetExternalDrag(on); } catch { } };
-                _bridge.OnBatchMode = on => { try { _attDragHost.SetNoHotzones(on); } catch { } };
+                _bridge.OnBatchMode = on =>
+                {
+                    try { _attDragHost.SetNoHotzones(on); } catch { }
+                    // 批量模式才放出「清理已完成」，退出批量跟着收回去
+                    try { BtnCleanDone.Visibility = on ? Visibility.Visible : Visibility.Collapsed; } catch { }
+                };
                 _bridge.OnHotzones = on => { try { _attDragHost.SetNoHotzones(on); } catch { } };
 
                 _bridge.OnDragGrip = (gy, ch, lt, lb) =>
@@ -1939,6 +1944,12 @@ namespace TempNotes2
         private void BtnBatch_Click(object sender, RoutedEventArgs e)
         {
             Eval("window.api.toggleBatch && window.api.toggleBatch();");
+        }
+
+        /// <summary>批量模式里「清理已完成」：页面内二次确认，确认后整批移入回收站并自动退出批量。</summary>
+        private void BtnCleanDone_Click(object sender, RoutedEventArgs e)
+        {
+            Eval("window.api.cleanDone && window.api.cleanDone();");
         }
     }
 }

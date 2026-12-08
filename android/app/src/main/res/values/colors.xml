@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与桌面端 app.ico 的底色一致（深墨绿），自适应图标背景层用它 -->
+    <color name="ic_launcher_background">#26332F</color>
+</resources>

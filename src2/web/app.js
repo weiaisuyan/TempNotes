@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-02-2849";
+var APPJS_VER = "2026-12-08-2851.1";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -30,6 +30,7 @@ var APPJS_VER = "2026-12-02-2849";
   /* ---------- 状态 ---------- */
   var notes = [];
   var trash = [];
+  var trashAtts = [];   // 回收站里的附件（从待办上摘下来的，文件还在）
   var selectedId = null;
   var editingId = null;
   var sortable = null;
@@ -2901,7 +2902,22 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           e.stopPropagation();
           var act = el.getAttribute("data-act");
           if (act === "toggle") { if (!batchMode) toggleWithAnim(id); }
-          else if (act === "delete") { send("delete|" + id); showHint("已移入回收站"); }
+          else if (act === "delete") {
+            if (!batchMode) {
+              var dn = find(id);
+              var pv = clipText(dn ? (dn.text || "") : "", 60);
+              askConfirm({
+                title: "移入回收站？",
+                quote: pv || "（这条没有正文）",
+                tip: "不会彻底删掉，可以在「设置 → 回收站」里恢复。",
+                ok: "移入回收站"
+              }).then(function (yes) {
+                if (!yes) return;
+                send("delete|" + id);
+                showHint("已移入回收站");
+              });
+            }
+          }
           else if (act === "edit") { if (!batchMode) startEdit(id); }
           else if (act === "check") { toggleBatchSel(id); }
           else if (act === "color") { openColorPop(e, id); }
@@ -2924,7 +2940,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         el.addEventListener("mouseenter", function () { reportOneAtt(el); });
         el.addEventListener("click", function (e) {
           e.stopPropagation();
-          if (e.target.getAttribute("data-act") === "delatt") { send("delatt|" + attId); showHint("已移除附件"); return; }
+          if (e.target.getAttribute("data-act") === "delatt") { send("delatt|" + attId); showHint("已移入附件回收站"); return; }
           send("open|" + attId);
         });
         el.addEventListener("contextmenu", function (e) {
@@ -3661,6 +3677,18 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   function doBatch(op) {
     var ids = Object.keys(batchSel);
     if (!ids.length) { showHint("先选几条"); return; }
+    if (op === "delete") {
+      askConfirm({
+        title: "移入回收站？",
+        text: "选中的 " + ids.length + " 条会一起移进回收站。",
+        tip: "不会彻底删掉，可以在「设置 → 回收站」里恢复。",
+        ok: "移入回收站"
+      }).then(function (yes) { if (yes) doBatchApply(op, ids); });
+      return;
+    }
+    doBatchApply(op, ids);
+  }
+  function doBatchApply(op, ids) {
     send("batch|" + op + "|" + ids.join(","));
     showHint(op === "delete" ? "已移入回收站" : (op === "done" ? "已设为已办" : "已设为待办"));
     // 批量操作点一次就结束，不必再手动退出
@@ -3669,13 +3697,53 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   }
 
   /* ---------- 面板 ---------- */
+  /* 页内确认弹窗：替代系统 confirm()。WebView2 里 confirm 会飘到页面顶部、
+     还是浅色系统样式，跟整页的深色面板完全不搭，所以自己做一个同款面板。 */
+  function askConfirm(o) {
+    o = o || {};
+    return new Promise(function (resolve) {
+      var dlg = document.getElementById("askdlg");
+      var tEl = document.getElementById("askText");
+      var ok = document.getElementById("askOk");
+      var cancel = document.getElementById("askCancel");
+      document.getElementById("askTitle").textContent = o.title || "确认";
+      tEl.innerHTML = "";
+      if (o.text) { var p = document.createElement("div"); p.textContent = o.text; tEl.appendChild(p); }
+      if (o.quote) { var q = document.createElement("div"); q.className = "quote"; q.textContent = o.quote; tEl.appendChild(q); }
+      if (o.tip) { var tp = document.createElement("div"); tp.className = "tip"; tp.textContent = o.tip; tEl.appendChild(tp); }
+      ok.textContent = o.ok || "确定";
+      ok.className = o.danger ? "danger" : "primary";
+      cancel.textContent = o.cancel || "取消";
+      function done(v) {
+        dlg.classList.remove("on");
+        document.removeEventListener("keydown", onKey, true);
+        dlg.onclick = null; ok.onclick = null; cancel.onclick = null;
+        syncHotzones();
+        resolve(v);
+      }
+      function onKey(e) {
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
+        else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); done(true); }
+      }
+      dlg.onclick = function (e) { if (e.target === dlg) done(false); };
+      ok.onclick = function () { done(true); };
+      cancel.onclick = function () { done(false); };
+      document.addEventListener("keydown", onKey, true);
+      dlg.classList.add("on");
+      syncHotzones();
+      setTimeout(function () { try { cancel.focus(); } catch (e) { } }, 30);
+    });
+  }
+
   /* 任一 HTML 弹窗（设置/回收站）打开时，必须把附件热区整批撤掉：
      热区是原生 Topmost 小窗，会浮在弹窗上面 —— 点面板就会点中看不见的缩略图，
      轻则没反应，重则把 .bat/.exe 附件当“打开文件”执行掉（实测踩过）。 */
   function syncHotzones() {
+    var ad = document.getElementById("askdlg");
     var off = !!batchMode ||
       (settingsPanel && settingsPanel.classList.contains("on")) ||
       (trashPanel && trashPanel.classList.contains("on")) ||
+      (ad && ad.classList.contains("on")) ||
       (colorPop && colorPop.classList.contains("on")) ||
       (priPop && priPop.classList.contains("on"));
     try { send("hotzones|" + (off ? 1 : 0)); } catch (e) { }
@@ -3807,12 +3875,26 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   on("batchTodo", function () { doBatch("todo"); });
   on("batchDone", function () { doBatch("done"); });
   on("batchDel", function () { doBatch("delete"); });
-  /* 清理：不需要勾选，直接把「已完成」里的全部移进回收站（回收站里还能单条恢复） */
-  on("batchClean", function () {
-    send("batch|clean|");
-    enterBatch(false);
-    batchSel = {}; render();
-  });
+  /* 清理：不需要勾选，直接把「已完成」里的全部移进回收站（回收站里还能单条恢复）
+     必须先二次确认 —— 这一下动的是几十条，误点代价太大。 */
+  function cleanDoneConfirmed() {
+    var n = 0;
+    for (var i = 0; i < notes.length; i++) if (notes[i] && notes[i].status === 1) n++;
+    if (!n) { showHint("「已完成」里没有待清理的"); return; }
+    askConfirm({
+      title: "清理已完成？",
+      text: "「已完成」里的 " + n + " 条会一起移进回收站。",
+      tip: "不会彻底删掉，可以在「设置 → 回收站」里恢复或整体清空。",
+      ok: "移入回收站"
+    }).then(function (yes) {
+      if (!yes) return;
+      send("batch|clean|");
+      enterBatch(false);
+      batchSel = {}; render();
+      showHint("已把 " + n + " 条移入回收站");
+    });
+  }
+  on("batchClean", function () { cleanDoneConfirmed(); });
   on("batchAll", function () {
     var all = visibleNotes();
     var allOn = Object.keys(batchSel).length < all.length;
@@ -3921,8 +4003,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (_trashFromSettings) { _trashFromSettings = false; openSettings(true); }
   });
   on("trashEmpty", function () {
-    if (!confirm("清空回收站里的全部内容？此操作不可恢复。")) return;
-    send("empttrash");
+    askConfirm({
+      title: "清空回收站？",
+      text: "回收站里的全部待办和它们的附件都会被删掉。",
+      tip: "此操作不可恢复。",
+      ok: "清空回收站", danger: true
+    }).then(function (yes) { if (yes) send("empttrash"); });
   });
   // 窗口置顶设置已移到标题栏图钉按钮（C# 侧处理），设置面板不再有开关
   on("swAuto", function () {
@@ -4056,36 +4142,102 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     orphanInfo: function (n, bytes) {
       var t = bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + " MB"
             : bytes >= 1024 ? Math.round(bytes / 1024) + " KB" : bytes + " B";
-      if (confirm("有 " + n + " 个无主文件（" + t + "），不属于任何待办。\n永久删除？")) send("orphanpurge");
+      askConfirm({
+        title: "删除无主附件？",
+        text: "有 " + n + " 个无主文件（" + t + "），不属于任何待办。",
+        tip: "此操作不可恢复。",
+        ok: "永久删除", danger: true
+      }).then(function (yes) { if (yes) send("orphanpurge"); });
     },
-    setTrash: function (arr, meta) {
+    setTrash: function (arr, atts, meta) {
       var mt = document.getElementById("trashMeta");
       if (mt) mt.textContent = meta || "";
       trash = arr || [];
-      if (!trash.length) {
-        trashList.innerHTML = '<div style="color:var(--faint);font-size:12px;text-align:center;padding:26px 0">回收站是空的</div>';
+      trashAtts = atts || [];
+      var attHtml = "";
+      if (trashAtts.length) {
+        attHtml = '<div class="trashsec">附件 · ' + trashAtts.length + ' 个</div>' + trashAtts.map(function (a) {
+          var from = a.noteText ? "来自「" + esc(a.noteText) + "」" : "来自一条空待办";
+          return '<div class="trashitem att" data-note="' + esc(a.noteId) + '" data-att="' + esc(a.id) + '">' +
+            '<div class="t">📎 ' + esc(a.name || "附件") + '</div>' +
+            '<div class="tatt">' + from + (a.size ? " · " + fmtMB(Number(a.size) || 0) : "") + '</div>' +
+            '<div class="a"><span data-act="restoreatt">恢复</span>' +
+            '<span class="del" data-act="purgeatt">彻底删除</span>' +
+            '<span style="margin-left:auto;color:var(--faint)">' +
+            (a.removed ? fmtDay(a.removed) + " " + fmtTime(a.removed) : "") + '</span></div></div>';
+        }).join("");
+      }
+      if (!trash.length && !trashAtts.length) {
+        trashList.innerHTML = '<div style="color:var(--faint);font-size:12px;text-align:center;padding:26px 0">回收站是空的<br><span style="opacity:.7;font-size:11.5px">删掉的待办和附件会先放这里，随时能恢复</span></div>';
         return;
       }
-      trashList.innerHTML = trash.map(function (n) {
+      var noteHtml = "";
+      if (trash.length) {
+        noteHtml = '<div class="trashsec">待办 · ' + trash.length + ' 条</div>' + trash.map(function (n) {
         // v2835：回收站里以前把整篇正文塞进一行（158 万字 = 2.5 万行），一进去就冻住。
         // 这里只取一段预览，字数单独标出来。
+        var raw = String(n.display || n.text || "").trim();
         var len = String(n.text || "").length;
         var size = len > TRASH_PREVIEW ? '<span class="ln">' + fmtChars(len) + ' 字</span>' : "";
+        // 只有附件、没有正文的卡片（拖进来的文件/图片）以前在回收站里就一行「（无正文）」，
+        // 看着像「内容为空」。这里把附件数、总体积、前两个文件名摆出来。
+        var atts = n.atts || [];
+        var imgN = 0, fileN = 0, bytes = 0;
+        atts.forEach(function (a) {
+          if (!a) return;
+          if (a.kind === "image" || a.kind === "video") imgN++; else fileN++;
+          bytes += (Number(a.size) || 0);
+        });
+        var attLine = "";
+        if (atts.length) {
+          var names = atts.slice(0, 2).map(function (a) { return a && a.orig; })
+                          .filter(Boolean).join("、");
+          var parts = [];
+          if (imgN) parts.push(imgN + " 张图");
+          if (fileN) parts.push(fileN + " 个文件");
+          if (bytes) parts.push(fmtMB(bytes));
+          if (names) parts.push(names + (atts.length > 2 ? " 等" : ""));
+          attLine = '<div class="tatt">📎 ' + esc(parts.join(" · ")) + '</div>';
+        }
+        var main = raw ? esc(trashPreview(n.display || n.text))
+          : '<span class="tfaint">' + (atts.length ? "（只有附件）" : "（空笔记）") + '</span>';
         return '<div class="trashitem" data-id="' + esc(n.id) + '">' +
-          '<div class="t">' + esc(trashPreview(n.display || n.text)) + '</div>' +
+          '<div class="t">' + main + '</div>' + attLine +
           '<div class="a"><span data-act="restore">恢复</span>' +
           '<span class="del" data-act="purge">彻底删除</span>' +
           '<span style="margin-left:auto;color:var(--faint)">' + size +
           (fmtDay(n.updated)?fmtDay(n.updated)+" ":"") + fmtTime(n.updated) + '</span></div></div>';
-      }).join("");
+        }).join("");
+      }
+      trashList.innerHTML = noteHtml + attHtml;
       trashList.querySelectorAll("[data-act]").forEach(function (el) {
         el.onclick = function () {
           var item = el.closest(".trashitem");
-          var id = item.getAttribute("data-id");
-          if (el.getAttribute("data-act") === "restore") send("restore|" + id);
+          var act = el.getAttribute("data-act");
+          if (act === "restore" || act === "purge") {
+            var id = item.getAttribute("data-id");
+            if (act === "restore") send("restore|" + id);
+            else {
+              askConfirm({
+                title: "彻底删除这条？",
+                text: "这条会从回收站里直接删掉，它的附件也一起清掉。",
+                tip: "此操作不可恢复。",
+                ok: "彻底删除", danger: true
+              }).then(function (yes) { if (yes) send("purge|" + id); });
+            }
+            return;
+          }
+          // 附件：宿主还在就挂回去；彻底删除才真的动磁盘
+          var noteId = item.getAttribute("data-note");
+          var attId = item.getAttribute("data-att");
+          if (act === "restoreatt") send("restoreatt|" + noteId + "|" + attId);
           else {
-            if (!confirm("彻底删除这条？不可恢复。")) return;
-            send("purge|" + id);
+            askConfirm({
+              title: "彻底删除这个附件？",
+              text: "文件会从库里删掉（进系统回收站），待办正文不受影响。",
+              tip: "此操作不可恢复。",
+              ok: "彻底删除", danger: true
+            }).then(function (yes) { if (yes) send("purgeatt|" + noteId + "|" + attId); });
           }
         };
       });
@@ -4128,6 +4280,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     },
     setPalette: function (i) { settings.palette = i; applyPalette(i); },
     toggleBatch: function () { enterBatch(!batchMode); },
+    /* 标题栏「清理已完成」按钮（批量模式才出现）：二次确认后清空已完成 */
+    cleanDone: function () { cleanDoneConfirmed(); },
     /* 附件悬停 / 按下反馈：附件被 C# 的透明热区盖着，页面收不到鼠标事件，
        由热区转发（AttDragHost 的 MouseEnter/MouseLeave/MouseDown/Up）。 */
     attHover: function (id, on) {
@@ -5794,6 +5948,3 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     for (var j = 0; j < files.length; j++) startUpload(files[j], target, tiles[j]);
   });
 })();
-
-
-

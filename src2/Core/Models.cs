@@ -15,6 +15,12 @@ namespace TempNotes
         /// <summary>true = 只引用原路径（默认）；false = 已复制进库（仅剪贴板临时文件等场景）。</summary>
         [DataMember(Name = "linked", Order = 5)] public bool Linked { get; set; }
 
+        /// <summary>
+        /// 从待办上摘下来的时刻（ms）。>0 表示这条附件在回收站里（挂在 Note.Removed 上），
+        /// 文件还在原处，恢复时直接挪回 Attachments。移动端读同一个字段。
+        /// </summary>
+        [DataMember(Name = "removed", Order = 6, EmitDefaultValue = false)] public long RemovedAt { get; set; }
+
         public static string KindOf(string path)
         {
             string e = (System.IO.Path.GetExtension(path) ?? "").ToLowerInvariant();
@@ -58,6 +64,12 @@ namespace TempNotes
         /// <summary>置顶：只有 status=0（未完成）时有效。完成/进回收站都会清掉（Store.SetStatus 统一处理）。</summary>
         [DataMember(Name = "pinned", Order = 8)] public bool Pinned { get; set; }
 
+        /// <summary>
+        /// 摘下来、还没彻底删的附件。文件仍在 blobs 里，回收站面板能挂回去。
+        /// 跟移动端同一个字段名（removed），两边都写这一份，不会互相抹掉。
+        /// </summary>
+        [DataMember(Name = "removed", Order = 10, EmitDefaultValue = false)] public List<Attachment> Removed { get; set; }
+
         public Note()
         {
             Id = Guid.NewGuid().ToString("N");
@@ -66,6 +78,7 @@ namespace TempNotes
             Status = 0;
             CreatedAt = UpdatedAt = Sort = NowMs();
             Attachments = new List<Attachment>();
+            Removed = new List<Attachment>();
         }
 
         public static long NowMs() { return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; }

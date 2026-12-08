@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_suiji"
+        android:roundIcon="@mipmap/ic_suiji_round"
+        android:label="随记"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Suiji">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="随记"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!--
+                系统分享入口：浏览器/别的 App「分享 → 随记」。
+                文字进输入框；图片/文件直接新建一条笔记并把它们传上附件。
+                单独捕获 SEND_MULTIPLE，Android 不会把多选流混进单发。
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            登录回调。注意不要用 android:path 精确匹配：Entra 回跳路径是
+            "...QQ9k%3D" 这种百分号编码形式，与清单里的解码字符串匹配不上，
+            浏览器会「点继续无反应」。用 pathPrefix 只校验 scheme+host 即可，
+            安全性由 OAuthManager 的 state 校验兜底。
+        -->
+        <activity
+            android:name=".RedirectActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Suiji.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="msauth"
+                    android:host="com.weiai.suiji"
+                    android:pathPrefix="/" />
+            </intent-filter>
+        </activity>
+
+        <!-- 附件下载到 cacheDir/attachments，再通过 FileProvider 交给其它 App 打开 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+</manifest>

@@ -309,7 +309,7 @@ namespace TempNotes2
                         if (p.Length > 1)
                         {
                             var n = Find(p[1]);
-                            if (n != null) { _store.SetStatus(n, 2); _store.Save(); PushAll(); }
+                            if (n != null) { _store.SetStatus(n, 2); _store.Save(); PushAll(); PushTrash(); }
                         }
                         break;
 
@@ -431,7 +431,11 @@ namespace TempNotes2
                             {
                                 _store.SetStatus(n, 0);
                                 SortToTop(n, false);   // 恢复到未完成 → 待办区第一位
-                                _store.Save(); PushTrash();
+                                _store.Save();
+                                // 关键：以前只推了回收站（PushTrash），主列表还是删除前的旧快照，
+                                // 于是「恢复成功但界面上看不见」，要重启/整页刷新才冒出来。
+                                PushAll();
+                                PushTrash();
                             }
                         }
                         break;
@@ -608,8 +612,18 @@ namespace TempNotes2
                         break;
 
                     case "delatt":
-                        // delatt|附件id —— 只从笔记里摘掉，不动原文件（引用模式下绝不能再删源）
+                        // delatt|附件id —— 从待办上摘下来，进「附件回收站」，不删原文件
                         if (p.Length > 1) RemoveAttachment(p[1]);
+                        break;
+
+                    case "restoreatt":
+                        // restoreatt|noteId|附件id —— 从回收站挂回待办
+                        if (p.Length > 2) RestoreAttachment(p[1], p[2]);
+                        break;
+
+                    case "purgeatt":
+                        // purgeatt|noteId|附件id —— 彻底删除（这一步才动磁盘）
+                        if (p.Length > 2) PurgeAttachmentItem(p[1], p[2]);
                         break;
 
                     case "open":
@@ -1129,17 +1143,35 @@ namespace TempNotes2
 
             var ids = idsCsv.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
             int changed = 0;
+            // 批量改状态也遵守「目标区第一条」：给这批算一个区首基准，逐条递减。
+            // 以前只改 status、Sort 不动，一次完成一批会按创建时间散到已完成区各处。
+            long top = 0;
+            if (target == 0 || target == 1)
+            {
+                long max = 0;
+                foreach (var x in _store.Db.Notes)
+                {
+                    if (x == null) continue;
+                    if (target == 1) { if (x.Status != 1) continue; }
+                    else { if (x.Status != 0 || x.Pinned) continue; }
+                    if (x.SortKey > max) max = x.SortKey;
+                }
+                top = max + 1;
+            }
             foreach (var id in ids)
             {
                 var n = Find(id);
                 if (n == null) continue;
                 if (n.Status == target) continue;     // 已经是目标状态：别白改 UpdatedAt
                 _store.SetStatusQuiet(n, target);
+                if (target == 0 || target == 1) n.Sort = top--;
                 changed++;
             }
             // 只有真的改了才落盘：一次全量存盘，而不是每条一次
             if (changed > 0) _store.Save();
             PushAll();
+            // 批量删除进回收站：回收站列表也要立刻更新，否则面板还是删之前的样子
+            if (target == 2) PushTrash();
         }
 
         /// <summary>
@@ -1168,6 +1200,14 @@ namespace TempNotes2
         {
             var trash = _store.Db.Notes.Where(n => n.Status == 2).ToList();
             foreach (var n in trash) _store.Purge(n);
+            // 活着的待办上「摘下来还没彻底删」的附件也算回收站里的东西，一起清掉
+            foreach (var n in _store.Db.Notes.ToList())
+            {
+                if (n.Removed == null || n.Removed.Count == 0) continue;
+                foreach (var a in n.Removed.ToList()) _store.PurgeAttachment(n, a);
+            }
+            _store.Save();
+            PushAll();
             PushTrash();
         }
 
@@ -1228,13 +1268,47 @@ namespace TempNotes2
                     try { string t = ThumbPathV2(a); if (File.Exists(t)) bytes += new FileInfo(t).Length; } catch { }
                 }
             }
-            string meta = "共 " + trashNotes.Count + " 条 · " + files + " 个文件 · " + FmtBytes(bytes);
+
+            // 「摘下来的附件」不分宿主状态：活着的待办上摘下来的也在回收站里
+            var atts = new List<TrashAttDto>();
+            foreach (var n in _store.Db.Notes)
+            {
+                if (n.Removed == null || n.Removed.Count == 0) continue;
+                string preview = (n.DisplayText ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                if (preview.Length == 0) preview = (n.Text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                if (preview.Length > 60) preview = preview.Substring(0, 60) + "…";
+                foreach (var a in n.Removed)
+                {
+                    if (a == null) continue;
+                    atts.Add(new TrashAttDto
+                    {
+                        noteId = n.Id,
+                        noteText = preview,
+                        id = a.Id,
+                        kind = a.Kind,
+                        name = string.IsNullOrEmpty(a.OrigName) ? System.IO.Path.GetFileName(a.StoredPath ?? "") : a.OrigName,
+                        size = a.Size,
+                        removed = a.RemovedAt
+                    });
+                    try { if (!string.IsNullOrEmpty(a.StoredPath) && File.Exists(a.StoredPath)) bytes += new FileInfo(a.StoredPath).Length; files++; } catch { }
+                }
+            }
+            atts = atts.OrderByDescending(x => x.removed).ToList();
+
+            string meta = "共 " + trashNotes.Count + " 条 · " + atts.Count + " 个已删除附件 · " + files + " 个文件 · " + FmtBytes(bytes);
 
             var ser = new DataContractJsonSerializer(typeof(List<NoteDto>));
+            var serAtt = new DataContractJsonSerializer(typeof(List<TrashAttDto>));
+            string attJson;
+            using (var ms2 = new MemoryStream())
+            {
+                serAtt.WriteObject(ms2, atts);
+                attJson = Encoding.UTF8.GetString(ms2.ToArray());
+            }
             using (var ms = new MemoryStream())
             {
                 ser.WriteObject(ms, list);
-                _eval("window.api.setTrash(" + Encoding.UTF8.GetString(ms.ToArray()) + "," + JsonStr(meta) + ");");
+                _eval("window.api.setTrash(" + Encoding.UTF8.GetString(ms.ToArray()) + "," + attJson + "," + JsonStr(meta) + ");");
             }
         }
 
@@ -2649,7 +2723,8 @@ namespace TempNotes2
                 {
                     if (x == null || ReferenceEquals(x, n)) continue;
                     if (x.Status != 0) continue;          // 待办区/置顶区都是 status=0
-                    if (x.Pinned != pinned) continue;     // 只在同一区里比
+                    // 不再限定「同一区」：排序键跨全表取最大值，新置顶一定压过所有待办，
+                    // 也不会掉进某条历史高 sort 的后面。
                     long k = x.SortKey;
                     if (k > max) max = k;
                 }
@@ -2685,6 +2760,17 @@ namespace TempNotes2
                 if (n.Status == 2) return;                       // 回收站里不自动删
                 if (!string.IsNullOrWhiteSpace(n.Text)) return;   // 还有文字
                 if (n.Attachments != null && n.Attachments.Count > 0) return;  // 还有附件
+                // 还有「摘下来没彻底删」的附件：不能删这条待办，否则回收站里那些附件就没了宿主，
+                // 恢复时不知道挂哪儿。整条进回收站，让附件跟着它一起能被恢复。
+                if (n.Removed != null && n.Removed.Count > 0)
+                {
+                    _store.SetStatus(n, 2);
+                    _store.Save();
+                    PushAll();
+                    PushTrash();
+                    _log("空待办连同回收站附件一起进回收站 " + noteId);
+                    return;
+                }
                 // 必须走 Store 的实现：它会写墓碑 + 删笔记文件。
                 // 以前这里只 Db.Notes.Remove + Save(true)，文件还在磁盘上，
                 // 下一轮合并 / 重启扫描又把它读回来 —— 空卡片「删了又出现」就是这么来的。
@@ -2705,14 +2791,41 @@ namespace TempNotes2
                 var a = n.Attachments.FirstOrDefault(x => x.Id == attId);
                 if (a == null) continue;
                 string ownerId = n.Id;
-                _store.DeleteAttachment(n, a, false);   // false：不删原文件
-                try { File.Delete(ThumbPathV2(a)); } catch { }
-                try { File.Delete(IconCachePath(a)); } catch { }
+                // false：不删原文件。现在这条附件挂在 n.Removed 上，回收站面板能恢复
+                _store.DeleteAttachment(n, a, false);
                 _store.Save();
                 PushAll();
                 PruneIfEmpty(ownerId);
                 return;
             }
+        }
+
+        /// <summary>回收站里恢复一个附件（noteId 是宿主待办）。</summary>
+        private void RestoreAttachment(string noteId, string attId)
+        {
+            var n = Find(noteId);
+            if (n == null || n.Removed == null) { Hint("找不到这条附件了"); return; }
+            var a = n.Removed.FirstOrDefault(x => x.Id == attId);
+            if (a == null) { Hint("附件已经不在回收站里了"); return; }
+            _store.RestoreAttachment(n, a);
+            _store.Save();
+            PushAll();
+            PushTrash();
+            Hint("已恢复附件 " + a.OrigName);
+        }
+
+        /// <summary>彻底删除回收站里的附件 —— 只有这一步才真的删文件。</summary>
+        private void PurgeAttachmentItem(string noteId, string attId)
+        {
+            var n = Find(noteId);
+            if (n == null) { Hint("找不到这条待办"); return; }
+            var a = (n.Removed ?? new List<Attachment>()).FirstOrDefault(x => x.Id == attId);
+            if (a == null) { Hint("附件已经不在回收站里了"); return; }
+            _store.PurgeAttachment(n, a);
+            _store.Save();
+            PushAll();
+            PushTrash();
+            Hint("已彻底删除 " + a.OrigName);
         }
 
         private void OpenAttachment(string attId)
@@ -2783,6 +2896,19 @@ namespace TempNotes2
             [DataMember(Name = "thumb")] public string thumb { get; set; }
             [DataMember(Name = "fileIcon")] public string fileIcon { get; set; }
             [DataMember(Name = "path")] public string path { get; set; }
+        }
+
+        /// <summary>回收站面板里的一个附件：带宿主待办 id 和预览文字，恢复时要用。</summary>
+        [DataContract]
+        public class TrashAttDto
+        {
+            [DataMember(Name = "noteId")] public string noteId { get; set; }
+            [DataMember(Name = "noteText")] public string noteText { get; set; }
+            [DataMember(Name = "id")] public string id { get; set; }
+            [DataMember(Name = "kind")] public string kind { get; set; }
+            [DataMember(Name = "name")] public string name { get; set; }
+            [DataMember(Name = "size")] public long size { get; set; }
+            [DataMember(Name = "removed")] public long removed { get; set; }
         }
     }
 }
