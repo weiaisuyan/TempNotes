@@ -35,6 +35,13 @@ namespace TempNotes2
         private readonly Dictionary<string, int> _thumbTries = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private readonly object _thumbLock = new object();
 
+        // 文件类附件的系统图标不能在 UI 线程取：SHGetFileInfo/首次访问 OneDrive 占位文件
+        // 可能卡在 CreateFile 上几十秒，整个窗口就不响应了。这里和缩略图一样串行排队，
+        // 后台生成完再 setAttIcon 只改那一格。
+        private readonly BlockingCollection<Attachment> _iconQueue = new BlockingCollection<Attachment>();
+        private readonly HashSet<string> _iconQueued = new HashSet<string>();
+        private readonly object _iconLock = new object();
+
         /// <summary>
         /// 前端分片上传中的文件。大文件（几个 GB）不能塞进一条 base64 消息，
         /// 页面按 2MB 切片传过来，这里顺序写进临时文件，收完再一次性落成附件。
@@ -127,6 +134,16 @@ namespace TempNotes2
             };
             thumbThread.SetApartmentState(ApartmentState.STA);
             thumbThread.Start();
+
+            // SHGetFileInfo / IImageList 也是 Shell COM，单独一条 STA 线程，
+            // 避免和缩略图 worker 互相等（也避免它落到 UI 线程上）。
+            var iconThread = new Thread(IconWorker)
+            {
+                IsBackground = true,
+                Name = "TempNotesIcons"
+            };
+            iconThread.SetApartmentState(ApartmentState.STA);
+            iconThread.Start();
         }
 
         // ---------------- 接收 JS 消息 ----------------
@@ -145,6 +162,9 @@ namespace TempNotes2
                        "  text=" + (p.Length > 2 ? p[2].Length.ToString() : "0") + " 字符";
             if (cmd == "setocr")
                 return "setocr  engine=" + (p.Length > 1 ? p[1] : "");
+            if (cmd == "setlink")
+                return "setlink  id=" + (p.Length > 1 ? p[1] : "") +
+                       "  url=" + (p.Length > 2 ? p[2].Length.ToString() : "0") + " 字符";
             return string.Join("|", p);
         }
 
@@ -290,16 +310,60 @@ namespace TempNotes2
                             var n = Find(p[1]);
                             if (n != null)
                             {
-                                n.Text = Uri.UnescapeDataString(p[2]);
-                                n.DisplayText = "";   // 用户手动编辑后，展示文本回到原文
-                                // 编辑完如果内容仍然满足「标题 + 链接卡」的条件（带 http 链接、
-                                // 不是用户自己写的 markdown 链接、不是超长正文），就重新生成卡片，
-                                // 否则改一个字就永久退化成一大段原文。
-                                TryMakeLinkCard(n);
+                                string newText = Uri.UnescapeDataString(p[2]);
+                                if (n.Link != null && !string.IsNullOrEmpty(n.Link.Url))
+                                {
+                                    // 已有链接：正文只改正文，别把链接再当正文解析一遍。
+                                    // 用户如果又把同一个 URL 打进正文，显示层会隐藏，数据层只保留 Link.Url。
+                                    n.Text = RemoveUrl(newText, n.Link.Url).Trim();
+                                }
+                                else
+                                {
+                                    n.Text = newText;
+                                    // 没有 link 的老笔记/新粘链接：拆成正文 + Link；
+                                    // 拆完 Text 里只留用户正文，URL 进 Link.Url。
+                                    TryMakeLinkCard(n);
+                                }
+                                n.DisplayText = "";   // 新版本不再用 display 拼链接卡
                                 _store.TouchQuiet(n); _store.Save(); PushAll();
                                 // 页面只在「编辑结束（失焦 / Ctrl+Enter）」时发一次 update，
                                 // 所以这里文字为空就是真的清空了 —— 直接判空，不用定时器兜。
-                                if (string.IsNullOrWhiteSpace(n.Text)) PruneIfEmpty(n.Id);
+                                if (string.IsNullOrWhiteSpace(n.Text) &&
+                                    (n.Link == null || string.IsNullOrEmpty(n.Link.Url))) PruneIfEmpty(n.Id);
+                            }
+                        }
+                        break;
+
+                    case "setlink":
+                        // setlink|id|<urlencoded 新链接>（空 = 去掉解析块）。
+                        // 只改 Link.Url；title/author 由解析器写，绝不动正文。
+                        if (p.Length > 2)
+                        {
+                            var n = Find(p[1]);
+                            if (n != null)
+                            {
+                                string rawUrl = Uri.UnescapeDataString(p[2]).Trim();
+                                bool needResolve = false;
+                                if (string.IsNullOrEmpty(rawUrl))
+                                {
+                                    n.Link = null;
+                                    n.DisplayText = "";
+                                }
+                                else
+                                {
+                                    string clean = LinkResolver.CleanUrl(rawUrl);
+                                    if (n.Link == null ||
+                                        !string.Equals(n.Link.Url, clean, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        n.Link = new NoteLink { Url = clean, Title = "", Author = "" };
+                                        n.DisplayText = "";
+                                        needResolve = true;
+                                    }
+                                    else n.Link.Url = clean;
+                                }
+                                _store.TouchQuiet(n); _store.Save(); PushAll();
+                                if (needResolve) QueueLinkEnrich(n.Id, n.Link.Url, "");
+                                if (n.Link == null && string.IsNullOrWhiteSpace(n.Text)) PruneIfEmpty(n.Id);
                             }
                         }
                         break;
@@ -706,6 +770,7 @@ namespace TempNotes2
                 updated = n.UpdatedAt,
                 sort = n.SortKey,
                 pinned = n.Pinned,
+                link = n.Link,
                 atts = (n.Attachments ?? new List<Attachment>()).Select(a =>
                 {
                     // 老数据里 HEIC/HEIF 曾被存成 "file"（当时扩展名表里没有它们），
@@ -723,12 +788,10 @@ namespace TempNotes2
                         name = a.OrigName ?? "",
                         size = a.Size,
                         thumb = thumb,
-                        // 图片/视频的占位用页面内置矢量图标，避免同步取系统大图标。
-                        // 注意：这里是同步取图标（SHGetFileInfo + PNG 编码 + 写盘），
-                        // 曾经改成「不在这里生成、留给 iconneed 补」，结果 iconneed 的
-                        // 同步生成会落在拖动/滚动过程中，卡住 UI 线程 → 落点算错。
-                        // 宁可放在推送这一下，也不要落在交互中。
-                        fileIcon = string.IsNullOrEmpty(thumb) && !wantsThumb ? FileIconUrl(a) : "",
+                        // 文件类图标只读本地缓存；没缓存就排队后台生成。
+                        // 绝不能在 UI 线程调 SHGetFileInfo/File.Exists 真实附件：
+                        // OneDrive 占位文件首次访问会卡在 CreateFile 上，窗口直接假死。
+                        fileIcon = string.IsNullOrEmpty(thumb) && !wantsThumb ? QueuedFileIcon(a) : "",
                         path = a.StoredPath ?? ""
                     };
                 }).ToList()
@@ -949,7 +1012,7 @@ namespace TempNotes2
 
         /// <summary>
         /// 取系统里该文件类型的关联图标（PDF = Acrobat/WPS、docx = Word），渲染成 PNG 缓存。
-        /// 不再自己画图标。
+        /// 只在后台 IconWorker 里调用：OneDrive 占位文件可能卡在 CreateFile 上。
         /// </summary>
         private string FileIconUrl(Attachment a)
         {
@@ -957,23 +1020,35 @@ namespace TempNotes2
             {
                 string path = a.StoredPath;
                 if (string.IsNullOrEmpty(path)) return "";
-                if (!File.Exists(path) && !Directory.Exists(path)) return "";
 
                 string cache = IconCachePath(a);
                 if (!File.Exists(cache))
                 {
                     Directory.CreateDirectory(_store.ThumbDir);
-                    IntPtr h = JumboIcon(path, false);
+                    string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+                    bool useRealPath = false;
+                    try
+                    {
+                        var attrs = File.GetAttributes(path);
+                        // OneDrive/网盘占位文件：读真实路径会触发下载，干脆只用扩展名图标。
+                        bool cloudOnly = (attrs & (FileAttributes)0x00040000) != 0   // RECALL_ON_OPEN
+                                      || (attrs & (FileAttributes)0x00400000) != 0  // RECALL_ON_DATA_ACCESS
+                                      || (attrs & FileAttributes.Offline) != 0;
+                        useRealPath = (attrs & FileAttributes.Directory) == 0 && !cloudOnly;
+                        if (cloudOnly) _log("文件图标跳过云端占位 " + Path.GetFileName(path));
+                    }
+                    catch { useRealPath = false; }
+
+                    IntPtr h = useRealPath ? JumboIcon(path, false) : IntPtr.Zero;
                     if (h == IntPtr.Zero)
                     {
-                        // 拿不到真实路径的就按扩展名取类型图标
-                        string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+                        // 拿不到真实路径的就按扩展名取类型图标（不打开文件）
                         h = JumboIcon("file" + ext, true);
                     }
                     if (h == IntPtr.Zero) return "";
                     try { RenderIconPng(h, cache, 160); }
                     finally { DestroyIcon(h); }
-                    _log("文件图标 " + Path.GetFileName(path) + " → 已生成(高清)");
+                    _log("文件图标 " + Path.GetFileName(path) + " → 已生成(" + (useRealPath ? "高清" : "类型") + ")");
                 }
                 bool ok = File.Exists(cache);
                 return ok
@@ -1868,11 +1943,25 @@ namespace TempNotes2
                     // 「复制附件」分支（Text 为空才走 copyatts）。
                     // 只有 zip 里找不到实体时才退回显示原文，免得变成一张空白卡。
                     note.Text = hasMedia ? "" : (messages[i].RawText ?? "");
-                    // 首屏就用本地排好的「标题 + 链接」，卡片高度一次到位，
-                    // 后台解析完只替换文本、不改结构，视觉上不再跳。
-                    note.DisplayText = hasMedia ? ""
-                        : (string.IsNullOrEmpty(messages[i].DisplayText)
-                            ? (messages[i].RawText ?? "") : messages[i].DisplayText);
+                    // 链接消息：正文和链接拆开；首屏先用本地标题种子，后台只补 Link。
+                    note.DisplayText = "";
+                    if (!hasMedia && !string.IsNullOrEmpty(messages[i].Url))
+                    {
+                        string mu = messages[i].Url;
+                        note.Text = RemoveUrl(note.Text, mu);
+                        note.Link = new NoteLink
+                        {
+                            Url = LinkResolver.CleanUrl(mu),
+                            Title = messages[i].TitleSeed ?? "",
+                            Author = ""
+                        };
+                    }
+                    else if (!hasMedia && string.IsNullOrEmpty(messages[i].Url))
+                    {
+                        // 只有标题、没有 URL 的卡片（B站/小程序）保留旧展示文本兜底
+                        note.DisplayText = string.IsNullOrEmpty(messages[i].DisplayText)
+                            ? (messages[i].RawText ?? "") : messages[i].DisplayText;
+                    }
                     note.Sort = maxSort + (messages.Count - i);
                     _store.Db.Notes.Add(note);
                     pending.Add(new KeyValuePair<string, WeChatRecord.Message>(note.Id, messages[i]));
@@ -1955,7 +2044,8 @@ namespace TempNotes2
             var work = new List<KeyValuePair<string, WeChatRecord.Message>>(pending);
             var t = new Thread(() =>
             {
-                var updates = new List<KeyValuePair<string, string>>();   // noteId → display
+                var updates = new List<Tuple<string, string, string, string, string>>();
+                // id / url / title / author / legacy display
                 try
                 {
                     foreach (var kv in work)
@@ -1964,13 +2054,17 @@ namespace TempNotes2
                         var msg = kv.Value;
                         if (msg == null) continue;
 
-                        string display = null;
+                        string title = "", author = "", display = "";
                         try
                         {
                             if (!string.IsNullOrEmpty(msg.Url))
                             {
                                 LinkResolver.Enriched e = LinkResolver.EnrichUrl(msg.Url, msg.TitleSeed);
-                                if (e != null) display = WeChatRecord.BuildCardDisplay(e.Title, e.Url);
+                                if (e != null)
+                                {
+                                    title = e.Title ?? "";
+                                    author = e.Author ?? "";
+                                }
                             }
                             else if (msg.TitleOnly)
                             {
@@ -1982,9 +2076,9 @@ namespace TempNotes2
                         }
                         catch (Exception ex) { _log("链接解析失败 " + ex.Message); }
 
-                        if (string.IsNullOrEmpty(display) || display == msg.RawText) continue;
-                        if (display == msg.DisplayText) continue;      // 首屏已经是这个样子了
-                        updates.Add(new KeyValuePair<string, string>(id, display));
+                        if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(author) &&
+                            string.IsNullOrEmpty(display)) continue;
+                        updates.Add(Tuple.Create(id, msg.Url ?? "", title, author, display));
                     }
                 }
                 catch (Exception ex) { _log("微信链接解析线程失败 " + ex.Message); }
@@ -1994,17 +2088,33 @@ namespace TempNotes2
                 Action apply = () =>
                 {
                     int n = 0;
-                    foreach (var kv in updates)
+                    foreach (var u in updates)
                     {
-                        Note note = Find(kv.Key);
+                        Note note = Find(u.Item1);
                         if (note == null) continue;                     // 用户已经删掉了，别复活
-                        // 用户手动编辑过原文时，update 分支会把 DisplayText 清空 —— 那就不覆盖。
+
+                        if (note.Link != null && !string.IsNullOrEmpty(u.Item2))
+                        {
+                            if (!string.Equals(note.Link.Url, LinkResolver.CleanUrl(u.Item2), StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            note.Link.Title = LooksLikeUrl(u.Item3) ? "" : u.Item3;
+                            note.Link.Author = u.Item4;
+                            note.DisplayText = "";
+                            try
+                            {
+                                _eval("window.api.setNoteLink&&window.api.setNoteLink('" +
+                                      Js(note.Id) + "'," + LinkJson(note.Link) + ");");
+                            }
+                            catch { }
+                            n++;
+                            continue;
+                        }
+
+                        // 只有标题的旧卡片：仍然走 display 兜底
+                        if (string.IsNullOrEmpty(u.Item5)) continue;
                         if (string.IsNullOrEmpty(note.DisplayText)) continue;
-                        note.DisplayText = kv.Value;
-                        // 故意不动 UpdatedAt：这条待办的「更新于」应该还是用户拖进来的那一刻，
-                        // 补个标题不该让它看起来刚被改过，也不会影响排序键。
-                        // 只改这一张卡，不整页重渲染 —— 否则所有卡片一起重排，看着像在乱跳。
-                        try { _eval("window.api.setNoteDisplay&&window.api.setNoteDisplay('" + Js(note.Id) + "'," + JsonStr(kv.Value) + ");"); }
+                        note.DisplayText = u.Item5;
+                        try { _eval("window.api.setNoteDisplay&&window.api.setNoteDisplay('" + Js(note.Id) + "'," + JsonStr(u.Item5) + ");"); }
                         catch { }
                         n++;
                     }
@@ -2022,8 +2132,8 @@ namespace TempNotes2
         }
 
         /// <summary>
-        /// 单条拖入的分享文本 → 「标题 + 可点链接」卡片。
-        /// 和微信聊天记录批量那条路复用同一套解析，只是不需要先拆条。
+        /// 单条拖入/输入的分享文本 → 「正文 + 只读链接卡」。
+        /// 正文和链接必须拆开：Text 只留用户正文，URL 和解析结果进 Link。
         /// 只处理「文本里带 http(s) 链接」的情况；纯文字待办原样不动。
         /// </summary>
         private void TryMakeLinkCard(Note n)
@@ -2031,50 +2141,94 @@ namespace TempNotes2
             if (n == null) return;
             string raw = n.Text ?? "";
             if (raw.Length == 0) return;
-            // 用户自己写的 markdown 链接 / 长正文：别覆盖成卡片
+            // 用户自己写的 markdown 链接：别抢
             if (raw.IndexOf("](http", StringComparison.OrdinalIgnoreCase) >= 0) return;
-            if (raw.Length > 600) return;
+            // 超长正文里夹一个链接：不自动拆，避免把整篇文章的正文当成链接标题
+            if (raw.Length > 4000) return;
 
             string url = WeChatRecord.FirstUrl(raw);
             if (string.IsNullOrEmpty(url)) return;
 
             int at = raw.IndexOf(url, StringComparison.Ordinal);
-            string before = at > 0 ? raw.Substring(0, at) : "";
-            string title = WeChatRecord.CleanShareTitle(before, url);
-            if (string.IsNullOrEmpty(title)) title = url;
+            string before = at > 0 ? raw.Substring(0, at).Trim() : "";
+            string after = raw.Substring(at + url.Length).Trim();
 
-            // 先本地出卡片（不联网），保证拖入当场就是「标题 + 链接」
-            n.DisplayText = WeChatRecord.BuildCardDisplay(title, url);
-            QueueLinkEnrich(n.Id, url, title);
+            // 社交平台分享出来的文字，链接前那段往往是平台自带的「标题/正文」，
+            // 不是用户自己写的。把它作为首屏标题种子，正文留空；
+            // 其它网页则把链接前的文字当用户正文，避免把用户自己的话吞进只读区。
+            string seed = "";
+            if (IsSocialShareHost(url) && before.Length > 0 && before.Length <= 600)
+            {
+                seed = WeChatRecord.CleanShareTitle(before, url);
+                if (LooksLikeUrl(seed)) seed = "";
+                before = "";
+            }
+
+            string body = (before + (before.Length > 0 && after.Length > 0 ? "\n" : "") + after).Trim();
+            n.Text = body;
+            n.Link = new NoteLink { Url = LinkResolver.CleanUrl(url), Title = seed, Author = "" };
+            n.DisplayText = "";
+            QueueLinkEnrich(n.Id, n.Link.Url, seed);
         }
 
-        /// <summary>后台把标题补全（短链跳转 / 网页 title / 各家 oembed），只改这一张卡。</summary>
+        /// <summary>这些站点的分享文案是平台生成的，链接前那段应当只读，不能混进正文。</summary>
+        private static bool IsSocialShareHost(string url)
+        {
+            try
+            {
+                string host = new Uri(url, UriKind.Absolute).Host.ToLowerInvariant();
+                return host == "x.com" || host.EndsWith("twitter.com") || host == "t.co"
+                    || host == "b23.tv" || host.EndsWith("bilibili.com")
+                    || host == "v.douyin.com" || host.EndsWith("douyin.com")
+                    || host.EndsWith("iesdouyin.com")
+                    || host.EndsWith("weibo.com") || host.EndsWith("weibo.cn")
+                    || host.EndsWith("youtube.com") || host == "youtu.be";
+            }
+            catch { return false; }
+        }
+
+        /// <summary>把正文里同一个 URL 去掉；只用于链接已经单独存进 Link 的场景。</summary>
+        private static string RemoveUrl(string text, string url)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(url)) return text ?? "";
+            string outp = text.Replace(url, "").Trim();
+            // 清掉链接被删后留下的空行
+            while (outp.Contains("\n\n\n")) outp = outp.Replace("\n\n\n", "\n\n");
+            return outp;
+        }
+
+        /// <summary>后台把标题/作者补全，只更新这一条笔记的 Link，不碰正文。</summary>
         private void QueueLinkEnrich(string noteId, string url, string seed)
         {
             if (string.IsNullOrEmpty(noteId) || string.IsNullOrEmpty(url)) return;
             var t = new Thread(() =>
             {
-                string display = null;
-                try
-                {
-                    var e = LinkResolver.EnrichUrl(url, seed);
-                    if (e != null) display = WeChatRecord.BuildCardDisplay(e.Title, e.Url);
-                }
+                LinkResolver.Enriched e = null;
+                try { e = LinkResolver.EnrichUrl(url, seed); }
                 catch (Exception ex) { _log("单条链接解析失败 " + ex.Message); }
-                if (string.IsNullOrEmpty(display)) return;
+                if (e == null) return;
+
+                string title = e.Title ?? "";
+                string author = e.Author ?? "";
+                if (LooksLikeUrl(title) || string.Equals(title, url, StringComparison.OrdinalIgnoreCase))
+                    title = "";
+                if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(author)) return;
 
                 Action apply = () =>
                 {
                     Note note = Find(noteId);
                     if (note == null) return;                       // 已经被删掉了，别复活
-                    if (string.IsNullOrEmpty(note.DisplayText)) return;   // 用户手动改过原文
-                    if (note.DisplayText == display) return;
-                    note.DisplayText = display;
-                    _store.Save();                                  // 落盘一次，不推全量
+                    if (note.Link == null) return;
+                    if (!string.Equals(note.Link.Url, url, StringComparison.OrdinalIgnoreCase)) return;
+                    if (note.Link.Title == title && note.Link.Author == author) return;
+                    note.Link.Title = title;
+                    note.Link.Author = author;
+                    note.DisplayText = "";                          // 旧字段不再参与显示
+                    _store.Save();
                     try
                     {
-                        _eval("window.api.setNoteDisplay&&window.api.setNoteDisplay('" +
-                              Js(note.Id) + "'," + JsonStr(display) + ");");
+                        _eval("window.api.setNoteLink&&window.api.setNoteLink('" +
+                              Js(note.Id) + "'," + LinkJson(note.Link) + ");");
                     }
                     catch { }
                     _log("单条链接标题补全 " + url);
@@ -2086,6 +2240,24 @@ namespace TempNotes2
             })
             { IsBackground = true, Name = "TempNotesLink1" };
             t.Start();
+        }
+
+        /// <summary>Link 对象序列化成 JS 字面量（只含 url/title/author 三个字段）。</summary>
+        private static string LinkJson(NoteLink l)
+        {
+            if (l == null) return "null";
+            return "{\"url\":" + JsonStr(l.Url ?? "") +
+                   ",\"title\":" + JsonStr(l.Title ?? "") +
+                   ",\"author\":" + JsonStr(l.Author ?? "") + "}";
+        }
+
+        /// <summary>标题位上一旦是 URL，就当成没解析出标题，别在卡片里把链接画两遍。</summary>
+        private static bool LooksLikeUrl(string s)
+        {
+            string t = (s ?? "").Trim();
+            return t.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                || t.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                || t.StartsWith("www.", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -2176,6 +2348,110 @@ namespace TempNotes2
                 _store.Save();
                 _log("链接卡标题去粗体 n=" + n);
             }
+        }
+
+        /// <summary>
+        /// 旧数据迁移：把 DisplayText 里的「标题 + 链接」拆成 Link，正文里的 URL 挪进 Link.Url。
+        /// 只处理没有 Link 的老笔记；Text 里除 URL 外的每个字都保留。
+        /// </summary>
+        public void MigrateLinkCards()
+        {
+            int n = 0;
+            var needEnrich = new List<Note>();
+            foreach (var note in _store.Db.Notes)
+            {
+                if (note == null) continue;
+                // 已经迁过的也修一次：老 display 的第一行有时本身就是一条 URL
+                // （t.co 短链、带不同参数的同一链接），不能把它当标题再显示一遍。
+                if (note.Link != null)
+                {
+                    if (LooksLikeUrl(note.Link.Title) ||
+                        string.Equals(note.Link.Title, note.Link.Url, StringComparison.OrdinalIgnoreCase))
+                    {
+                        note.Link.Title = "";
+                        n++;
+                    }
+                    if (string.IsNullOrEmpty(note.Link.Title) &&
+                        string.IsNullOrEmpty(note.Link.Author) &&
+                        IsSocialShareHost(note.Link.Url))
+                        needEnrich.Add(note);
+                    continue;
+                }
+                string text = note.Text ?? "";
+                string url = WeChatRecord.FirstUrl(text);
+                if (string.IsNullOrEmpty(url)) continue;
+
+                string title = "";
+                string author = "";
+                string d = note.DisplayText ?? "";
+                if (!string.IsNullOrEmpty(d))
+                {
+                    int nl = d.IndexOf('\n');
+                    string head = (nl > 0 ? d.Substring(0, nl) : d).Trim();
+                    if (head.Length > 4 && head.StartsWith("**", StringComparison.Ordinal)
+                        && head.EndsWith("**", StringComparison.Ordinal))
+                        head = head.Substring(2, head.Length - 4).Trim();
+                    if (!string.IsNullOrEmpty(head) &&
+                        !string.Equals(head, url, StringComparison.OrdinalIgnoreCase) &&
+                        !LooksLikeUrl(head) &&
+                        head.IndexOf("](http", StringComparison.OrdinalIgnoreCase) < 0)
+                        title = head;
+                }
+
+                // X/微博旧格式是 "@作者：正文"，拆成 author + title；
+                // 其它平台没有这个前缀就原样保留标题。
+                if (title.StartsWith("@", StringComparison.Ordinal))
+                {
+                    int cut = title.IndexOf('：');
+                    if (cut <= 0) cut = title.IndexOf(':');
+                    if (cut > 1 && cut < 50)
+                    {
+                        author = title.Substring(0, cut).Trim();
+                        title = title.Substring(cut + 1).Trim();
+                    }
+                }
+
+                note.Link = new NoteLink
+                {
+                    Url = LinkResolver.CleanUrl(url),
+                    Title = title,
+                    Author = author
+                };
+                note.Text = RemoveUrl(text, url).Trim();
+                // 微信导入会在正文前写「[链接]」，那是导入标记，不是用户正文；
+                // 标题已经进了 Link.Title，这里把标记和重复的标题一起去掉。
+                foreach (var mark in new[] { "[链接]", "【链接】", "[Link]" })
+                {
+                    if (note.Text.StartsWith(mark, StringComparison.OrdinalIgnoreCase))
+                    {
+                        note.Text = note.Text.Substring(mark.Length).Trim();
+                        break;
+                    }
+                }
+                if (!string.IsNullOrEmpty(title) &&
+                    string.Equals(note.Text, title, StringComparison.OrdinalIgnoreCase))
+                    note.Text = "";
+                note.DisplayText = "";
+                n++;
+            }
+            if (n > 0)
+            {
+                _store.Save();
+                _log("链接数据迁移 n=" + n);
+            }
+
+            // 上次解析失败（手机网络访问不了 X）的卡片，桌面有网时顺手补一次；
+            // 按更新时间从新到旧排，保证用户刚分享的那条优先；最多 12 条。
+            int q = 0;
+            foreach (Note note in needEnrich.OrderByDescending(x => x.UpdatedAt))
+            {
+                if (q >= 12) break;
+                Note live = Find(note.Id);
+                if (live == null || live.Link == null) continue;
+                QueueLinkEnrich(live.Id, live.Link.Url, "");
+                q++;
+            }
+            if (q > 0) _log("链接补解析排队 n=" + q);
         }
 
         /// <summary>标题文字是不是就是紧随其后的那条链接地址（纯 URL 卡片）。</summary>
@@ -2277,18 +2553,87 @@ namespace TempNotes2
                     _eval("window.api.iconFail&&window.api.iconFail('" + Js(attId) + "');");
                     return;
                 }
-                string url = FileIconUrl(a);
-                if (string.IsNullOrEmpty(url))
+                string url = CachedFileIconUrl(a);
+                if (!string.IsNullOrEmpty(url))
                 {
-                    _eval("window.api.iconFail&&window.api.iconFail('" + Js(attId) + "');");
-                    _log("补文件图标失败 " + (a.OrigName ?? attId) + "（实体未到或取图标失败）");
+                    string bust0 = url + (url.IndexOf('?') >= 0 ? "&" : "?") + "v=" + DateTime.UtcNow.Ticks;
+                    _eval("window.api.setAttIcon&&window.api.setAttIcon('" + Js(attId) + "','" + Js(bust0) + "');");
+                    _log("补文件图标 " + (a.OrigName ?? attId) + " 命中缓存");
                     return;
                 }
-                string bust = url + (url.IndexOf('?') >= 0 ? "&" : "?") + "v=" + DateTime.UtcNow.Ticks;
-                _eval("window.api.setAttIcon&&window.api.setAttIcon('" + Js(attId) + "','" + Js(bust) + "');");
-                _log("补文件图标 " + (a.OrigName ?? attId) + " 已回推");
+                // 后台生成完再回推；失败会由 IconWorker 发 iconFail。
+                QueueFileIcon(a);
+                _log("补文件图标排队 " + (a.OrigName ?? attId));
             }
             catch (Exception ex) { _log("补文件图标异常 " + ex.Message); }
+        }
+
+        /// <summary>只读本地图标缓存，绝不碰真实附件路径（UI 线程安全）。</summary>
+        private string CachedFileIconUrl(Attachment a)
+        {
+            try
+            {
+                if (a == null || string.IsNullOrEmpty(a.Id)) return "";
+                string cache = IconCachePath(a);
+                if (File.Exists(cache))
+                    return "https://thumbs.local/" + Uri.EscapeDataString(Path.GetFileName(cache));
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>DTO 生成时用：有缓存直接回，没有就排队，先回空。</summary>
+        private string QueuedFileIcon(Attachment a)
+        {
+            string cached = CachedFileIconUrl(a);
+            if (!string.IsNullOrEmpty(cached)) return cached;
+            QueueFileIcon(a);
+            return "";
+        }
+
+        /// <summary>把文件图标生成丢到后台串行线程，UI 线程只登记。</summary>
+        private void QueueFileIcon(Attachment source)
+        {
+            if (source == null || string.IsNullOrEmpty(source.Id) || string.IsNullOrEmpty(source.StoredPath)) return;
+            if (File.Exists(IconCachePath(source))) return;
+            lock (_iconLock)
+            {
+                if (!_iconQueued.Add(source.Id)) return;
+            }
+
+            var a = new Attachment
+            {
+                Id = source.Id,
+                Kind = source.Kind,
+                OrigName = source.OrigName,
+                StoredPath = source.StoredPath,
+                Size = source.Size,
+                Linked = source.Linked
+            };
+            _iconQueue.Add(a);
+        }
+
+        private void IconWorker()
+        {
+            foreach (var a in _iconQueue.GetConsumingEnumerable())
+            {
+                string url = "";
+                try { url = FileIconUrl(a); }
+                catch (Exception ex) { _log("文件图标后台异常 " + ex.Message); }
+                finally { lock (_iconLock) { _iconQueued.Remove(a.Id); } }
+
+                if (!string.IsNullOrEmpty(url))
+                {
+                    string bust = url + (url.IndexOf('?') >= 0 ? "&" : "?") + "v=" + DateTime.UtcNow.Ticks;
+                    _eval("window.api.setAttIcon&&window.api.setAttIcon('" + Js(a.Id) + "','" + Js(bust) + "');");
+                    _log("文件图标后台完成 " + (a.OrigName ?? a.Id));
+                }
+                else
+                {
+                    _eval("window.api.iconFail&&window.api.iconFail('" + Js(a.Id) + "');");
+                    _log("文件图标后台失败 " + (a.OrigName ?? a.Id) + "（实体未到或取图标失败）");
+                }
+            }
         }
 
         private void QueueThumb(Attachment source)
@@ -2758,6 +3103,7 @@ namespace TempNotes2
                 var n = Find(noteId);
                 if (n == null) return;
                 if (n.Status == 2) return;                       // 回收站里不自动删
+                if (n.Link != null && !string.IsNullOrEmpty(n.Link.Url)) return;  // 只有链接的卡片也要留
                 if (!string.IsNullOrWhiteSpace(n.Text)) return;   // 还有文字
                 if (n.Attachments != null && n.Attachments.Count > 0) return;  // 还有附件
                 // 还有「摘下来没彻底删」的附件：不能删这条待办，否则回收站里那些附件就没了宿主，
@@ -2883,6 +3229,7 @@ namespace TempNotes2
             [DataMember(Name = "updated")] public long updated { get; set; }
             [DataMember(Name = "sort")] public long sort { get; set; }
             [DataMember(Name = "pinned")] public bool pinned { get; set; }
+            [DataMember(Name = "link", EmitDefaultValue = false)] public NoteLink link { get; set; }
             [DataMember(Name = "atts")] public List<AttDto> atts { get; set; }
         }
 

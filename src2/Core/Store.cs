@@ -52,6 +52,7 @@ namespace TempNotes
         private long _loadedRev;                // 兼容旧字段（已不再用于判断）
         private DateTime _loadedWriteUtc;       // 兼容旧字段（已不再用于判断）
         private bool _saving;                   // 防止 Save ↔ Merge 互相递归
+        private static readonly HashSet<string> _cloudSkipLogged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly DataContractJsonSerializer DbSer =
             new DataContractJsonSerializer(typeof(Database));
@@ -286,7 +287,7 @@ namespace TempNotes
                     {
                         if (a == null || a.Linked || string.IsNullOrEmpty(a.StoredPath)) continue;
                         if (!a.StoredPath.StartsWith(newRoot, StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!File.Exists(a.StoredPath)) { attProblems.Add((a.OrigName ?? a.Id) + " 缺失"); continue; }
+                        if (!LocalFileExists(a.StoredPath)) { attProblems.Add((a.OrigName ?? a.Id) + " 缺失/云端未落地"); continue; }
                         if (a.Size > 0)
                         {
                             try
@@ -421,10 +422,28 @@ namespace TempNotes
             _seen.Clear();
 
             var byId = new Dictionary<string, Note>(StringComparer.OrdinalIgnoreCase);
+            // v2851.10：先读墓碑，再扫笔记文件。已删笔记的文件不再打开 —— 12:33 卡死就卡在这里。
+            var tombstones = ReadTombstoneFiles();
+            Db.Deleted = tombstones;
+            var tombIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in tombstones)
+                if (t != null && !string.IsNullOrEmpty(t.Id)) tombIds.Add(t.Id);
+
             foreach (var f in SafeFiles(NotesDir, "*.json"))
             {
+                string fid = IdFromFileName(f);
+                if (fid != null && tombIds.Contains(fid))
+                {
+                    LogSkipOnce("读取已删笔记", f, "跳过读取已删笔记文件（墓碑已存在，不打开 OneDrive 文件）");
+                    continue;
+                }
                 var n = TryReadNote(f);
                 if (n == null) continue;
+                if (tombIds.Contains(n.Id))
+                {
+                    LogSkipOnce("读取已删笔记", f, "跳过读取已删笔记文件（内容 id 命中墓碑，不合并进内存）");
+                    continue;
+                }
                 _seen[f] = LastWriteUtc(f);
                 Note exist;
                 if (!byId.TryGetValue(n.Id, out exist)) byId[n.Id] = n;
@@ -436,12 +455,11 @@ namespace TempNotes
                     // 现在定死：正名文件（<id>.json）优先，副本只在正名缺失时才有资格代表这条笔记。
                     string existFile = NotePath(exist.Id);
                     bool mineCanonical = IsCanonicalNoteFile(f, n.Id);
-                    bool existCanonical = File.Exists(existFile) && IsCanonicalNoteFile(existFile, exist.Id);
+                    bool existCanonical = LocalFileExists(existFile) && IsCanonicalNoteFile(existFile, exist.Id);
                     if (mineCanonical && !existCanonical) byId[n.Id] = n;
                 }
             }
             Db.Notes = byId.Values.ToList();
-            Db.Deleted = ReadTombstoneFiles();
 
             ApplyTombstones();                        // 别的机器删掉的，这里不要复活
             PruneTombstones();
@@ -508,6 +526,11 @@ namespace TempNotes
         {
             try
             {
+                if (IsCloudOnlyFile(path))
+                {
+                    LogCloudSkip("读取", path);
+                    return null;
+                }
                 if (!File.Exists(path)) return null;
                 Note n;
                 using (var fs = File.OpenRead(path)) n = (Note)NoteSer.ReadObject(fs);
@@ -600,10 +623,12 @@ namespace TempNotes
                     string id = IdFromFileName(f);
                     if (id == null) continue;
                     if (IsCanonicalNoteFile(f, id)) continue;      // 正名，不动
+                    if (IsCloudOnlyFile(f)) { LogCloudSkip("整理冲突副本", f); continue; }
 
                     string canon = NotePath(id);
                     bool hasTomb = tombstones.Contains(id);
-                    bool hasCanon = File.Exists(canon);
+                    bool hasCanon = LocalFileExists(canon);
+                    if (IsCloudOnlyFile(canon)) { LogCloudSkip("整理冲突副本", canon); continue; }
 
                     if (!hasTomb && !hasCanon)
                     {
@@ -723,7 +748,17 @@ namespace TempNotes
         /// </summary>
         private void DeleteNoteFile(string id)
         {
-            try { var p = NotePath(id); if (File.Exists(p)) File.Delete(p); _seen.Remove(p); } catch { }
+            var p = NotePath(id);
+            if (IsCloudOnlyFile(p))
+            {
+                LogCloudSkip("删除", p);
+                _seen.Remove(p);
+            }
+            else
+            {
+                try { if (File.Exists(p)) File.Delete(p); } catch { }
+                _seen.Remove(p);
+            }
             // 同 id 的副本一起清（只匹配 <id>-*.json，不会碰到别的笔记）
             try
             {
@@ -731,6 +766,7 @@ namespace TempNotes
                 {
                     if (IdFromFileName(f) == null) continue;
                     if (!string.Equals(IdFromFileName(f), id, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (IsCloudOnlyFile(f)) { LogCloudSkip("删除", f); _seen.Remove(f); continue; }
                     try { File.Delete(f); } catch { }
                     _seen.Remove(f);
                 }
@@ -755,6 +791,7 @@ namespace TempNotes
                 {
                     try
                     {
+                        if (IsCloudOnlyFile(f)) { LogCloudSkip("读取墓碑", f); continue; }
                         using (var fs = File.OpenRead(f)) { var t = (Tombstone)TombSer.ReadObject(fs); if (t != null && !string.IsNullOrEmpty(t.Id)) list.Add(t); }
                     }
                     catch { }
@@ -836,7 +873,12 @@ namespace TempNotes
             sb.Append(n.UpdatedAt).Append('|').Append(n.Status).Append('|').Append(n.Sort).Append('|')
               .Append(n.Pinned ? 1 : 0).Append('|').Append(n.Color ?? "").Append('|')
               .Append(n.Attachments == null ? 0 : n.Attachments.Count).Append('|')
-              .Append(n.Text == null ? "" : n.Text).Append('|').Append(n.DisplayText ?? "");
+              .Append(n.Text == null ? "" : n.Text).Append('|').Append(n.DisplayText ?? "")
+              // 链接块的 url/title/author 也是笔记内容；不算进来，
+              // 后台补标题时 Save() 会误判“没变化”，界面看着好了、磁盘上还是旧空值。
+              .Append('|').Append(n.Link == null ? "" : n.Link.Url ?? "")
+              .Append('|').Append(n.Link == null ? "" : n.Link.Title ?? "")
+              .Append('|').Append(n.Link == null ? "" : n.Link.Author ?? "");
             return sb.ToString();
         }
 
@@ -846,9 +888,58 @@ namespace TempNotes
             catch { return new List<string>(); }
         }
 
+        // —— v2851.10：OneDrive 云端占位文件的硬保护 ——
+        // 本机 2026-12-08 12:33 卡死，dump 的 UI 线程停在 CreateFileW，
+        // 路径是 notes\1ef58576d38f4a77aecf54105ec70049.json —— 一条 12:33:07 已删的笔记。
+        // PullFromDiskCore 仍然先 File.OpenRead 再判断墓碑，OneDrive 没落地的文件把主线程挂死。
+        // 这里只认真正会触发回源的三个标志；普通 pinned + reparse 的本地笔记不跳过
+        // （本机 114 条笔记属性都是 0x80420，不能把 0x400 当成云端）。
+        private const int FileAttributeRecallOnOpen = 0x00040000;
+        private const int FileAttributeRecallOnDataAccess = 0x00400000;
+        private const int FileAttributeOffline = 0x00001000;
+
+        private static bool IsCloudOnlyFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path)) return false;
+                int attr = (int)File.GetAttributes(path);
+                return (attr & (FileAttributeRecallOnOpen | FileAttributeRecallOnDataAccess | FileAttributeOffline)) != 0;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>只把本地已有实体当文件；云端占位不碰，避免 CreateFileW 回源卡住 UI。</summary>
+        private static bool LocalFileExists(string path)
+        {
+            if (IsCloudOnlyFile(path)) return false;
+            try { return File.Exists(path); } catch { return false; }
+        }
+
+        private static void LogCloudSkip(string action, string path)
+        {
+            LogSkipOnce(action, path, "跳过" + action + "云端占位文件（不阻塞 UI）");
+        }
+
+        private static void LogSkipOnce(string action, string path, string message)
+        {
+            try
+            {
+                string key = action + "|" + path;
+                bool log;
+                lock (_cloudSkipLogged) log = _cloudSkipLogged.Add(key);
+                if (log) Log(message + " " + Path.GetFileName(path));
+            }
+            catch { }
+        }
+
         private static DateTime LastWriteUtc(string path)
         {
-            try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue; }
+            try
+            {
+                if (IsCloudOnlyFile(path)) return DateTime.MinValue;
+                return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
+            }
             catch { return DateTime.MinValue; }
         }
 
@@ -870,6 +961,11 @@ namespace TempNotes
 
         private static T LoadJson<T>(string path, DataContractJsonSerializer ser) where T : class
         {
+            if (IsCloudOnlyFile(path))
+            {
+                LogCloudSkip("读取", path);
+                return null;
+            }
             if (!File.Exists(path)) return null;
             try
             {
@@ -926,7 +1022,15 @@ namespace TempNotes
                 if (n == null || string.IsNullOrEmpty(n.Id)) continue;
                 string sig = Signature(n);
                 string old;
-                if (_written.TryGetValue(n.Id, out old) && old == sig && File.Exists(NotePath(n.Id))) continue;
+                string target = NotePath(n.Id);
+                if (_written.TryGetValue(n.Id, out old) && old == sig && LocalFileExists(target)) continue;
+                if (IsCloudOnlyFile(target))
+                {
+                    LogCloudSkip("写入", target);
+                    failed++;
+                    if (first == null) first = "OneDrive 云端占位尚未落地";
+                    continue;
+                }
                 try { WriteNoteFile(n); }
                 catch (Exception ex)
                 {
@@ -964,6 +1068,7 @@ namespace TempNotes
                     var n = Db.Notes[i];
                     if (n == null) { Db.Notes.RemoveAt(i); removed++; continue; }
                     if (n.Status == 2) continue;                                  // 回收站保留
+                    if (n.Link != null && !string.IsNullOrEmpty(n.Link.Url)) continue; // 只有链接也算有内容
                     if (!string.IsNullOrWhiteSpace(n.Text)) continue;              // 有文字
                     if (n.Attachments != null && n.Attachments.Count > 0) continue; // 有附件
                     MarkDeleted(n.Id, Math.Max(Note.NowMs(), n.UpdatedAt));   // 空卡片也别让它从别的机器"复活"
@@ -1000,6 +1105,9 @@ namespace TempNotes
             {
                 // 1) 墓碑：另一台永久删除的，本机也要消失（这是旧版做不到的）
                 var diskTomb = ReadTombstoneFiles();
+                var tombIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var t in diskTomb)
+                    if (t != null && !string.IsNullOrEmpty(t.Id)) tombIds.Add(t.Id);
                 if (diskTomb.Count > 0)
                 {
                     if (Db.Deleted == null) Db.Deleted = new List<Tombstone>();
@@ -1028,11 +1136,18 @@ namespace TempNotes
                 // 2) 笔记文件：只读 mtime 变过的
                 foreach (var f in SafeFiles(NotesDir, "*.json"))
                 {
+                    string fid = IdFromFileName(f);
+                    if (fid != null && tombIds.Contains(fid))
+                    {
+                        LogSkipOnce("读取已删笔记", f, "跳过读取已删笔记文件（墓碑已存在，不打开 OneDrive 文件）");
+                        continue;
+                    }
                     DateTime mtime = LastWriteUtc(f);
                     DateTime prev;
                     if (_seen.TryGetValue(f, out prev) && mtime <= prev && !force) continue;
                     var dn = TryReadNote(f);
                     if (dn == null) continue;
+                    if (tombIds.Contains(dn.Id)) continue;      // 已删的不复活
                     _seen[f] = mtime;
                     if (IsDeleted(dn.Id, dn.UpdatedAt)) continue;      // 已删的不复活
 
@@ -1177,6 +1292,11 @@ namespace TempNotes
         /// <summary>共享读：允许别人同时持有写句柄；失败就短退避重试几次，最后还是不行返回 null。</summary>
         private static byte[] ReadSharedBytes(string path)
         {
+            if (IsCloudOnlyFile(path))
+            {
+                LogCloudSkip("读取", path);
+                return null;
+            }
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 try
@@ -1306,6 +1426,11 @@ namespace TempNotes
 
         private static void WriteAtomic(string path, DataContractJsonSerializer ser, object obj)
         {
+            if (IsCloudOnlyFile(path))
+            {
+                LogCloudSkip("写入", path);
+                throw new IOException("目标文件是 OneDrive 云端占位，暂不写入：" + Path.GetFileName(path));
+            }
             byte[] bytes;
             using (var ms = new MemoryStream())
             {

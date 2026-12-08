@@ -50,6 +50,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -79,6 +82,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -193,6 +197,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
@@ -350,6 +355,24 @@ internal fun colorOf(hex: String): Color? = runCatching {
 
 /* ------------------------------ 根界面 ------------------------------ */
 
+/**
+ * 列表惯性滑动降速：只把抛出的初速度压到 0.58，手感还在，但不会一甩就飞出去十几条。
+ * 手指拖动的 1:1 跟手不变。
+ */
+@Composable
+private fun rememberSlowerFling(): FlingBehavior {
+    val base = ScrollableDefaults.flingBehavior()
+    return remember(base) {
+        object : FlingBehavior {
+            override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+                return with(base) {
+                    this@performFling.performFling(initialVelocity * 0.58f)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun SuijiApp(
     phase: Phase,
@@ -455,10 +478,11 @@ internal fun SuijiApp(
     onOpenMedia: (Note, String) -> Unit,
     onOpenFile: (Note, Att) -> Unit,
     onCloseViewer: () -> Unit,
-    onSave: (String) -> Unit,
+    onSave: (String, String?) -> Unit,
     onEditorClose: () -> Unit,
     onUndo: () -> Unit,
     onCopyText: (String) -> Unit,
+    onOpenLink: (String) -> Unit = {},
     loadThumb: (Note, String) -> ByteArray?
 ) {
     val snackbarHost = remember { SnackbarHostState() }
@@ -539,6 +563,7 @@ internal fun SuijiApp(
                     onOpenMedia = onOpenMedia,
                     onOpenFile = onOpenFile,
                     onCopyText = onCopyText,
+                    onOpenLink = onOpenLink,
                     loadThumb = loadThumb,
                     batchMode = batchMode,
                     selected = selected,
@@ -605,6 +630,7 @@ internal fun SuijiApp(
                                     onEdit = { st.note?.let(onEdit) },
                                     onDelete = { n -> onDeleteRequest(n) },
                                     onOpenFile = onOpenFile,
+                                    onOpenLink = onOpenLink,
                                     onOpenMedia = onOpenMedia,
                                     onPin = onPin,
                                     onDone = onDone,
@@ -645,9 +671,12 @@ internal fun SuijiApp(
 
         SnackbarHost(
             hostState = snackbarHost,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp)
         ) { data ->
-            // 桌面 .hint：居中小胶囊（padding 6×14、圆角 14、11.5px、贴底 16），不横贯整条底边，
+            // 所有 showTip 共用这一处；抬离系统导航栏，再留 24dp，别贴着屏幕最底边。
+            // 桌面 .hint：居中小胶囊（padding 6×14、圆角 14、11.5px），不横贯整条底边，
             // 这样卡片左右两侧的「置顶 / 标记完成」圆钮不会被压住。
             Surface(
                 color = Color(0xFF1B2420),
@@ -865,6 +894,7 @@ private fun HomePane(
     onOpenMedia: (Note, String) -> Unit,
     onOpenFile: (Note, Att) -> Unit,
     onCopyText: (String) -> Unit,
+    onOpenLink: (String) -> Unit = {},
     loadThumb: (Note, String) -> ByteArray?,
     batchMode: Boolean,
     selected: Set<String>,
@@ -906,6 +936,7 @@ private fun HomePane(
     var query by remember { mutableStateOf("") }
     var limit by remember { mutableIntStateOf(60) }
     val state: LazyListState = rememberLazyListState()
+    val listFling = rememberSlowerFling()
     // 分类条已经改成列表里的第一格：跟着 LazyColumn 一起滚，不再需要自定义折叠/露出比例。
     val composerFocus = remember { FocusRequester() }
     // 点列表/卡片时主动收掉输入框焦点：不然光标会一直在输入框里闪，而用户已经去做别的事了
@@ -1351,7 +1382,8 @@ private fun HomePane(
             onCancelDownload = { a -> onCancelDownload(n, a) },
             dlProgress = dlProgress,
             isAttCached = { a -> isAttCached(n, a) },
-            onCopied = { onCopyText(n.text.ifBlank { n.display }) },
+            onCopied = { onCopyText(n.text.ifBlank { noteBody(n) }) },
+            onOpenLink = onOpenLink,
             loadThumb = loadThumb,
             // 附件管理态全列表只允许开一张：点别的卡片，上一张的删除角标自动收回去
             attManageOpen = attManageId == n.itemId,
@@ -1511,7 +1543,8 @@ private fun HomePane(
                 state = state,
                 modifier = Modifier
                     .fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 28.dp)
+                contentPadding = PaddingValues(bottom = 28.dp),
+                flingBehavior = listFling
             ) {
                 // 输入区跟列表一起滚，和桌面端一样就在最上面，不悬浮。
                 // 这一格永远留着（排序模式下只是空着），这样卡片下标恒为 i+1，
@@ -3209,6 +3242,169 @@ private fun Composer(
  * 左上角颜色条；右上角置顶角标；正文最多 15 行；
  * 底部一行「更新时间 …… 建 xx · 编辑 · 删除」。
  */
+/**
+ * 只读链接块：标题、作者、URL。站点名不显示（用户能从 URL 看出来）。
+ * 字号比正文降一档，和桌面端 .linkcard 对齐。
+ */
+@Composable
+private fun LinkBlock(
+    link: LinkInfo,
+    query: String,
+    done: Boolean,
+    onClick: () -> Unit
+) {
+    val author = trimLinkAuthor(link.author)
+    val title = if (isUrlLike(link.title)) "" else link.title.trim()
+    val head = remember(title, author, query, ThemeEpoch, done) {
+        buildAnnotatedString {
+            if (author.isNotBlank()) {
+                withStyle(SpanStyle(color = if (done) Fg.copy(alpha = 0.38f) else Fg.copy(alpha = 0.56f))) {
+                    append("【")
+                    append(mdCached(author, query))
+                    append("】")
+                }
+            }
+            if (title.isNotBlank()) append(mdCached(title, query))
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (done) Fg.copy(alpha = 0.025f) else Accent.copy(alpha = 0.045f))
+            .clickable(onClick = onClick)
+            .padding(start = 11.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)
+    ) {
+        if (title.isNotBlank() || author.isNotBlank()) {
+            // 作者和标题同一行：作者在前、用【】括起来。
+            Text(
+                text = head,
+                fontSize = 12.5.sp,
+                lineHeight = 17.5.sp,
+                color = if (done) Fg.copy(alpha = 0.42f) else Fg.copy(alpha = 0.78f),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+        Text(
+            text = link.url,
+            fontSize = 10.5.sp,
+            lineHeight = 14.sp,
+            color = if (done) Fg.copy(alpha = 0.3f) else Fg.copy(alpha = 0.46f),
+            maxLines = 1,
+            overflow = TextOverflow.MiddleEllipsis,
+            fontFamily = FontFamily.SansSerif,
+            letterSpacing = (-0.25).sp
+        )
+    }
+}
+
+/** 编辑态的链接块：URL 可改，标题/作者只读预览；不显示站点。 */
+@Composable
+private fun LinkEditBlock(
+    value: String,
+    onValueChange: (String) -> Unit,
+    link: LinkInfo?,
+    onRemove: () -> Unit
+) {
+    val same = link != null && value.trim() == link.url
+    val safeTitle = if (link != null && !isUrlLike(link.title)) link.title else ""
+    val author = if (link != null) trimLinkAuthor(link.author) else ""
+    val preview = remember(safeTitle, author, ThemeEpoch) {
+        buildAnnotatedString {
+            if (author.isNotBlank()) {
+                withStyle(SpanStyle(color = Fg.copy(alpha = 0.5f))) { append("【$author】") }
+            }
+            if (safeTitle.isNotBlank()) append(mdCached(safeTitle, ""))
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 18.dp, bottom = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(CardSoft)
+            .padding(start = 11.dp, end = 8.dp, top = 6.dp, bottom = 7.dp)
+    ) {
+        if (same && (safeTitle.isNotBlank() || author.isNotBlank())) {
+            // 与列表态一致：作者在前、用【】括起来，和标题同一行；URL 输入放在下面。
+            Text(preview, fontSize = 11.5.sp, lineHeight = 16.sp, color = Fg.copy(alpha = 0.68f),
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("链接", fontSize = 10.5.sp, color = Faint)
+            Spacer(Modifier.weight(1f))
+            Text(
+                "移除",
+                fontSize = 10.5.sp,
+                color = Sub,
+                modifier = Modifier.clickable(onClick = onRemove).padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = Fg.copy(alpha = 0.82f), fontSize = 11.sp,
+                fontFamily = FontFamily.SansSerif, letterSpacing = (-0.2).sp),
+            cursorBrush = SolidColor(Accent),
+            decorationBox = { inner ->
+                Box {
+                    if (value.isBlank()) Text("粘贴链接 URL…", fontSize = 11.sp, color = Faint.copy(alpha = 0.6f))
+                    inner()
+                }
+            },
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+        )
+        if (!same && value.isNotBlank()) {
+            Text("保存后自动解析标题和作者，解析结果只读", fontSize = 10.sp,
+                color = Faint.copy(alpha = 0.7f), modifier = Modifier.padding(top = 4.dp))
+        }
+    }
+}
+
+private fun isSocialHost(url: String): Boolean = runCatching {
+    val h = Uri.parse(url).host?.lowercase().orEmpty()
+    h == "x.com" || h.endsWith("twitter.com") || h == "t.co" ||
+        h == "b23.tv" || h.contains("bilibili.com") ||
+        h == "v.douyin.com" || h.contains("douyin.com") || h.contains("iesdouyin.com") ||
+        h.contains("weibo.com") || h.contains("weibo.cn") ||
+        h.contains("youtube.com") || h == "youtu.be"
+}.getOrDefault(false)
+
+private fun isUrlLike(v: String): Boolean {
+    val t = v.trim()
+    return t.startsWith("http://", true) || t.startsWith("https://", true) || t.startsWith("www.", true)
+}
+
+private fun trimLinkAuthor(s: String): String {
+    val t = s.trim().trimStart('@', '＠')
+    return if (t.length > 26) t.take(25) + "…" else t
+}
+
+/** 正文只取用户写的 text；链接笔记不再把 display 当正文。 */
+private fun noteBody(note: Note): String {
+    val lk = note.link
+    if (lk == null) return note.display.ifBlank { note.text }
+    var t = note.text
+    if (lk.url.isNotBlank()) t = t.replace(lk.url, "")
+    t = t.replace('\u00a0', ' ').trim()
+    // 早期微信导入会在正文前留「[链接]」，那不是用户正文。
+    t = Regex("^\\[(链接|Link)\\]\\s*", RegexOption.IGNORE_CASE).replace(t, "").trim()
+    val title = if (isUrlLike(lk.title)) "" else lk.title.replace(Regex("\\s+"), " ").trim()
+    // 老数据可能把已经进 Link.Title 的原文还留在 text 里：只显示一次。
+    if (title.isNotBlank() && t.replace(Regex("\\s+"), " ").trim() == title) return ""
+    // 老分享卡片把平台导购文案写进了正文，解析标题又是同一段：按平台文案处理，不占正文。
+    if (title.isNotBlank() && isSocialHost(lk.url)) {
+        if (Regex("复制打开(抖音|快手|小红书)").containsMatchIn(t)) return ""
+        val probe = t.take(16)
+        if (probe.length >= 8 && title.contains(probe)) return ""
+    }
+    return t
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun NoteRow(
@@ -3233,6 +3429,7 @@ private fun NoteRow(
     isAttCached: (Att) -> Boolean = { false },
     /** 双击卡片（正文/空白都行）复制整篇文字，由外层弹一条「已复制」 */
     onCopied: () -> Unit = {},
+    onOpenLink: (String) -> Unit = {},
     loadThumb: (Note, String) -> ByteArray?,
     batchMode: Boolean = false,
     picked: Boolean = false,
@@ -3258,7 +3455,7 @@ private fun NoteRow(
     var attConfirm by remember(note.itemId) { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
 
-    Row(modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.5.dp, bottom = 4.5.dp)) {
+    Row(modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 4.5.dp, bottom = 4.5.dp)) {
         // ── 左右滑切换待办 / 已完成 ─────────────────────────────
         // 交互口径改成成熟实现的标准：
         //  · 横向过了系统 touch slop 就立刻跟手（不再要求先攒 13% 行宽，之前那正是「滑不动」的根因）
@@ -3500,10 +3697,10 @@ private fun NoteRow(
                         val bar = colorOf(note.color) ?: Color(0xFF1B2521)
                         val barW = 4.dp.toPx()
                         val barX = 21.dp.toPx() - barW / 2f
-                        // 顶边从待办圈（17..35dp）下方再让出 13dp，落到 48dp；底边固定离卡片底 14dp。
-                        // 不再写死 46dp 上限：卡片多高，竖条就延到多长，长卡片和短卡片的条不一样长。
-                        val barTop = 48.dp.toPx()
-                        val barBottom = 14.dp.toPx()
+                        // 顶边从待办圈（17..35dp）下方再让出 9dp，落到 44dp；底边离卡片底 28dp。
+                        // 和桌面端 .note .bar 的底部口径保持一致。
+                        val barTop = 44.dp.toPx()
+                        val barBottom = 28.dp.toPx()
                         val barH = (size.height - barTop - barBottom).coerceAtLeast(0f)
                         if (barH > 0f) {
                             drawRoundRect(
@@ -3540,9 +3737,9 @@ private fun NoteRow(
                     )
                     .padding(start = 40.dp, end = 13.dp, top = 11.dp, bottom = 11.dp)
             ) {
-                val bodyText = note.display.ifBlank { note.text }
+                val bodyText = noteBody(note)
                 if (bodyText.isNotBlank()) {
-                    val body = remember(note.itemId, note.text, note.display, query, ThemeEpoch) {
+                    val body = remember(note.itemId, note.text, note.display, note.link, query, ThemeEpoch) {
                         mdCached(bodyText, query)
                     }
                     Text(
@@ -3553,6 +3750,16 @@ private fun NoteRow(
                         maxLines = 15,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(end = 20.dp) // 给右上角置顶角标让位
+                    )
+                }
+
+                note.link?.let { lk ->
+                    Spacer(Modifier.height(if (bodyText.isNotBlank()) 8.dp else 0.dp))
+                    LinkBlock(
+                        link = lk,
+                        query = query,
+                        done = done,
+                        onClick = { if (!batchMode) onOpenLink(lk.url) }
                     )
                 }
 
@@ -3645,7 +3852,7 @@ private fun NoteRow(
             }
 
             // 色条点击热区：画在最后（盖在正文之上）。
-            // 只覆盖色条本身那段（顶 48dp 起、底留 14dp），勾选框周围不再响应取色，
+            // 只覆盖色条本身那段（顶 48dp 起、底留 28dp），勾选框周围不再响应取色，
             // 免得点勾选框时误触；横向仍是 30dp 宽，够手指按。
             // 注意：卡片在 LazyColumn 的 item 里高度是「无界」的，直接 fillMaxHeight() 会量出 0 高
             // （整条热区点不着）。外面套一层 matchParentSize() 先拿到父容器的已测尺寸，内层才有界。
@@ -3653,7 +3860,7 @@ private fun NoteRow(
                 Box(
                     Modifier
                         .align(Alignment.TopStart)
-                        .padding(top = 48.dp, bottom = 14.dp)
+                        .padding(top = 44.dp, bottom = 28.dp)
                         .width(30.dp)
                         .fillMaxHeight()
                         .semantics { contentDescription = "设置颜色" }
@@ -4450,10 +4657,11 @@ private fun EditorPage(
     state: EditorState,
     busy: Boolean,
     onClose: () -> Unit,
-    onSave: (String) -> Unit,
+    onSave: (String, String?) -> Unit,
     onEdit: () -> Unit,
     onDelete: (Note) -> Unit,
     onOpenFile: (Note, Att) -> Unit,
+    onOpenLink: (String) -> Unit = {},
     /** 编辑页里点图片/视频也进全屏预览（和卡片、输入框三处一致），不再交给外部 App */
     onOpenMedia: (Note, String) -> Unit = { _, _ -> },
     onPin: (Note) -> Unit,
@@ -4469,15 +4677,20 @@ private fun EditorPage(
     onDownloadAtt: (Note, Att) -> Unit = { _, _ -> },
     onCancelDownload: (Note, Att) -> Unit = { _, _ -> }
 ) {
-    var value by remember(state.token) { mutableStateOf(TextFieldValue(state.text)) }
+    val note = state.note
+    val initialBody = note?.let { noteBody(it) } ?: state.text
+    var value by remember(state.token) { mutableStateOf(TextFieldValue(initialBody)) }
     val text = value.text
     val editing = state.editMode
-    val dirty = editing && text != state.text
+    var linkValue by remember(state.token) { mutableStateOf(note?.link?.url.orEmpty()) }
+    var showLinkEdit by remember(state.token) { mutableStateOf(note?.link != null) }
+    val hasLink = note?.link != null
+    val dirty = editing && (text != initialBody || showLinkEdit != hasLink ||
+        (showLinkEdit && linkValue.trim() != note?.link?.url.orEmpty()))
     var confirmDiscard by remember { mutableStateOf(false) }
     var colorOpen by remember { mutableStateOf(false) }
     /** 编辑页里正在问「这个附件删不删」的那一格：和卡片里同一套贴图确认，不弹窗 */
     var attConfirm by remember(state.note?.itemId) { mutableStateOf<String?>(null) }
-    val note = state.note
     val focus = remember { FocusRequester() }
     // 编辑页在 Dialog 自己的窗口里，根界面的 clearFocus 管不到它；这里再收一次，
     // 否则编辑到一半切后台再回来，正文光标还会在闪。
@@ -4523,11 +4736,19 @@ private fun EditorPage(
             Text(if (dirty) "未保存" else "", fontSize = 11.sp, color = Faint)
             Spacer(Modifier.weight(1f))
             if (editing) {
-                TextButton(onClick = { onSave(text) }, enabled = text.isNotBlank() && !busy) {
+                val canSave = (text.isNotBlank() || (showLinkEdit && linkValue.isNotBlank())) && !busy
+                TextButton(onClick = {
+                    val url = when {
+                        showLinkEdit -> linkValue.trim()
+                        note?.link != null -> ""   // 用户点了「移除」，要真的把 link 清掉
+                        else -> null
+                    }
+                    onSave(text, url)
+                }, enabled = canSave) {
                     Text(
                         "保存",
                         fontSize = 13.sp,
-                        color = if (text.isNotBlank()) Accent else Faint,
+                        color = if (canSave) Accent else Faint,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -4540,30 +4761,47 @@ private fun EditorPage(
         HorizontalDivider(color = LineFaint)
 
         if (editing) {
-            // 字数不再占底部一整行：压到编辑区自己的右下角，跟着输入法起落。
-            Box(Modifier.fillMaxWidth().weight(1f)) {
-                TextField(
-                    value = value,
-                    onValueChange = { value = it },
-                    modifier = Modifier.fillMaxSize().focusRequester(focus),
-                    textStyle = TextStyle(color = Fg, fontSize = 14.sp, lineHeight = 22.sp),
-                    placeholder = { Text("写点什么…", fontSize = 14.sp, color = Faint) },
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Bg,
-                        unfocusedContainerColor = Bg,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        cursorColor = Accent
+            // 字数不再占底部一整行：压到正文区自己的右下角，跟着输入法起落。
+            Column(Modifier.fillMaxWidth().weight(1f)) {
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    TextField(
+                        value = value,
+                        onValueChange = { value = it },
+                        modifier = Modifier.fillMaxSize().focusRequester(focus),
+                        textStyle = TextStyle(color = Fg, fontSize = 14.sp, lineHeight = 22.sp),
+                        placeholder = { Text("写点什么…", fontSize = 14.sp, color = Faint) },
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Bg,
+                            unfocusedContainerColor = Bg,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            cursorColor = Accent
+                        )
                     )
-                )
-                Text(
-                    "${text.length} 字",
-                    fontSize = 10.sp,
-                    color = Faint.copy(alpha = 0.75f),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 14.dp, bottom = 10.dp)
-                )
+                    Text(
+                        "${text.length} 字",
+                        fontSize = 10.sp,
+                        color = Faint.copy(alpha = 0.75f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 14.dp, bottom = 10.dp)
+                    )
+                }
+                if (showLinkEdit) {
+                    LinkEditBlock(
+                        value = linkValue,
+                        onValueChange = { linkValue = it },
+                        link = note?.link,
+                        onRemove = { linkValue = ""; showLinkEdit = false }
+                    )
+                } else {
+                    TextButton(
+                        onClick = { showLinkEdit = true },
+                        modifier = Modifier.padding(start = 8.dp, bottom = 2.dp)
+                    ) {
+                        Text("＋ 链接", fontSize = 11.5.sp, color = Sub)
+                    }
+                }
             }
             // 桌面端那套 Markdown 快捷语法：手机上收成一条可横滑的工具条，贴在键盘上方
             MarkdownBar(
@@ -4594,12 +4832,20 @@ private fun EditorPage(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 14.dp)
             ) {
-                Text(
-                    mdLite(state.text, ""),
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
-                    color = Fg
-                )
+                Column {
+                    if (initialBody.isNotBlank()) {
+                        Text(
+                            mdLite(initialBody, ""),
+                            fontSize = 14.sp,
+                            lineHeight = 22.sp,
+                            color = Fg
+                        )
+                    }
+                    note?.link?.let { lk ->
+                        if (initialBody.isNotBlank()) Spacer(Modifier.height(8.dp))
+                        LinkBlock(link = lk, query = "", done = false, onClick = { onOpenLink(lk.url) })
+                    }
+                }
             }
         }
 

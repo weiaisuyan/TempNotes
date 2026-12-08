@@ -430,9 +430,11 @@ body:not(.sorting):not(.scrolling) .note.hovering{                 /* 指针压�
 .note.done .text{color:var(--text-done)}
 
 .note .bar{
-  /* 与移动端同一条几何：圆圈 top 15 + 高 17 = 底 32，再留 13px → top 45；
-     横向 left 19 + 宽 3，圆心正好在 20.5。竖线从待办圈下方开始，不再从圈旁边穿过。 */
-  position:absolute; left:19px; top:45px; bottom:15px; width:3px;
+  /* 底部保持移动端的 28px 口径；矮卡整体下移 4px（顶边 34→38，底边 28→24），长度不变。
+     长卡仍是 top 44 / bottom 28。 */
+  position:absolute; left:19px; width:4px;
+  top:clamp(38px, calc(100% - 42px), 44px);
+  bottom:min(28px, max(24px, calc(100% - 62px)));
   border-radius:2px; background:color-mix(in srgb, var(--line) 45%, transparent);
   cursor:pointer; transition:opacity .15s ease, filter .15s ease; opacity:.3;
 }
@@ -477,6 +479,23 @@ body:not(.sorting):not(.scrolling) .note.hovering{                 /* 指针压�
   border-radius:.5px;
   transform:translate(-50%,-58%) rotate(-45deg);
 }
+/* 刚切换完成态的那一张：重绘后对勾从很小「画出来」，不是直接出现。
+   只挂 .just，普通已完成卡重建时不会重复播。 */
+.ring.just.on::after{
+  animation:checkDraw .24s cubic-bezier(.22,1,.36,1) both;
+}
+@keyframes checkDraw{
+  0%{opacity:0;transform:translate(-50%,-58%) rotate(-45deg) scale(.18)}
+  70%{opacity:1;transform:translate(-50%,-58%) rotate(-45deg) scale(1.08)}
+  100%{opacity:1;transform:translate(-50%,-58%) rotate(-45deg) scale(1)}
+}
+/* 取消完成：圈轻轻回弹一下，提示状态已经退回待办。 */
+.ring.just:not(.on){animation:ringBack .26s cubic-bezier(.22,1,.36,1)}
+@keyframes ringBack{
+  0%{transform:scale(1)}
+  42%{transform:scale(.84)}
+  100%{transform:scale(1)}
+}
 
 .chk{
   /* 和 .ring 完全同一坐标（都在卡片里左上角），批量模式切换时不会跳 */
@@ -498,8 +517,40 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
 .body{flex:1 1 auto;min-width:0}
 .text{font-size:14.5px;line-height:1.58;white-space:pre-wrap;word-break:break-word;padding:1px 0;
   display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:15;overflow:hidden}
+/* 正文为空时不占一行：链接卡直接贴卡片顶部，和移动端一致 */
+.text:empty{display:none;padding:0}
+/* 正文为空时链接块直接顶到卡片上沿，不要留 8px 的空正文位。 */
+.text:empty + .linkcard{margin-top:0}
 .text[contenteditable="true"]{-webkit-line-clamp:unset;display:block}
 .hl{background:color-mix(in srgb,var(--accent) 28%,transparent);color:inherit;border-radius:3px;padding:0 1px}
+
+/* ===== 链接解析块（只读，和正文分层） ===== */
+.linkcard{
+  margin-top:8px;
+  padding:7px 10px 8px 10px;
+  border-radius:8px;
+  background:color-mix(in srgb,var(--text) 4%,transparent);
+  cursor:pointer;
+  user-select:text;
+  transition:background .15s ease;
+}
+.linkcard:hover{background:color-mix(in srgb,var(--text) 7%,transparent)}
+.linkcard .lk-title,.linkedit .lk-title{font-size:12.5px;line-height:1.45;color:color-mix(in srgb,var(--text) 76%,transparent);
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;word-break:break-word;
+  margin-bottom:1px}
+.linkcard .lk-author,.linkedit .lk-author{font-size:inherit;line-height:inherit;color:var(--muted);
+  white-space:nowrap;letter-spacing:0}
+.linkcard .lk-url{font-size:10.5px;line-height:1.35;color:var(--faint,var(--muted));opacity:.72;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px;letter-spacing:-.2px}
+/* 编辑态：链接 URL 单独一行输入，解析内容仍只读 */
+.linkedit{margin-top:8px;padding:7px 10px 8px 10px;border-radius:8px;
+  background:color-mix(in srgb,var(--text) 4%,transparent)}
+.linkedit .lk-label{font-size:10px;color:var(--muted);letter-spacing:.4px;margin-bottom:3px}
+.linkedit input{width:100%;box-sizing:border-box;background:transparent;border:0;outline:0;
+  color:var(--text);font:inherit;font-size:11.5px;line-height:1.5;padding:0;letter-spacing:-.2px}
+.linkedit input::selection{background:color-mix(in srgb,var(--accent) 28%,transparent)}
+.linkedit .lk-ro{margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid color-mix(in srgb,var(--text) 8%,transparent)}
+.linkedit .lk-ro .lk-author,.linkedit .lk-ro .lk-title{opacity:.86}
 
 /* ===== Markdown 渲染态 =====
    pre-wrap 会把块之间的换行再画一遍，所以这里切回 normal；

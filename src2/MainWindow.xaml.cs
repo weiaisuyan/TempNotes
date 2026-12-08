@@ -17,6 +17,11 @@ namespace TempNotes2
         private Store _store;
         private Bridge _bridge;
         private AttDragHost _attDragHost;
+        // attrects 是最高频的页面消息（滚动/悬停都发）。不能在 WebView2 的
+        // WebMessageReceived 里直接建/摆/收原生热区窗 —— 那等于在 WebView 事件回调
+        // 里重入窗口消息泵。这里只留最新一份，等 Dispatcher 空闲再交给 AttDragHost。
+        private string _pendingAttRects;
+        private bool _attRectsQueued;
 
         // ---- 单实例 / 托盘 / 全局热键 ----
         private static System.Threading.Mutex _mutex;
@@ -1357,6 +1362,8 @@ namespace TempNotes2
                 try { _bridge.FixDeprecatedShortLinks(); } catch { }
                 // v2843：链接卡标题不再加粗（旧数据去掉包裹的 **，纯 URL 卡只留一行）。幂等。
                 try { _bridge.NormalizeLinkCardDisplay(); } catch { }
+                // 链接数据统一：老卡片的 display 拆成只读 Link，正文里的 URL 挪进 Link.Url
+                try { _bridge.MigrateLinkCards(); } catch { }
 
                 // v2810：数据是「一条笔记一个文件」，改成实时监听目录，不再只等窗口激活。
                 StartDbWatcher(log);
@@ -1469,7 +1476,30 @@ namespace TempNotes2
 
                 cw.WebMessageReceived += (s2, e2) =>
                 {
-                    try { _bridge.Handle(e2.TryGetWebMessageAsString()); }
+                    try
+                    {
+                        string raw = e2.TryGetWebMessageAsString();
+                        // attrects 只排队、不在这里执行：Update() 会建 HWND、Show 分层窗、
+                        // SetWindowPos，任何一步卡住都会连 WebView2 的整个消息泵一起卡死。
+                        // 滚动时页面一秒能发几十条，合并成最新一份后延迟一帧处理，热区位置不变。
+                        if (raw != null && raw.StartsWith("attrects|", StringComparison.Ordinal))
+                        {
+                            _pendingAttRects = raw;
+                            if (_attRectsQueued) return;
+                            _attRectsQueued = true;
+                            Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                _attRectsQueued = false;
+                                string pending = _pendingAttRects;
+                                _pendingAttRects = null;
+                                if (pending == null) return;
+                                try { _bridge.Handle(pending); }
+                                catch (Exception ex) { log("attrects 处理异常 " + ex.Message); }
+                            }), System.Windows.Threading.DispatcherPriority.Background);
+                            return;
+                        }
+                        _bridge.Handle(raw);
+                    }
                     catch (Exception ex) { log("消息处理异常 " + ex.Message); }
                 };
 

@@ -55,6 +55,13 @@ data class Att(
  * 需要写回时现解析（一条笔记几 KB，parse 成本远低于全列表重组）。
  */
 @Immutable
+data class LinkInfo(
+    val url: String,
+    val title: String = "",
+    val author: String = ""
+)
+
+@Immutable
 data class Note(
     val id: String,
     val itemId: String,
@@ -74,6 +81,8 @@ data class Note(
     val attSummary: String = "",
     /** 第一个图片附件的文件名（blobs/{noteId}/ 下的名字），没有图片就是 null。 */
     val imageAtt: String? = null,
+    /** 链接与解析结果：text 只放用户正文，link 只放只读内容。 */
+    val link: LinkInfo? = null,
     /** 全部附件，按 json 里的原顺序。 */
     val atts: List<Att> = emptyList(),
     /**
@@ -548,11 +557,13 @@ object NotesRepo {
         g: GraphClient,
         folderId: String,
         cacheDir: File? = null,
+        seed: List<Note> = emptyList(),
         onPartial: ((List<Note>, Int, Int) -> Unit)? = null
     ): LoadResult = coroutineScope {
         val t0 = System.currentTimeMillis()
         var hits = 0
         var failed = 0
+        var served = 0
         var firstEmitLogged = false
         val items = withContext(Dispatchers.IO) { g.children(folderId) }
         val entries = ArrayList<JSONObject>()
@@ -561,10 +572,13 @@ object NotesRepo {
             if (o.has("file") && o.optString("name").endsWith(".json")) entries.add(o)
         }
         val total = entries.size
-        val acc = ArrayList<Note>(total)
+        // 以当前界面上的列表做种子：刷新时网络结果还没回来，列表不会先缩水再长回来。
+        // 同 itemId 的网络结果会覆盖种子；最后再按本次服务端 entries 剪掉已删除的笔记。
+        val acc = LinkedHashMap<String, Note>(total + seed.size)
+        for (n in seed) acc[n.itemId] = n
 
         fun emit() {
-            onPartial?.invoke(acc.sortedWith(noteOrder), acc.size + failed, total)
+            onPartial?.invoke(acc.values.sortedWith(noteOrder), served, total)
             if (!firstEmitLogged) {
                 firstEmitLogged = true
                 android.util.Log.i(
@@ -581,9 +595,11 @@ object NotesRepo {
             val eTag = o.optString("eTag")
             val name = o.optString("name")
             val cached = readCache(cacheDir, itemId, eTag)
+            // 缓存命中也算「这一条已经处理过」，否则加了 seed 后进度会虚高。
+            served++
             if (cached != null) {
                 hits++
-                runCatching { acc.add(parseNote(cached, itemId, name, eTag)) }
+                runCatching { acc[itemId] = parseNote(cached, itemId, name, eTag) }
                     .onFailure { failed++ }
             } else {
                 misses.add(o)
@@ -615,7 +631,8 @@ object NotesRepo {
         val consumer = launch {
             // 这里跑在调用方上下文（主线程），所以可以直接把结果交给 UI 状态
             for (note in ch) {
-                if (note == null) failed++ else acc.add(note)
+                served++
+                if (note == null) failed++ else acc[note.itemId] = note
                 pending++
                 val now = System.currentTimeMillis()
                 if (pending >= 20 || now - lastEmit >= 250) {
@@ -630,7 +647,10 @@ object NotesRepo {
         consumer.join()
         emit()
 
-        val ok = acc.sortedWith(noteOrder)
+        // 本次服务端 entries 里已经没有的笔记（例如在桌面端删掉了）不能靠 seed 留在列表里。
+        // 网络失败但服务端仍存在的条目保留 seed 的旧内容，避免一断网就掉卡片。
+        val serverIds = entries.map { it.optString("id") }.filter { it.isNotBlank() }.toSet()
+        val ok = acc.values.filter { it.itemId in serverIds }.sortedWith(noteOrder)
         android.util.Log.i(
             "SuijiLoad",
             "共 $total 条 · 命中缓存 $hits · 走网络 ${total - hits} · 失败 $failed · 用时 ${System.currentTimeMillis() - t0}ms"
@@ -721,8 +741,21 @@ object NotesRepo {
             rawJson = json,
             attSummary = summary(atts),
             imageAtt = atts.firstOrNull { it.isImage }?.name,
+            link = parseLink(o.optJSONObject("link")),
             atts = atts,
             removed = parseAtts(o.optJSONArray("removed"))
+        )
+    }
+
+    /** 链接对象。没有 url 就当没有链接，避免渲染一个空块。 */
+    private fun parseLink(o: JSONObject?): LinkInfo? {
+        if (o == null) return null
+        val url = str(o, "url").trim()
+        if (url.isBlank()) return null
+        return LinkInfo(
+            url = url,
+            title = str(o, "title"),
+            author = str(o, "author")
         )
     }
 
@@ -819,13 +852,41 @@ object NotesRepo {
 
     /* ---------------------------- 写入 ---------------------------- */
 
-    fun update(g: GraphClient, note: Note, newText: String, cacheDir: File? = null): Note {
+    fun update(g: GraphClient, note: Note, newText: String, cacheDir: File? = null,
+               linkUrl: String? = null): Note {
         val now = System.currentTimeMillis()
         return writeEdit(g, note, cacheDir) { o ->
             o.put("text", newText)
             o.put("updated", now)
-            o.put("display", preview(newText))
+            if (linkUrl != null) {
+                val old = o.optJSONObject("link")?.optString("url").orEmpty()
+                if (linkUrl.isBlank()) {
+                    o.remove("link")
+                    o.put("display", preview(newText))
+                } else if (linkUrl.trim() != old) {
+                    o.put("link", JSONObject()
+                        .put("url", linkUrl.trim())
+                        .put("title", "")
+                        .put("author", ""))
+                    o.put("display", "")
+                }
+            }
+            // 链接笔记不再用 display 拼展示文本；正文就是 text。
+            if (o.optJSONObject("link")?.optString("url").orEmpty().isNotBlank()) {
+                o.put("display", "")
+            }
         }
+    }
+
+    /** 链接解析完成后只回填 title/author，正文一个字不动。 */
+    fun updateLinkMeta(g: GraphClient, note: Note, title: String, author: String,
+                       cacheDir: File? = null): Note = mutate(g, note, cacheDir) { o ->
+        val link = o.optJSONObject("link") ?: return@mutate
+        if (link.optString("url").orEmpty().isBlank()) return@mutate
+        link.put("title", title)
+        link.put("author", author)
+        o.put("link", link)
+        o.put("display", "")
     }
 
     /**
@@ -1043,6 +1104,37 @@ object NotesRepo {
             .put("sort", now)
             .put("pinned", false)
             .put("display", preview(text))
+        val payload = o.toString()
+        val meta = g.createText(folderId, name, payload)
+        val itemId = meta.optString("id").takeIf { it.isNotBlank() }
+            ?: throw GraphException("云端没有返回新笔记的 id")
+        val tag = meta.optString("eTag").takeIf { it.isNotBlank() }.orEmpty()
+        val saved = parseNote(payload, itemId, name, tag)
+        writeCache(cacheDir, saved.itemId, saved.eTag, payload)
+        return saved
+    }
+
+    /** 分享进来的链接：正文 + 只读 link 一起建，display 不再拼接。 */
+    fun createLink(g: GraphClient, folderId: String, text: String, link: LinkInfo,
+                   cacheDir: File? = null): Note {
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val name = "$id.json"
+        val now = System.currentTimeMillis()
+        val o = JSONObject()
+            .put("id", id)
+            .put("text", text)
+            .put("color", "")
+            .put("status", 0)
+            .put("created", now)
+            .put("updated", now)
+            .put("atts", JSONArray())
+            .put("sort", now)
+            .put("pinned", false)
+            .put("display", "")
+            .put("link", JSONObject()
+                .put("url", link.url)
+                .put("title", link.title)
+                .put("author", link.author))
         val payload = o.toString()
         val meta = g.createText(folderId, name, payload)
         val itemId = meta.optString("id").takeIf { it.isNotBlank() }

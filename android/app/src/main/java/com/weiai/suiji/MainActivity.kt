@@ -184,7 +184,12 @@ class MainActivity : ComponentActivity() {
     private var composerPrefill by mutableStateOf("")
     private var composerPrefillToken by mutableLongStateOf(0L)
 
-    private data class SharedPayload(val text: String, val uris: List<Uri>)
+    /** 分享进来的一份内容：正文 + 可选链接 + 附件。链接不能混进正文。 */
+    private data class SharedPayload(
+        val text: String,
+        val uris: List<Uri>,
+        val link: LinkInfo? = null
+    )
 
     /** 目录 ID 的缓存失效（404）后最多自愈一次，避免死循环重试。 */
     private var folderIdReloaded = false
@@ -348,8 +353,9 @@ class MainActivity : ComponentActivity() {
                         onOpenMedia = { n, attId -> viewer = n to attId },
                         onOpenFile = { n, a -> openAttachment(n, a) },
                         onCloseViewer = { viewer = null },
-                        onSave = { text -> saveEditor(text) },
+                        onSave = { text, link -> saveEditor(text, link) },
                         onEditorClose = { hideIme(); editor = null },
+                        onOpenLink = { url -> openExternalLink(url) },
                         onUndo = { undoLast() },
                         onCopyText = { text ->
                             val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
@@ -505,7 +511,7 @@ class MainActivity : ComponentActivity() {
             val before = notes.size + trashNotes.size
             var failed = false
             try {
-                doRefresh()
+                doRefresh(live = !feedback)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 failed = true
@@ -530,12 +536,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun doRefresh() {
+    private suspend fun doRefresh(live: Boolean) {
         var healed = false
         var retriedNet = false
         while (true) {
             try {
-                loadOnce()
+                loadOnce(live)
                 return
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -573,7 +579,7 @@ class MainActivity : ComponentActivity() {
             m.contains("broken pipe") || m.contains("stream reset")
     }
 
-    private suspend fun loadOnce() {
+    private suspend fun loadOnce(live: Boolean) {
         val g = graph ?: GraphClient(
             tokenProvider = { oauth.accessToken() },
             forceRefresh = { oauth.forceRefresh() }
@@ -600,12 +606,20 @@ class MainActivity : ComponentActivity() {
                         ?.also { ids.edit().putString("blobs", it).apply() }
             }
         }
-        val result = NotesRepo.load(g, fid, noteCache()) { partial, loaded, total ->
-            // 每批回来就往上长：首屏不再等 147 条全下完
-            notes = partial.filter { it.status < 2 }
-            trashNotes = partial.filter { it.status >= 2 }.sortedWith(trashOrder)
-            syncLoaded = loaded
-            syncTotal = total
+        // 下拉刷新（live=false）不把半成品列表推给界面：卡片保持原样，等完整结果回来一次替换，
+        // 不再出现「列表先缩水、再一条条长回来」的全量刷新感，也不显示首屏同步进度条。
+        if (!live) {
+            syncLoaded = 0
+            syncTotal = 0
+        }
+        val result = NotesRepo.load(g, fid, noteCache(), notes + trashNotes) { partial, loaded, total ->
+            if (live) {
+                // 首屏/收件箱首次加载才边到边显示
+                notes = partial.filter { it.status < 2 }
+                trashNotes = partial.filter { it.status >= 2 }.sortedWith(trashOrder)
+                syncLoaded = loaded
+                syncTotal = total
+            }
         }
         notes = result.notes.filter { it.status < 2 }
         trashNotes = result.notes.filter { it.status >= 2 }.sortedWith(trashOrder)
@@ -656,7 +670,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun saveEditor(text: String) {
+    private fun saveEditor(text: String, linkUrl: String? = null) {
         val g = graph ?: return
         val fid = folderId
         if (fid == null) {
@@ -665,7 +679,8 @@ class MainActivity : ComponentActivity() {
         }
         val st = editor ?: return
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val link = linkUrl?.trim().orEmpty()
+        if (trimmed.isEmpty() && link.isEmpty()) return
 
         // 保存前掐掉在飞的加载：否则那份「保存前的云端快照」回来会把刚改好的内容盖回去。
         loadJob?.cancel()
@@ -675,15 +690,21 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             busy = true
             try {
+                val linkChanged = st.note?.link?.url.orEmpty() != link
                 val saved = withContext(Dispatchers.IO) {
-                    if (st.note == null) NotesRepo.create(g, fid, trimmed, noteCache())
-                    else NotesRepo.update(g, st.note, trimmed, noteCache())
+                    when {
+                        st.note == null && link.isNotEmpty() ->
+                            NotesRepo.createLink(g, fid, trimmed, LinkInfo(url = link), noteCache())
+                        st.note == null -> NotesRepo.create(g, fid, trimmed, noteCache())
+                        else -> NotesRepo.update(g, st.note, trimmed, noteCache(), linkUrl = link)
+                    }
                 }
                 val next = if (st.note == null) notes + saved
                 else notes.map { if (it.itemId == saved.itemId) saved else it }
                 notes = next.sortedWith(noteOrder)
                 hideIme()
                 editor = null
+                if (link.isNotEmpty() && linkChanged) resolveLinkAsync(saved)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 report(t)
@@ -693,6 +714,40 @@ class MainActivity : ComponentActivity() {
                 busy = false
             }
         }
+    }
+
+    /** 后台补标题/作者；只回填 link，不碰正文。失败就保留 URL 兜底。 */
+    private fun resolveLinkAsync(note: Note) {
+        val g = graph ?: return
+        val lk = note.link ?: return
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching { LinkPreview.resolve(lk.url) }.getOrDefault(LinkPreview.Resolved())
+            }
+            if (r.title.isBlank() && r.author.isBlank()) return@launch
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.updateLinkMeta(
+                        g, note,
+                        title = r.title.ifBlank { lk.title },
+                        author = r.author.ifBlank { lk.author },
+                        cacheDir = noteCache()
+                    )
+                }
+                notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                // 解析只是锦上添花，失败不出红条，卡片继续显示 URL。
+            }
+        }
+    }
+
+    private fun openExternalLink(url: String) {
+        if (url.isBlank()) return
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure { banner = "打不开这个链接：$url" }
     }
 
     private fun togglePin(n: Note) {
@@ -1256,7 +1311,17 @@ class MainActivity : ComponentActivity() {
             showTip("这次分享没带内容")
             return
         }
-        sharedPayload = SharedPayload(body.take(20000), uris)
+        // 带 URL 的分享：链接单独成块，链接前的平台文案只当只读标题种子，
+        // 不再把「@作者：正文 https://…」整段塞进正文。
+        val parts = if (body.isNotBlank()) LinkPreview.split(body, fromShare = true)
+                    else LinkPreview.Parts("", "", "")
+        val link = if (parts.url.isNotBlank())
+            LinkInfo(url = parts.url, title = parts.seed, author = "") else null
+        sharedPayload = SharedPayload(
+            text = if (link != null) parts.body else body,
+            uris = uris,
+            link = link
+        )
         maybeApplyShare()
     }
 
@@ -1264,25 +1329,54 @@ class MainActivity : ComponentActivity() {
     private fun maybeApplyShare() {
         val p = sharedPayload ?: return
         if (phase != Phase.READY) return
-        // 纯文字是本地状态，不需要 graph；只有带文件才要等客户端连上
+        // 纯文字：有链接直接建卡片（后台解析），没链接仍放进输入框。
         if (p.uris.isEmpty()) {
-            sharedPayload = null
-            composerPrefill = p.text
-            composerPrefillToken = System.nanoTime()
-            // 分享过来时用户可能正停在回收站/预览页，先退回首页，否则看不到落进去的文字
-            if (editor == null) {
-                trashOpen = false
-                viewer = null
-                showTip("已接收分享，确认内容后点 ＋ 保存")
-            } else {
-                // 正在写别的笔记：不打断、不丢草稿，等回到首页自然生效
-                showTip("分享已放进首页输入框，先存下当前这条")
+            val g = graph
+            val fid = folderId
+            if (p.link != null && g != null && fid != null) {
+                sharedPayload = null
+                shareLinkOnly(g, fid, p)
+            } else if (p.link == null) {
+                sharedPayload = null
+                composerPrefill = p.text
+                composerPrefillToken = System.nanoTime()
+                // 分享过来时用户可能正停在回收站/预览页，先退回首页，否则看不到落进去的文字
+                if (editor == null) {
+                    trashOpen = false
+                    viewer = null
+                    showTip("已接收分享，确认内容后点 ＋ 保存")
+                } else {
+                    // 正在写别的笔记：不打断、不丢草稿，等回到首页自然生效
+                    showTip("分享已放进首页输入框，先存下当前这条")
+                }
             }
             return
         }
         val g = graph ?: return
         sharedPayload = null
         shareWithAttachments(g, p)
+    }
+
+    /** 纯链接分享：直接落一条卡片，标题作者后台补，用户不用再点保存。 */
+    private fun shareLinkOnly(g: GraphClient, fid: String, p: SharedPayload) {
+        val lk = p.link ?: return
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.createLink(g, fid, p.text, lk, noteCache())
+                }
+                notes = (notes + saved).sortedWith(noteOrder)
+                trashOpen = false
+                viewer = null
+                showTip("已从分享建好一条链接笔记")
+                resolveLinkAsync(saved)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                report(t)
+                composerPrefill = p.text
+                composerPrefillToken = System.nanoTime()
+            }
+        }
     }
 
     /** 分享带文件：先建一条笔记，再把文件逐个传成附件（串行，别互相覆盖 atts）。 */
@@ -1303,9 +1397,11 @@ class MainActivity : ComponentActivity() {
                 var firstErr = ""
                 try {
                     cur = withContext(Dispatchers.IO) {
-                        NotesRepo.create(g, fid, p.text, noteCache())
+                        if (p.link != null) NotesRepo.createLink(g, fid, p.text, p.link, noteCache())
+                        else NotesRepo.create(g, fid, p.text, noteCache())
                     }
                     notes = (notes + cur).sortedWith(noteOrder)
+                    if (p.link != null) resolveLinkAsync(cur)
                     val b = blobsFolder(g)
                     for (u in p.uris) {
                         var picked: Picked? = null

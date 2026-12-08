@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-08-2851.2";
+var APPJS_VER = "2026-12-08-2851.13";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -268,7 +268,9 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
      只在内容真的变了之后重算一次。 */
   var _hayCache = {};
   function hayStamp(n) {
-    return (n.updated || 0) + "|" + String(n.text || "").length + "|" + String(n.display || "").length + "|" + ((n.atts || []).length);
+    var lk = n.link || {};
+    return (n.updated || 0) + "|" + String(n.text || "").length + "|" + String(lk.url || "").length +
+      "|" + String(lk.title || "").length + "|" + ((n.atts || []).length);
   }
   function noteHaystack(n) {
     var key = n.id || "";
@@ -276,6 +278,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     var c = _hayCache[key];
     if (c && c.stamp === stamp) return c.hay;
     var parts = [n.text || "", n.display || ""];
+    if (n.link) parts.push(n.link.title || "", n.link.author || "", n.link.url || "");
     (n.atts || []).forEach(function (a) { if (a && a.name) parts.push(a.name); });
     var hay = parts.join("\n").normalize("NFKC").toLowerCase().replace(/[\u0300-\u036f]/g, "");
     _hayCache[key] = { stamp: stamp, hay: hay };
@@ -322,7 +325,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     return head;
   }
   function isClipped(n) {
-    return !!n && String(n.display || n.text || "").length > TEXT_LIMIT;
+    return !!n && String(noteFullText(n)).length > TEXT_LIMIT;
   }
   function fmtChars(n) {
     n = n || 0;
@@ -2461,6 +2464,83 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     return arr;
   }
 
+  /* ---------- 正文 / 链接解析块 --------------
+     数据层：text 永远只放用户正文，link 只放解析结果。
+     老数据（没有 link）仍然回退到 display，保证升级当次不乱。 */
+  function linkOf(n) {
+    return (n && n.link && String(n.link.url || "").trim()) ? n.link : null;
+  }
+  function trimAuthor(v) {
+    var s = String(v || "").trim().replace(/^[@＠]+/, "");
+    if (!s) return "";
+    var chars = Array.from(s);
+    return chars.length > 26 ? chars.slice(0, 25).join("") + "…" : s;
+  }
+  // 标题位上是 URL 时等于没解析出标题：卡片只保留下面那行链接，避免同一条链接画两遍。
+  function isUrlText(v) {
+    return /^(https?:\/\/|www\.)/i.test(String(v || "").trim());
+  }
+  function isSocialHost(url) {
+    try {
+      var h = new URL(String(url || "")).host.toLowerCase();
+      return h === "x.com" || /(^|\.)twitter\.com$/.test(h) || h === "t.co" ||
+        h === "b23.tv" || /(^|\.)bilibili\.com$/.test(h) ||
+        h === "v.douyin.com" || /(^|\.)douyin\.com$/.test(h) ||
+        h === "weibo.com" || h === "weibo.cn" ||
+        h === "youtube.com" || h === "youtu.be";
+    } catch (e) { return false; }
+  }
+  function bodyOf(n) {
+    if (!n) return "";
+    if (linkOf(n)) {
+      var t = String(n.text || "");
+      var u = String(n.link.url || "");
+      if (u) t = t.split(u).join("");
+      t = t.replace(/\u00a0/g, " ").trim();
+      // 早期微信导入会在正文前留「[链接]」，那不是用户正文，去掉后再判重。
+      t = t.replace(/^\[(链接|Link)\]\s*/i, "").trim();
+      // 老数据里 Text 可能还留着已经进 Link.Title 的那段原文：只显示一次，
+      // 正文没有自己的字就不占位。新数据 Text 本来就只有用户正文。
+      var lt = isUrlText(n.link.title) ? "" : String(n.link.title || "").replace(/\s+/g, " ").trim();
+      if (lt && t.replace(/\s+/g, " ").trim() === lt) return "";
+      // 老分享卡片：平台把「6.10 复制打开抖音…」整段写进了正文，解析标题又是同一段。
+      // 只要正文是平台导购文案、或开头就是标题的前 16 个字，就按平台文案处理，不当用户正文。
+      if (lt && isSocialHost(u)) {
+        var tn = t.replace(/\s+/g, " ").trim();
+        if (/复制打开(抖音|快手|小红书)/.test(tn)) return "";
+        var probe = tn.slice(0, Math.min(16, tn.length));
+        if (probe.length >= 8 && lt.indexOf(probe) >= 0) return "";
+      }
+      return t;
+    }
+    return String(n.display || n.text || "");
+  }
+  function linkCardHtml(lk, query) {
+    if (!lk) return "";
+    var url = String(lk.url || "");
+    var author = trimAuthor(lk.author);
+    var title = isUrlText(lk.title) ? "" : String(lk.title || "").trim();
+    var tHtml = query ? hlText(title, query) : esc(title);
+    var aHtml = query ? hlText(author, query) : esc(author);
+    var head = (title || author)
+      ? '<div class="lk-title">' +
+          (author ? '<span class="lk-author">【' + aHtml + '】</span>' : '') +
+          tHtml +
+        '</div>'
+      : '';
+    return '<div class="linkcard" data-act="openlink" data-href="' + esc(url) + '" title="' + esc(url) + '">' +
+             head +
+             '<div class="lk-url">' + esc(url) + '</div>' +
+           '</div>';
+  }
+  function noteFullText(n) {
+    var b = bodyOf(n);
+    var lk = linkOf(n);
+    if (!lk) return b;
+    var title = isUrlText(lk.title) ? "" : String(lk.title || "").trim();
+    return [b, lk.author || "", title, lk.url || ""].filter(Boolean).join("\n");
+  }
+
   function render(animate) {
     var arr = visibleNotes();
 
@@ -2491,9 +2571,13 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var atts = (n.atts && n.atts.length)
         ? '<div class="atts">' + n.atts.map(attHtml).join("") + '</div>' : "";
       // v2835：只渲染前 TEXT_LIMIT 个字符，整篇走「预览（N 字）」进大文本查看器
-      var fullText = n.display || n.text || "";
+      var lk = linkOf(n);
+      var fullText = bodyOf(n);
       var clipped = fullText.length > TEXT_LIMIT;
       var shownText = clipped ? clipText(fullText, TEXT_LIMIT) : fullText;
+      var textHtml = query ? hlText(shownText, query) : mdHtml(shownText);
+      var linkHtml = linkCardHtml(lk, query);
+      var justToggled = n.id === _toggleAnimId && n.status === _toggleAnimStatus;
 
       return '<div class="note' + (done?" done":"") + (n.id===selectedId?" selected":"") +
              '" data-id="' + esc(n.id) + '" data-done="' + (done?"1":"0") + '">' +
@@ -2502,7 +2586,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
                  : "") +
                '<div class="' + (cc ? "bar has" : "bar") + '" data-act="color" ' +
                (cc ? 'style="background:' + esc(cc) + '"' : '') + '></div>' +
-               '<div class="ring' + (done?" on":"") + '" data-act="toggle"></div>' +
+               '<div class="ring' + (done?" on":"") + (justToggled?" just":"") + '" data-act="toggle"></div>' +
                '<div class="chk' + (batchSel[n.id]?" on":"") + '" data-act="check">' + (batchSel[n.id]?"✓":"") + '</div>' +
                (done ? "" :
                  '<div class="pin' + (n.pinned ? " on" : "") + '" data-act="pin" title="' +
@@ -2511,8 +2595,9 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
                    '<path d="M3.2 12.2h9.6v1.4H3.2z"/></svg>' +
                  '</div>') +
                '<div class="body">' +
-                 '<div class="text' + (query ? "" : " md") + '" data-act="text">' +
-                   (query ? hlText(shownText, query) : mdHtml(shownText)) + '</div>' + atts +
+                 '<div class="text' + (query ? "" : " md") + '" data-act="text"' +
+                   (fullText ? ' data-has="1"' : '') + '>' + textHtml + '</div>' +
+                 linkHtml + atts +
                  '<div class="foot">' +
                    '<span class="upd">' + fmtStamp(n.updated) + '</span>' +
                    '<div class="acts"><span class="made">建 ' + fmtStamp(n.created) + '</span>' +
@@ -2645,7 +2730,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         if (Math.abs(d) < 1) return;
         // 屏幕外的卡片动画看不见，白建 100 多个 animation（新建一条时下面全都要位移）。
         // 只给可视区上下各留一屏的卡片建动画。
-        if (_wr && (r.bottom < _wr.top - 400 || r.top > _wr.bottom + 400)) return;
+        // 例外：刚点完成/取消完成的那一张必须动画。完成区在列表最底部时，它的新位置
+        // 通常超过 400px，若也被过滤掉，用户看到的就是卡片瞬间消失、没有下移动画。
+        var isToggleTarget = _toggleAnimId && c.getAttribute("data-id") === _toggleAnimId;
+        if (!isToggleTarget && _wr && (r.bottom < _wr.top - 400 || r.top > _wr.bottom + 400)) return;
         moves.push({ el: c, d: d });
       });
       for (var mi = 0; mi < moves.length; mi++) {             // 再统一写
@@ -2659,6 +2747,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         } catch (e) { }
       }
     }
+    // 这一轮已经消费掉「刚切换」标记：后续普通重绘不再给这张卡补对勾动画。
+    _toggleAnimId = null;
+    _toggleAnimStatus = -1;
+    if (_toggleAnimTimer) { clearTimeout(_toggleAnimTimer); _toggleAnimTimer = 0; }
     _flipPrev = null;
     syncScrollbarGutter();
     syncAllExpand();
@@ -2701,6 +2793,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
      现在改成：本地把圈点亮 → 强制一次样式刷新（保证对勾这一帧就画出来）→ 下一帧立刻提交，
      只隔一个动画帧（约 16ms），既不会「没打勾就掉下去」，也不会「打完勾干等」。 */
   var _togglePending = {};
+  // 记住「这一张是刚切换的」：render(true) 里普通卡片离视口超过 400px 会跳过 FLIP，
+  // 完成区在 100+ 条列表底部时，刚点完成的卡就正好被跳过 → 看起来是瞬移、没有动画。
+  // 这个 id 让目标卡豁免过滤，并且让重绘后的对勾补一次「画出来」的动画。
+  var _toggleAnimId = null;
+  var _toggleAnimStatus = -1;
+  var _toggleAnimTimer = 0;
   function toggleWithAnim(id) {
     // 带时间戳：万一 rAF 回调没跑到（窗口被遮挡时浏览器会冻结 rAF），
     // 这张卡也不会被永久锁住点不动。
@@ -2724,6 +2822,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
         delete _togglePending[id];
+        _toggleAnimId = id;
+        _toggleAnimStatus = goingDone ? 1 : 0;
+        if (_toggleAnimTimer) clearTimeout(_toggleAnimTimer);
+        _toggleAnimTimer = setTimeout(function () {
+          if (_toggleAnimId === id) { _toggleAnimId = null; _toggleAnimStatus = -1; }
+        }, 3000);
         send("toggle|" + id);
       });
     });
@@ -2919,6 +3023,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
             }
           }
           else if (act === "edit") { if (!batchMode) startEdit(id); }
+          else if (act === "openlink") {
+            if (!batchMode) {
+              var h = el.getAttribute("data-href") || "";
+              if (h) send("openurl|" + encodeURIComponent(h));
+            }
+          }
           else if (act === "check") { toggleBatchSel(id); }
           else if (act === "color") { openColorPop(e, id); }
           else if (act === "pin") { if (!batchMode) send("pin|" + id); }
@@ -3299,7 +3409,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       textEl.classList.remove("open");
       btn.style.display = "";
       var cn = find(id) || {};
-      btn.textContent = "预览（" + fmtChars(String(cn.display || cn.text || "").length) + " 字）";
+      btn.textContent = "预览（" + fmtChars(String(noteFullText(cn)).length) + " 字）";
       return;
     }
     var open = !!_expanded[id];
@@ -3307,7 +3417,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var over = open ? true : textOverflows(textEl);
     btn.style.display = over ? "" : "none";
     var n0 = find(id);
-    var cnt = n0 ? String(n0.display || n0.text || "").length : 0;
+    var cnt = n0 ? String(noteFullText(n0)).length : 0;
     btn.textContent = open ? "收起" : (over && cnt ? "预览（" + fmtChars(cnt) + " 字）" : "预览");
   }
 
@@ -3340,7 +3450,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         over: (clipped || open) ? true : textOverflows(textEl),
         chars: (function () {
           var n0 = find(id);
-          return n0 ? String(n0.display || n0.text || "").length : 0;
+          return n0 ? String(noteFullText(n0)).length : 0;
         })()
       });
     }
@@ -3406,7 +3516,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   }
 
   function rawPages(n) {
-    var t = n.display || n.text || "";
+    var t = bodyOf(n);
     if (_raw.pages && _raw.pageLen === t.length && _raw.pid === n.id) return _raw.pages;
     _raw.pages = buildPages(t);
     _raw.pageLen = t.length;
@@ -3425,7 +3535,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     rawPageEl.textContent = (page + 1) + " / " + pages.length;
     rawPrevBtn.disabled = page <= 0;
     rawNextBtn.disabled = page >= pages.length - 1;
-    rawMetaEl.textContent = fmtChars((n.display || n.text || "").length) + " 字 · 第 " + (page + 1) + " / " + pages.length + " 页";
+    rawMetaEl.textContent = fmtChars(bodyOf(n).length) + " 字 · 第 " + (page + 1) + " / " + pages.length + " 页";
     rawTitleEl.textContent = "全文";
   }
 
@@ -3505,37 +3615,97 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (isClipped(find(id))) { openRaw(id, true); return; }
     var textEl = card.querySelector("[data-act='text']");
     if (!textEl) return;
+    var n = find(id);
+    if (!n) return;
 
     editingId = id;
+    // 编辑态用 .linkedit 接管链接块，原来的只读块先藏起来，避免同一份标题/作者出现两次。
+    var oldLinkCard = card.querySelector(".linkcard");
+    if (oldLinkCard) oldLinkCard.style.display = "none";
     // 编辑态显示 **原始 Markdown 源**（不是渲染后的 HTML）：
     // 直接把 contenteditable 挂在渲染结果上，保存时 innerText 会丢掉 # * ` 这些标记。
     textEl.classList.remove("md");
-    textEl.textContent = (find(id) || {}).text || "";
+    textEl.style.display = "block";
+    textEl.textContent = bodyOf(n);
     textEl.setAttribute("contenteditable", "true");
     textEl.focus();
     var r = document.createRange();
     r.selectNodeContents(textEl); r.collapse(false);
     var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
 
+    // 链接块：解析出的标题/作者只读，放在最上面；URL 单独一行可编辑。
+    var lk = linkOf(n);
+    var linkBox = null, urlInput = null, urlOld = lk ? String(lk.url || "") : "";
+    if (lk) {
+      linkBox = document.createElement("div");
+      linkBox.className = "linkedit";
+      var rTitle = (!isUrlText(lk.title) && lk.title) ? String(lk.title) : "";
+      var rAuthor = lk.author ? trimAuthor(lk.author) : "";
+      var roHtml = (rTitle || rAuthor)
+        ? '<div class="lk-title">' +
+            (rAuthor ? '<span class="lk-author">【' + esc(rAuthor) + '】</span>' : '') +
+            (rTitle ? esc(rTitle) : '') +
+          '</div>'
+        : "";
+      linkBox.innerHTML =
+        (roHtml ? '<div class="lk-ro">' + roHtml + '</div>' : '') +
+        '<div class="lk-label">链接</div>' +
+        '<input class="linkurl" type="text" spellcheck="false" value="' + esc(urlOld) + '" />';
+      textEl.parentNode.insertBefore(linkBox, textEl.nextSibling);
+      urlInput = linkBox.querySelector(".linkurl");
+      ["mousedown", "pointerdown", "click"].forEach(function (ev) {
+        linkBox.addEventListener(ev, function (e) { e.stopPropagation(); }, true);
+      });
+      urlInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") { e.preventDefault(); finish(true); }
+        if (e.key === "Escape") { e.preventDefault(); finish(false); }
+        e.stopPropagation();
+      });
+    }
+
+    var finishing = false;
     var finish = function (commit) {
-      if (editingId !== id) return;
+      if (editingId !== id || finishing) return;
+      finishing = true;
+      var nt = textEl.innerText.replace(/\u00a0/g, " ").replace(/\r\n/g, "\n").trim();
+      var newUrl = urlInput ? urlInput.value.trim() : null;
       editingId = null;
       textEl.removeAttribute("contenteditable");
-      var nt = textEl.innerText.replace(/\u00a0/g, " ").replace(/\r\n/g, "\n").trim();
-      var n = find(id);
-      if (commit && n && nt !== n.text) {
-        n.text = nt;
-        // encodeURIComponent 而不是自己转义 \n：文本里可能有 |（MD 表格）、反斜杠、
-        // 引号，Split('|') 会把它撕开，转义序列 C# 侧也不会还原。
-        send("update|" + id + "|" + encodeURIComponent(nt));
-      }
-      // 退出编辑都要回到渲染态（提交后 C# 会推一次全量，这一句保证「不提交」也复原）
-      // 注意必须用 display（链接卡的「标题 + 链接」），用 text 会把卡片永久打回原文 ——
-      // 哪怕一个字都没改，点一下编辑再退出格式就没了。
       textEl.classList.add("md");
-      if (n) textEl.innerHTML = mdHtml(n.display || n.text || "");
+      textEl.innerHTML = mdHtml(commit ? nt : bodyOf(n));
+      textEl.style.display = (commit ? nt : bodyOf(n)) ? "" : "none";
+      if (linkBox && linkBox.parentNode) linkBox.parentNode.removeChild(linkBox);
+      if (oldLinkCard) oldLinkCard.style.display = "";
+
+      if (commit) {
+        // 正文和链接分开提交：正文走 update，链接走 setlink，互不覆盖。
+        if (nt !== (n.text || "")) {
+          send("update|" + id + "|" + encodeURIComponent(nt));
+        }
+        if (newUrl !== null && newUrl !== urlOld) {
+          send("setlink|" + id + "|" + encodeURIComponent(newUrl));
+        }
+      }
     };
-    textEl.addEventListener("blur", function () { finish(true); }, { once: true });
+
+    // 点进链接输入框时正文会先 blur；等一拍再看 activeElement，
+    // 焦点还在链接输入里就不结束编辑，否则用户根本改不了 URL。
+    textEl.addEventListener("blur", function () {
+      setTimeout(function () {
+        if (!editingId || editingId !== id) return;
+        var a = document.activeElement;
+        if (a && (a === urlInput || textEl.contains(a))) return;
+        finish(true);
+      }, 0);
+    });
+    if (urlInput) urlInput.addEventListener("blur", function () {
+      setTimeout(function () {
+        if (!editingId || editingId !== id) return;
+        var a = document.activeElement;
+        if (a && (a === textEl || textEl.contains(a))) return;
+        finish(true);
+      }, 0);
+    });
     textEl.addEventListener("keydown", function (e) {
       if (e.key === "Escape") { e.preventDefault(); finish(false); textEl.blur(); e.stopPropagation(); return; }
       // Enter = 结束编辑，Shift+Enter = 换行 —— 与新建输入框同一套手感。
@@ -4176,7 +4346,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         noteHtml = '<div class="trashsec">待办 · ' + trash.length + ' 条</div>' + trash.map(function (n) {
         // v2835：回收站里以前把整篇正文塞进一行（158 万字 = 2.5 万行），一进去就冻住。
         // 这里只取一段预览，字数单独标出来。
-        var raw = String(n.display || n.text || "").trim();
+        var raw = String(bodyOf(n)).trim();
         var len = String(n.text || "").length;
         var size = len > TRASH_PREVIEW ? '<span class="ln">' + fmtChars(len) + ' 字</span>' : "";
         // 只有附件、没有正文的卡片（拖进来的文件/图片）以前在回收站里就一行「（无正文）」，
@@ -4199,7 +4369,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           if (names) parts.push(names + (atts.length > 2 ? " 等" : ""));
           attLine = '<div class="tatt">📎 ' + esc(parts.join(" · ")) + '</div>';
         }
-        var main = raw ? esc(trashPreview(n.display || n.text))
+        var main = raw ? esc(trashPreview(noteFullText(n)))
           : '<span class="tfaint">' + (atts.length ? "（只有附件）" : "（空笔记）") + '</span>';
         return '<div class="trashitem" data-id="' + esc(n.id) + '">' +
           '<div class="t">' + main + '</div>' + attLine +
@@ -4333,6 +4503,31 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var full = n.display || n.text || "";
         var shown = full.length > TEXT_LIMIT ? clipText(full, TEXT_LIMIT) : full;
         textEl.innerHTML = query ? hlText(shown, query) : mdHtml(shown);
+        textEl.style.display = shown ? "" : "none";
+        try { syncExpand(card); } catch (e1) { }
+        try { reportAllAtts(true); } catch (e2) { }
+        return true;
+      } catch (e) { return false; }
+    },
+    /* 后台链接解析完成：只替换这张卡的链接块，不整页重排。 */
+    setNoteLink: function (id, link) {
+      try {
+        var n = find(id);
+        if (!n) return false;
+        if (editingId === id) return false;
+        n.link = link || null;
+        var card = listEl.querySelector('.note[data-id="' + id + '"]');
+        if (!card) return false;
+        var host = card.querySelector(".body");
+        if (!host) return false;
+        var old = host.querySelector(".linkcard");
+        if (old) old.parentNode.removeChild(old);
+        var html = linkCardHtml(linkOf(n), query);
+        if (html) {
+          var textEl = host.querySelector("[data-act='text']");
+          if (textEl) textEl.insertAdjacentHTML("afterend", html);
+          else host.insertAdjacentHTML("afterbegin", html);
+        }
         try { syncExpand(card); } catch (e1) { }
         try { reportAllAtts(true); } catch (e2) { }
         return true;
@@ -5948,3 +6143,5 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     for (var j = 0; j < files.length; j++) startUpload(files[j], target, tiles[j]);
   });
 })();
+
+

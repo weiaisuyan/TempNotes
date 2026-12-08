@@ -23,7 +23,8 @@ namespace TempNotes
         public sealed class Enriched
         {
             public string Title;      // 真实标题/正文摘要（失败时为空）
-            public string Url;        // 可点击的链接（可能被换成短链）
+            public string Author;     // 作者名（X/微博优先；失败时为空）
+            public string Url;        // 可点击的链接
             public string SearchUrl;  // 只有标题没有 URL 时的兜底搜索链接
         }
 
@@ -176,13 +177,29 @@ namespace TempNotes
             try
             {
                 if (host == "x.com" || host.EndsWith("twitter.com") || host == "t.co")
-                    r.Title = FetchXTweet(url);
+                {
+                    string author = "";
+                    r.Title = FetchXTweet(url, out author);
+                    r.Author = author;
+                }
                 else if (host.EndsWith("weibo.com") || host.EndsWith("weibo.cn"))
-                    r.Title = FetchWeibo(url);
+                {
+                    string author = "";
+                    r.Title = FetchWeibo(url, out author);
+                    r.Author = author;
+                }
                 else if (host.EndsWith("youtube.com") || host == "youtu.be")
-                    r.Title = FetchYouTubeOembed(url);
+                {
+                    string author = "";
+                    r.Title = FetchYouTubeOembed(url, out author);
+                    r.Author = author;
+                }
                 else if (host.EndsWith("bilibili.com") || host == "b23.tv")
-                    r.Title = FetchBilibili(url);
+                {
+                    string author = "";
+                    r.Title = FetchBilibili(url, out author);
+                    r.Author = author;
+                }
                 else
                     r.Title = FetchGenericTitle(url);
             }
@@ -237,17 +254,34 @@ namespace TempNotes
             return r;
         }
 
-        private static string FetchXTweet(string url)
+        private static string FetchXTweet(string url, out string author)
         {
+            author = "";
             string api = "https://publish.twitter.com/oembed?url=" + Uri.EscapeDataString(url);
             // 实测这条接口经系统代理要 1.1~1.8 秒，2.5 秒超时偶尔会踩线失败，
             // 失败后卡片就只剩一个裸链接。给到 5 秒，并且失败重试一次。
             string json = HttpGet(api, UA_DESKTOP, 5000);
             if (string.IsNullOrEmpty(json)) json = HttpGet(api, UA_DESKTOP, 5000);
-            if (string.IsNullOrEmpty(json)) return "";
+
+            // 手机/部分网络访问不了 X 的 oEmbed 域名；桌面同样加一层第三方镜像兜底。
+            if (string.IsNullOrEmpty(json))
+            {
+                Match sm = Regex.Match(url, @"/status(?:es)?/(\d+)");
+                if (sm.Success)
+                {
+                    string fx = HttpGet("https://api.fxtwitter.com/status/" + sm.Groups[1].Value, UA_DESKTOP, 4000);
+                    string fxText = JsonField(fx, "text");
+                    string fxUser = JsonField(fx, "screen_name");
+                    fxText = OneLine(HtmlToText(fxText));
+                    if (fxText.Length > 110) fxText = fxText.Substring(0, 110) + "…";
+                    author = string.IsNullOrEmpty(fxUser) ? "" : "@" + fxUser.Trim();
+                    if (!string.IsNullOrEmpty(fxText)) return fxText;
+                }
+                return "";
+            }
 
             string html = JsonField(json, "html");
-            string author = JsonField(json, "author_name");
+            string name = JsonField(json, "author_name");
             if (string.IsNullOrEmpty(html)) return "";
 
             html = Regex.Replace(html, "<br\\s*/?>", " ", RegexOptions.IgnoreCase);
@@ -256,12 +290,13 @@ namespace TempNotes
             if (cut > 0) text = text.Substring(0, cut);
             text = OneLine(text);
             if (text.Length > 110) text = text.Substring(0, 110) + "…";
-            if (string.IsNullOrEmpty(author)) return text;
-            return "@" + author + "：" + text;
+            author = string.IsNullOrEmpty(name) ? "" : "@" + name.Trim();
+            return text;
         }
 
-        private static string FetchWeibo(string url)
+        private static string FetchWeibo(string url, out string author)
         {
+            author = "";
             string id = "";
             try
             {
@@ -297,19 +332,23 @@ namespace TempNotes
             text = OneLine(HtmlToText(text));
             if (text.Length > 110) text = text.Substring(0, 110) + "…";
             if (string.IsNullOrEmpty(text)) return "";
-            return string.IsNullOrEmpty(user) ? text : "@" + user + "：" + text;
+            author = string.IsNullOrEmpty(user) ? "" : "@" + user.Trim();
+            return text;
         }
 
-        private static string FetchYouTubeOembed(string url)
+        private static string FetchYouTubeOembed(string url, out string author)
         {
+            author = "";
             string api = "https://www.youtube.com/oembed?format=json&url=" + Uri.EscapeDataString(url);
             string json = HttpGet(api, UA_DESKTOP, 4000);
             if (string.IsNullOrEmpty(json)) return "";
+            author = CleanTitle(JsonField(json, "author_name"));
             return CleanTitle(JsonField(json, "title"));
         }
 
-        private static string FetchBilibili(string url)
+        private static string FetchBilibili(string url, out string author)
         {
+            author = "";
             string bvid = "";
             Match m = Regex.Match(url, @"(BV[0-9A-Za-z]{10})");
             if (m.Success) bvid = m.Groups[1].Value;
@@ -318,6 +357,7 @@ namespace TempNotes
             string api = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid;
             string json = HttpGet(api, UA_DESKTOP, 4000);
             if (string.IsNullOrEmpty(json)) return "";
+            author = CleanTitle(JsonField(json, "name"));
             return CleanTitle(JsonField(json, "title"));
         }
 

@@ -56,10 +56,16 @@ namespace TempNotes
         [DataMember(Name = "sort", Order = 7)] public long Sort { get; set; }
 
         /// <summary>
-        /// 展示用文本（可选）。微信链接卡片导入时，Text 保留原文，这里放“标题 + 打开链接”的 Markdown；
-        /// 为空时页面回退显示 Text。双击复制始终用 Text，所以仍复制原文。
+        /// 展示用文本（可选）。仅保留给旧版本兼容：新版本不再往这里拼链接卡，
+        /// 链接解析结果写到 Link。为空时页面回退显示 Text。
         /// </summary>
         [DataMember(Name = "display", Order = 9)] public string DisplayText { get; set; }
+
+        /// <summary>
+        /// 链接解析结果（可选）。Text 只放用户正文，Link 只放只读的解析内容；
+        /// 两边共用同一份 JSON，Android 端读同一个 link 对象。
+        /// </summary>
+        [DataMember(Name = "link", Order = 11, EmitDefaultValue = false)] public NoteLink Link { get; set; }
 
         /// <summary>置顶：只有 status=0（未完成）时有效。完成/进回收站都会清掉（Store.SetStatus 统一处理）。</summary>
         [DataMember(Name = "pinned", Order = 8)] public bool Pinned { get; set; }
@@ -88,6 +94,20 @@ namespace TempNotes
 
         public bool IsDone { get { return Status == 1; } }
         public bool IsTrash { get { return Status == 2; } }
+    }
+
+    /// <summary>
+    /// 一条笔记挂的链接与解析结果。字段刻意保持最小：url 可编辑，
+    /// title/author 只读；site 不存也不显示，用户从 url 就能看出站点。
+    /// </summary>
+    [DataContract]
+    public class NoteLink
+    {
+        [DataMember(Name = "url", Order = 0)] public string Url { get; set; }
+        [DataMember(Name = "title", Order = 1, EmitDefaultValue = false)] public string Title { get; set; }
+        [DataMember(Name = "author", Order = 2, EmitDefaultValue = false)] public string Author { get; set; }
+
+        public NoteLink() { Url = ""; Title = ""; Author = ""; }
     }
 
     /// <summary>

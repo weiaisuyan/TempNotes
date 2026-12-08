@@ -79,6 +79,14 @@ namespace TempNotes2
         private readonly bool _suppressOpen;
         private readonly Dictionary<string, Entry> _live = new Dictionary<string, Entry>();
         private bool _noHotzones;   // 批量模式下整体停用热区
+        // HideAll 不能在 WebView2 的 WebMessageReceived / WPF 的 Deactivated /
+        // WM_ENTERSIZEMOVE 回调里同步动原生窗口：EndDeferWindowPos/SetWindowPos
+        // 会在这类回调里重入窗口消息泵，笔记本 2026-12-08 实测直接卡死。
+        // 只登记原因，等当前消息处理完再由 Dispatcher 统一收一次。
+        private bool _hideQueued;
+        private bool _hideRunning;
+        private bool _hideAgain;
+        private string _hideWhy;
         /// <summary>性能埋点：只在真的慢（>8/10ms）时写一行日志，平时零成本。</summary>
         private readonly Stopwatch _perfWatch = new Stopwatch();
         private static long _initTicks;   // SourceInitialized 内部耗时（建窗时要拆开看）
@@ -135,11 +143,9 @@ namespace TempNotes2
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint flags);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(
             IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-        // 批量摆窗：一次提交代替 N 次独立 SetWindowPos（收起十几个热区时省掉 20~30ms）
-        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr BeginDeferWindowPos(int n);
-        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr DeferWindowPos(
-            IntPtr hdwp, IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-        [DllImport("user32.dll", SetLastError = true)] private static extern bool EndDeferWindowPos(IntPtr hdwp);
+        // 批量摆窗曾经用 BeginDeferWindowPos/EndDeferWindowPos 一次提交，
+        // 但 EndDeferWindowPos 会在一次调用里连续给多个分层窗发 WM_WINDOWPOSCHANGING，
+        // 在 WebView2 消息回调中重入时是最可疑的死锁点；已改成逐窗 SetWindowPos。
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct PROCESSENTRY32W
@@ -176,6 +182,7 @@ namespace TempNotes2
         private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint SWP_NOCOPYBITS = 0x0100;
         private const uint SWP_NOREDRAW = 0x0008;
+        private const uint SWP_NOSENDCHANGING = 0x0400;
         private const int SW_HIDE = 0;
         private const int SW_SHOWNOACTIVATE = 4;
 
@@ -400,6 +407,58 @@ namespace TempNotes2
 
         public void HideAll(string why)
         {
+            // 只登记原因，不在当前回调里同步操作窗口：
+            //  · WebView2 的 WebMessageReceived 处理页面上报时不要动原生窗；
+            //  · WPF 的 Deactivated / WM_ENTERSIZEMOVE 回调里也不能重入窗口消息泵。
+            // 多个原因合并成一次，等 Dispatcher 回到空闲再统一收。
+            _hideWhy = why;
+            if (_hideRunning)
+            {
+                // 正在收的时候又来了新原因：外层 do/while 会再补一轮。
+                _hideAgain = true;
+                return;
+            }
+            if (_hideQueued) return;
+            _hideQueued = true;
+            try
+            {
+                _owner.Dispatcher.BeginInvoke(new Action(FlushHideAll));
+            }
+            catch
+            {
+                // Dispatcher 已经关闭（窗口正在销毁）：直接收，避免留下可见热区。
+                _hideQueued = false;
+                HideAllNow(why);
+            }
+        }
+
+        private void FlushHideAll()
+        {
+            _hideQueued = false;
+            if (_hideRunning)
+            {
+                // 正在收的时候又被要求收一次：外层收完再补一轮，不能递归。
+                _hideAgain = true;
+                return;
+            }
+            _hideRunning = true;
+            try
+            {
+                do
+                {
+                    _hideAgain = false;
+                    HideAllNow(_hideWhy);
+                } while (_hideAgain);
+            }
+            finally
+            {
+                _hideRunning = false;
+                _hideWhy = null;
+            }
+        }
+
+        private void HideAllNow(string why)
+        {
             int revealed = 0;
             var toPark = new List<Entry>();
             foreach (var kv in _live)
@@ -431,9 +490,10 @@ namespace TempNotes2
         }
 
         /// <summary>
-        /// 批量收起热区：DeferWindowPos 把所有窗的移动攒成一次提交。
-        /// 旧写法逐个 SetWindowPos（自记约 1.8ms/个），十几个热区就是 20~30ms，
-        /// 全压在「按下标题栏」那一帧上，起手会先顿一下。批量失败则逐个兜底。
+        /// 逐个收起热区。旧实现用 DeferWindowPos 把所有窗的移动攒成一次提交，
+        /// 但 EndDeferWindowPos 会在一次调用里连续给多个分层窗发 WM_WINDOWPOSCHANGING，
+        /// 在 WebView2 消息回调里重入时卡死过；现在改成一窗一调，并抑制
+        /// WM_WINDOWPOSCHANGING，宁可多花几毫秒也不把 UI 线程交给重入消息。
         /// </summary>
         private void ParkMany(List<Entry> list, string why)
         {
@@ -441,43 +501,22 @@ namespace TempNotes2
             foreach (var e in list) { e.Parked = true; e.PlacedX = double.NaN; e.PlacedY = double.NaN; }
 
             long t0 = Stopwatch.GetTimestamp();
-            bool batched = false;
-            if (list.Count > 1)
-            {
-                IntPtr hdwp = BeginDeferWindowPos(list.Count);
-                if (hdwp != IntPtr.Zero)
-                {
-                    bool ok = true;
-                    foreach (var e in list)
-                    {
-                        if (e.Hwnd == IntPtr.Zero) continue;
-                        int w = e.PlacedW >= 1 ? (int)e.PlacedW : 1;
-                        int h = e.PlacedH >= 1 ? (int)e.PlacedH : 1;
-                        IntPtr next = DeferWindowPos(hdwp, e.Hwnd, IntPtr.Zero, -32000, -32000, w, h,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-                        if (next == IntPtr.Zero) { ok = false; break; }
-                        hdwp = next;
-                    }
-                    if (ok && EndDeferWindowPos(hdwp)) batched = true;
-                }
-            }
-            if (!batched) foreach (var e in list) ParkNow(e);
-
+            _log("热区收起开始（" + why + "）n=" + list.Count);
+            foreach (var e in list) ParkNow(e);
             double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
-            if (ms >= 8)
-                _log("热区收起（" + why + "）n=" + list.Count + " 耗时=" + Math.Round(ms, 1) + "ms" +
-                     (batched ? " 批量提交" : " 逐个兜底"));
+            _log("热区收起完成（" + why + "）n=" + list.Count + " 耗时=" + Math.Round(ms, 1) + "ms");
         }
 
-        /// <summary>把单个窗口挪到屏幕外（不做 Parked 判定，供批量路径与兜底使用）。</summary>
+        /// <summary>把单个窗口挪到屏幕外（供逐个收起路径使用）。</summary>
         private void ParkNow(Entry e)
         {
             if (e == null || e.Hwnd == IntPtr.Zero) return;
+            int w = e.PlacedW >= 1 ? (int)e.PlacedW : 1;
+            int h = e.PlacedH >= 1 ? (int)e.PlacedH : 1;
             try
             {
-                SetWindowPos(e.Hwnd, IntPtr.Zero, -32000, -32000,
-                    (int)e.PlacedW, (int)e.PlacedH,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+                SetWindowPos(e.Hwnd, IntPtr.Zero, -32000, -32000, w, h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING);
             }
             catch { }
         }
@@ -979,7 +1018,7 @@ namespace TempNotes2
             {
                 SetWindowPos(e.Hwnd, IntPtr.Zero, -32000, -32000,
                     (int)e.PlacedW, (int)e.PlacedH,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING);
             }
             catch { }
         }
