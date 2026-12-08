@@ -430,7 +430,9 @@ body:not(.sorting):not(.scrolling) .note.hovering{                 /* 指针压�
 .note.done .text{color:var(--text-done)}
 
 .note .bar{
-  position:absolute; left:5px; top:15px; bottom:15px; width:3px;
+  /* 与移动端同一条几何：圆圈 top 15 + 高 17 = 底 32，再留 13px → top 45；
+     横向 left 19 + 宽 3，圆心正好在 20.5。竖线从待办圈下方开始，不再从圈旁边穿过。 */
+  position:absolute; left:19px; top:45px; bottom:15px; width:3px;
   border-radius:2px; background:color-mix(in srgb, var(--line) 45%, transparent);
   cursor:pointer; transition:opacity .15s ease, filter .15s ease; opacity:.3;
 }
