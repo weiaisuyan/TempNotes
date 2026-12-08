@@ -94,9 +94,6 @@ class MainActivity : ComponentActivity() {
     /** 待确认「清理」：把「已完成」里的全部移入回收站（跟桌面端 batchbar 的清理一致）。 */
     private var cleanConfirm by mutableStateOf(false)
 
-    /** 待确认删除的附件（笔记 + 附件）。 */
-    private var attDeleteTarget by mutableStateOf<Pair<Note, Att>?>(null)
-
     /** 附件上传 / 删除在飞。编辑页据此显示「正在上传…」并挡住重复点。 */
     private var uploading by mutableStateOf(false)
 
@@ -119,6 +116,11 @@ class MainActivity : ComponentActivity() {
 
     /** 只有「正在拉列表」才显示下拉圈；保存/删除/置顶不再触发刷新指示器。 */
     private var refreshing by mutableStateOf(false)
+
+    /** 下拉刷新的结果：短暂显示在标题栏，不再走底部 toast。 */
+    private var refreshNotice by mutableStateOf<String?>(null)
+    private var refreshNoticeError by mutableStateOf(false)
+    private var refreshNoticeJob: Job? = null
 
     /** 首屏同步进度：已到条数 / 总条数。都为 0 表示不显示进度条。 */
     private var syncLoaded by mutableStateOf(0)
@@ -180,6 +182,15 @@ class MainActivity : ComponentActivity() {
      */
     private var sharedPayload by mutableStateOf<SharedPayload?>(null)
 
+    /** 进入 App 时剪贴板里的链接；非空时底部显示一条弱提示。 */
+    private var clipboardLink by mutableStateOf<String?>(null)
+    private var clipboardLinkToken by mutableLongStateOf(0L)
+    /** 每次回到前台只检查一次剪贴板，避免窗口焦点来回切时反复读、反复弹系统提示。 */
+    private var clipboardCheckedThisForeground = false
+    private var lastStopAt = 0L
+    /** 设置里的「剪贴板链接提醒」开关，默认开。 */
+    private var clipboardLinkPrompt by mutableStateOf(true)
+
     /** 分享进来的纯文字：塞进输入框让用户先看一眼再保存。 */
     private var composerPrefill by mutableStateOf("")
     private var composerPrefillToken by mutableLongStateOf(0L)
@@ -240,6 +251,7 @@ class MainActivity : ComponentActivity() {
         swipeToDone = prefs.getBoolean("swipe_done", true).also { SwipeToDone = it }
         autoDl = prefs.getBoolean("auto_dl", true).also { AutoDownloadSmall = it }
         linkInApp = prefs.getBoolean("link_inapp", false).also { LinkInApp = it }
+        clipboardLinkPrompt = prefs.getBoolean(ClipboardLink.PREF_ENABLED, true)
         // 卡片正文里的链接：统一点这里分发（系统浏览器 / App 内 WebView）
         LinkHandler = { url -> runOnUiThread { openLink(url) } }
         // 附件分享角标：先确保原件在本地，再交给系统分享
@@ -259,6 +271,8 @@ class MainActivity : ComponentActivity() {
                         purgeTarget = purgeTarget,
                         busy = busy,
                         refreshing = refreshing,
+                        refreshNotice = refreshNotice,
+                        refreshNoticeError = refreshNoticeError,
                         labels = labels,
                         // 先本地生效（拖完立刻按新顺序排，不等云端回包），再后台写 labels.json
                 onLabelOrder = { order ->
@@ -274,6 +288,10 @@ class MainActivity : ComponentActivity() {
                         onPrefetchMedia = { n, a -> startDownload(n, a) },
                         onCancelDownload = { n, a -> cancelDownload(n, a) },
                         banner = banner,
+                        clipboardLink = clipboardLink,
+                        clipboardLinkToken = clipboardLinkToken,
+                        onClipboardLinkAdd = { url -> createLinkFromClipboard(url) },
+                        onClipboardLinkDismiss = { clipboardLink = null },
                         editor = editor,
                         deleteTarget = deleteTarget,
                         viewer = viewer,
@@ -323,13 +341,11 @@ class MainActivity : ComponentActivity() {
                         cleanConfirm = cleanConfirm,
                         onCleanConfirm = { cleanDone() },
                         onCleanCancel = { cleanConfirm = false },
-                        attDeleteTarget = attDeleteTarget,
-                        onAttDeleteRequest = { n, a -> attDeleteTarget = n to a },
                         onAttDeleteNow = { n, a -> removeAttachment(n, a) },
-                        onAttDeleteConfirm = { attDeleteTarget?.let { (n, a) -> removeAttachment(n, a) } },
-                        onAttDeleteCancel = { attDeleteTarget = null },
+                        onStageAttRemove = { a -> stageAttRemove(a) },
+                        onRemovePending = { p -> removePending(p) },
                         uploading = uploading,
-                        onAddPicked = { uri -> addPicked(uri) },
+                        onAddPicked = { uri -> stagePicked(uri) },
                         onCreateWithFiles = { text, uris -> createWithFiles(text, uris) },
                         dlConfirm = dlConfirm,
                         onDownloadConfirm = {
@@ -361,6 +377,10 @@ class MainActivity : ComponentActivity() {
                             val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                                 as android.content.ClipboardManager
                             cm.setPrimaryClip(android.content.ClipData.newPlainText("随记", text))
+                            // 自己写进剪贴板的链接不要在下一次进前台时弹回自己
+                            ClipboardLink.extract(text)?.let {
+                                prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, ClipboardLink.hash(it)).apply()
+                            }
                             showTip(if (text.isBlank()) "这条没有正文" else "已复制正文")
                         },
                         loadThumb = { n, name -> loadThumb(n, name) },
@@ -397,6 +417,12 @@ class MainActivity : ComponentActivity() {
                                 LinkInApp = it
                                 prefs.edit().putBoolean("link_inapp", it).apply()
                             },
+                            clipboardLinkPrompt = clipboardLinkPrompt,
+                            onClipboardLinkPrompt = {
+                                clipboardLinkPrompt = it
+                                prefs.edit().putBoolean(ClipboardLink.PREF_ENABLED, it).apply()
+                                if (!it) clipboardLink = null
+                            },
                             labels = labels,
                             onSaveLabels = { names -> saveLabels(names) },
                             cacheText = cacheText,
@@ -423,6 +449,7 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             bootstrap()
             maybeApplyShare()
+            maybeCheckClipboard()
         }
         consumeShareIntent(intent)
     }
@@ -447,16 +474,107 @@ class MainActivity : ComponentActivity() {
             oauth.email().takeIf { it.isNotBlank() }?.let { email = it }
             phase = Phase.READY
             refresh()
+            maybeCheckClipboard()
         }
         maybeApplyShare()
     }
 
+    override fun onStart() {
+        super.onStart()
+        clipboardCheckedThisForeground = false
+        // 冷启动和从后台回来都检查一次；刚切出去又马上切回来（<1.2s）不读，
+        // 避免窗口一失焦就触发 Android 系统的「已读取剪贴板」提示。
+        if (System.currentTimeMillis() - lastStopAt >= 1200L) {
+            scope.launch {
+                delay(350)
+                maybeCheckClipboard()
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 刚切出去又立刻切回来时不读，避免触发系统的「已读取剪贴板」提示。
+        if (hasFocus && System.currentTimeMillis() - lastStopAt >= 1200L) maybeCheckClipboard()
+    }
+
     override fun onStop() {
+        lastStopAt = System.currentTimeMillis()
         super.onStop()
         // 退到后台/被系统收走前一定收键盘、清焦点：Compose 的输入框状态不能跨进程/任务恢复，
         // 否则再进来光标还会在闪（用户报的就是这个）。
         hideIme()
         window.decorView.clearFocus()
+    }
+
+    /**
+     * 进入 App 时看一次剪贴板：只认「以链接为主体」的文本。
+     * 不监听剪贴板、不后台读；每次前台只查一次，同一链接只提示一次。
+     */
+    private fun maybeCheckClipboard() {
+        if (!clipboardLinkPrompt || clipboardCheckedThisForeground) return
+        if (phase != Phase.READY) return
+        // 正在编辑/回收站/设置里时不打扰，回到首页后的下一次前台再检查。
+        if (editor != null || trashOpen || settingsOpen) return
+
+        val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+            as? android.content.ClipboardManager ?: return
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
+        if (clip.itemCount == 0) return
+        clipboardCheckedThisForeground = true
+        val raw = runCatching {
+            (0 until clip.itemCount)
+                .joinToString("\n") { clip.getItemAt(it).coerceToText(this)?.toString().orEmpty() }
+        }.getOrDefault("")
+        val url = ClipboardLink.extract(raw) ?: return
+        val hash = ClipboardLink.hash(url)
+
+        // 已经提示过 / 已经在待办里：直接记住，不再弹。
+        if (prefs.getString(ClipboardLink.PREF_LAST_HASH, "").orEmpty() == hash) return
+        if (notes.any { n -> n.link?.url == url || n.text.contains(url) }) {
+            prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, hash).apply()
+            return
+        }
+
+        prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, hash).apply()
+        clipboardLink = url
+        clipboardLinkToken++
+    }
+
+    /** 底部提示条点「存成待办」：直接建一条链接卡片，不打开编辑页。 */
+    private fun createLinkFromClipboard(url: String) {
+        clipboardLink = null
+        val clean = LinkPreview.cleanUrl(url)
+        scope.launch {
+            try {
+                // 冷启动时可能缓存列表已经铺好、但 graph/folderId 还没建；这里补上，
+                // 保证点「存成待办」一定是直接建，不退化成让用户再编辑。
+                val g = graph ?: GraphClient(
+                    tokenProvider = { oauth.accessToken() },
+                    forceRefresh = { oauth.forceRefresh() }
+                ).also { graph = it }
+                val ids = getSharedPreferences("suiji_ids", MODE_PRIVATE)
+                val fid = folderId
+                    ?: withContext(Dispatchers.IO) {
+                        ids.getString("notes", null) ?: NotesRepo.resolveFolderId(g).also {
+                            ids.edit().putString("notes", it).apply()
+                        }
+                    }.also { folderId = it }
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.createLink(g, fid, "", LinkInfo(url = clean), noteCache())
+                }
+                notes = (notes.filterNot { it.itemId == saved.itemId } + saved).sortedWith(noteOrder)
+                trashOpen = false
+                viewer = null
+                showUndo("已存进待办") { trash(saved) }
+                resolveLinkAsync(saved)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                composerPrefill = url
+                composerPrefillToken = System.nanoTime()
+                showTip("这条链接没存上，已放进输入框")
+            }
+        }
     }
 
     private suspend fun bootstrap() {
@@ -498,14 +616,13 @@ class MainActivity : ComponentActivity() {
      */
     private fun refresh(clearBanner: Boolean = true, feedback: Boolean = false) {
         if (loadJob?.isActive == true) {
-            // 上一次还没回来：下拉手势已经收了，至少给个「在跑」的回执，别让人以为没反应
-            if (feedback) showTip("正在同步…")
+            // 上一次还没回来：下拉手势已经收了，静默复用这一轮，不再补 toast。
             return
         }
         loadJob = scope.launch {
             if (clearBanner) banner = null
-            // 下拉一触发就先给回执；不要等网络回来、也不要再为了「让按钮转够 700ms」硬压着。
-            if (feedback) showTip("正在同步…")
+            // 下拉触发的刷新不再往底部塞 toast；开始/结果都收进标题栏。
+            if (feedback) clearRefreshNotice()
             refreshing = true
             busy = true
             val before = notes.size + trashNotes.size
@@ -515,19 +632,20 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 failed = true
-                report(t)
+                // 下拉刷新的失败结果放标题栏，不再在输入框下面多挂一条 banner。
+                report(t, toBanner = !feedback)
             } finally {
                 refreshing = false
                 busy = false
-                // 下拉刷新的收尾回执：做完立刻给结论，不再人为延后。
                 if (feedback) {
                     val after = notes.size + trashNotes.size
-                    showTip(
+                    showRefreshNotice(
                         when {
-                            failed -> "刷新失败，已保留当前内容"
-                            after != before -> "刷新完成 · 共 $after 条"
+                            failed -> "刷新失败 · 下拉重试"
+                            after != before -> "已刷新 · 共 $after 条"
                             else -> "已是最新 · 共 $after 条"
-                        }
+                        },
+                        error = failed
                     )
                 }
                 // graph / 目录 id 这时才齐；分享进来的文件要等到这里才落地
@@ -680,7 +798,9 @@ class MainActivity : ComponentActivity() {
         val st = editor ?: return
         val trimmed = text.trim()
         val link = linkUrl?.trim().orEmpty()
-        if (trimmed.isEmpty() && link.isEmpty()) return
+        val pendingPicks = st.pending
+        val removedAtts = st.removed
+        if (st.note == null && trimmed.isEmpty() && link.isEmpty() && pendingPicks.isEmpty()) return
 
         // 保存前掐掉在飞的加载：否则那份「保存前的云端快照」回来会把刚改好的内容盖回去。
         loadJob?.cancel()
@@ -689,9 +809,10 @@ class MainActivity : ComponentActivity() {
 
         scope.launch {
             busy = true
+            editor = editor?.copy(status = null)
             try {
                 val linkChanged = st.note?.link?.url.orEmpty() != link
-                val saved = withContext(Dispatchers.IO) {
+                var saved = withContext(Dispatchers.IO) {
                     when {
                         st.note == null && link.isNotEmpty() ->
                             NotesRepo.createLink(g, fid, trimmed, LinkInfo(url = link), noteCache())
@@ -699,18 +820,98 @@ class MainActivity : ComponentActivity() {
                         else -> NotesRepo.update(g, st.note, trimmed, noteCache(), linkUrl = link)
                     }
                 }
-                val next = if (st.note == null) notes + saved
-                else notes.map { if (it.itemId == saved.itemId) saved else it }
-                notes = next.sortedWith(noteOrder)
-                hideIme()
-                editor = null
-                if (link.isNotEmpty() && linkChanged) resolveLinkAsync(saved)
+                if (st.note == null) {
+                    notes = (notes + saved).sortedWith(noteOrder)
+                } else {
+                    applyNote(saved)
+                }
+                var remainingPending = pendingPicks
+                var remainingRemoved = removedAtts
+                val failures = ArrayList<String>()
+                if (pendingPicks.isNotEmpty() || removedAtts.isNotEmpty()) {
+                    uploadLock.withLock {
+                        uploading = true
+                        val b = blobsFolder(g)
+
+                        // 先上新附件：成功后 note.atts 里已有新名字，后面摘旧附件不会撞名。
+                        for (p in pendingPicks) {
+                            var picked: Picked? = null
+                            try {
+                                val got = withContext(Dispatchers.IO) { readPicked(p.uri) }
+                                picked = got
+                                if (b == null) throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认「随记」已同步。")
+                                val before = saved
+                                saved = withContext(Dispatchers.IO) {
+                                    NotesRepo.addAttachment(
+                                        g, b, saved,
+                                        p.name.ifBlank { got.name },
+                                        p.mime.ifBlank { got.mime },
+                                        got.file, noteCache(), thumbCache()
+                                    )
+                                }
+                                applyNote(saved)
+                                val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
+                                if (added != null && got.size <= CACHE_ORIGINAL_MAX) {
+                                    // 缓存失败不能算上传失败，否则重试会重复上传同一个附件。
+                                    withContext(Dispatchers.IO) {
+                                        runCatching { cacheOriginal(saved.id, added, got.file.readBytes()) }
+                                    }
+                                }
+                                remainingPending = remainingPending.filterNot { it.uri == p.uri }
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                failures.add("「${p.name}」没传上：${t.message ?: t.javaClass.simpleName}")
+                            } finally {
+                                picked?.file?.delete()
+                            }
+                        }
+
+                        // 再摘旧附件：仍然只改 json 的 atts/removed，文件留在原处可恢复。
+                        for (att in removedAtts) {
+                            try {
+                                saved = withContext(Dispatchers.IO) {
+                                    NotesRepo.removeAttachment(g, b.orEmpty(), saved, att, noteCache(), thumbCache())
+                                }
+                                applyNote(saved)
+                                remainingRemoved = remainingRemoved.filterNot { it.id == att.id }
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                failures.add("「${att.name}」没摘下来：${t.message ?: t.javaClass.simpleName}")
+                            }
+                        }
+                    }
+                }
+
+                if (editor == null) {
+                    // 用户在上传途中退出了：正文/已成功的附件已经落库，这里只补一句提示。
+                    if (failures.isEmpty()) showTip("已保存") else showTip("正文已保存；${failures.size} 个附件没处理成功")
+                    return@launch
+                }
+
+                if (remainingPending.isEmpty() && remainingRemoved.isEmpty()) {
+                    hideIme()
+                    editor = null
+                    showTip(
+                        if (pendingPicks.isNotEmpty() || removedAtts.isNotEmpty()) "已保存，附件已更新"
+                        else "已保存"
+                    )
+                    if (link.isNotEmpty() && linkChanged) resolveLinkAsync(saved)
+                } else {
+                    editor = editor?.copy(
+                        note = saved,
+                        pending = remainingPending,
+                        removed = remainingRemoved,
+                        status = "正文已保存；${failures.size} 个附件没处理成功。失败项还在下面，点保存重试。"
+                    )
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 report(t)
+                editor = editor?.copy(status = "保存失败：${t.message ?: t.javaClass.simpleName}")
                 // 冲突时编辑器里是旧内容，留着只会反复 412，关掉让用户基于新内容重改
                 if (t is ConflictException) editor = null
             } finally {
+                uploading = false
                 busy = false
             }
         }
@@ -1501,42 +1702,75 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 相册/文件选择器回来的 uri：在 IO 线程读名字、类型、字节，再串行进上传队列。 */    private fun addPicked(uri: Uri) {
-        val g = graph ?: run { banner = "还在连接，稍等一下再试。"; return }
+    /**
+     * 编辑页选中的附件：这里只读名字/类型/大小，做一格本地占位，不碰网络。
+     * 真正读文件、上传、写 json 全部等到用户点「保存」。
+     */
+    private fun stagePicked(uri: Uri) {
+        if (busy) return
+        val st = editor ?: return
         scope.launch {
-            uploadLock.withLock {
-                val st = editor
-                val n = st?.note ?: run {
-                    banner = "先保存这条笔记，再往里加附件。"
-                    return@withLock
+            val pick = withContext(Dispatchers.IO) {
+                runCatching { readPickedMeta(uri) }.getOrNull()
+            }
+            if (pick == null) {
+                editor = editor?.let { cur ->
+                    if (cur.token == st.token) cur.copy(status = "读不到这个文件，换一个再试。") else cur
                 }
-                uploading = true
-                try {
-                    val picked = withContext(Dispatchers.IO) { readPicked(uri) }
-                    try {
-                        val b = blobsFolder(g)
-                            ?: throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认「随记」已同步。")
-                        val saved = withContext(Dispatchers.IO) {
-                            NotesRepo.addAttachment(g, b, n, picked.name, picked.mime, picked.file, noteCache(), thumbCache())
-                        }
-                        notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
-                        editor = editor?.let { if (it.note?.itemId == saved.itemId) it.copy(note = saved) else it }
-                        val added = saved.atts.firstOrNull { a -> n.atts.none { it.id == a.id } }
-                        if (added != null && picked.size <= CACHE_ORIGINAL_MAX) {
-                            cacheOriginal(saved.id, added, picked.file.readBytes())
-                        }
-                        showTip(if (added != null) "已添加 ${added.name}" else "已添加附件")
-                    } finally {
-                        picked.file.delete()
-                    }
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    report(t)
-                } finally {
-                    uploading = false
+                return@launch
+            }
+            editor = editor?.let { cur ->
+                when {
+                    cur.token != st.token -> cur
+                    cur.pending.any { it.uri == uri } -> cur
+                    else -> cur.copy(pending = cur.pending + pick, status = null)
                 }
             }
         }
+    }
+
+    /** 从编辑草稿里移除一个还没上传的占位附件；不产生任何云端写入。 */
+    private fun removePending(p: PendingPick) {
+        if (busy) return
+        editor = editor?.let { st ->
+            st.copy(pending = st.pending.filterNot { it.uri == p.uri }, status = null)
+        }
+    }
+
+    /** 标记移除一个旧附件：只在 EditorState.removed 里记一笔，等保存时再真正摘。 */
+    private fun stageAttRemove(a: Att) {
+        if (busy) return
+        editor = editor?.let { st ->
+            val belongs = st.note?.atts?.any { it.id == a.id } == true
+            if (belongs && st.removed.none { it.id == a.id }) {
+                st.copy(removed = st.removed + a, status = null)
+            } else st
+        }
+    }
+
+    /** 只取元数据；不打开输入流，所以选完不会“先读一遍再上传”。 */
+    private fun readPickedMeta(uri: Uri): PendingPick {
+        val mime = contentResolver.getType(uri)
+            ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(uri.lastPathSegment?.substringAfterLast('.', "").orEmpty())
+            ?: "application/octet-stream"
+        var name = ""
+        var size = -1L
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { c ->
+                    if (c.moveToFirst()) {
+                        name = c.getString(0).orEmpty()
+                        if (!c.isNull(1)) size = c.getLong(1)
+                    }
+                }
+        }
+        if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+        if (name.isBlank()) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+            name = "随记-${System.currentTimeMillis()}.$ext"
+        }
+        return PendingPick(uri, name, mime, size)
     }
 
     /**
@@ -1544,7 +1778,6 @@ class MainActivity : ComponentActivity() {
      * 摘完这条待办既没文字又没附件了 → 整条进回收站，而不是留在列表里当空壳。
      */
     private fun removeAttachment(n: Note, a: Att) {
-        attDeleteTarget = null
         val g = graph ?: return
         scope.launch {
             uploadLock.withLock {
@@ -1641,6 +1874,25 @@ class MainActivity : ComponentActivity() {
         snackbarUndo = false
         snackbarMsg = msg
         snackbarToken++
+    }
+
+    /** 下拉刷新结果：只在标题栏停一小会，不占底部 toast。 */
+    private fun showRefreshNotice(msg: String, error: Boolean = false) {
+        refreshNoticeJob?.cancel()
+        refreshNotice = msg
+        refreshNoticeError = error
+        refreshNoticeJob = scope.launch {
+            delay(2600L)
+            refreshNotice = null
+            refreshNoticeError = false
+        }
+    }
+
+    private fun clearRefreshNotice() {
+        refreshNoticeJob?.cancel()
+        refreshNoticeJob = null
+        refreshNotice = null
+        refreshNoticeError = false
     }
 
     private fun undoLast() {
@@ -2012,8 +2264,8 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 统一错误出口：冲突（412）时顺手刷新一遍，让列表回到云端最新状态。 */
-    private fun report(t: Throwable) {
-        banner = friendly(t)
+    private fun report(t: Throwable, toBanner: Boolean = true) {
+        if (toBanner) banner = friendly(t)
         when (t) {
             is ConflictException -> refresh(clearBanner = false)
             is AuthExpiredException -> {

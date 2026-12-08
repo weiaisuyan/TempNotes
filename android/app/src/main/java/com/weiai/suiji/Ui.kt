@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -308,6 +309,11 @@ internal val LineSoft = Color(0x16FFFFFF)
 internal val LineFaint = Color(0x0DFFFFFF)
 internal val Faint = Color(0x8AA2B8B0)
 
+/** 附件交互只走这一套时长，卡片、编辑页、输入框三处保持一致。 */
+private const val ATTACH_CONFIRM_MS = 120
+private val ATTACH_MOVE_SPEC = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
+private val ATTACH_SIZE_SPEC = tween<IntSize>(durationMillis = 220, easing = FastOutSlowInEasing)
+
 /** 优先级色板，和桌面端 NOTE_COLORS 同一套 10 色（红→灰），换了就不通用。
  *  真源放在 NotesRepo（labels.json 的索引与它一一对应），这里只留一个别名。 */
 internal val NOTE_COLORS = NotesRepo.NOTE_COLORS
@@ -321,12 +327,113 @@ enum class Phase { BOOT, LOGIN, READY }
  * 只按 note.itemId 做 key 时，连着改两条会复用同一份文本状态。
  * editMode = false 时是只读预览（桌面端点正文不进编辑态，点「编辑」才进）。
  */
+internal data class PendingPick(
+    val uri: Uri,
+    val name: String,
+    val mime: String,
+    val size: Long = -1L
+)
+
 internal data class EditorState(
     val note: Note?,
     val text: String,
     val token: Long = 0L,
-    val editMode: Boolean = false
+    val editMode: Boolean = false,
+    /** 编辑态里选进来、但还没在保存时上传的本机文件。 */
+    val pending: List<PendingPick> = emptyList(),
+    /** 编辑态里标记移除、但还没在保存时写云端的旧附件。 */
+    val removed: List<Att> = emptyList(),
+    /** 保存失败等提示，显示在编辑页附件区，不靠被 Dialog 盖住的底部条。 */
+    val status: String? = null
 )
+
+/**
+ * 附件格的位置让位动画：布局完成时记下新位置，和上一次位置做差，
+ * 先把自己画回旧位置，再滑到新位置。FlowRow 没有 LazyGrid 的 animateItem，
+ * 但这样不用改布局，也能在删掉中间一格时让后面的格子滑过去。
+ */
+@Composable
+private fun Modifier.attachmentPlacement(): Modifier {
+    val scope = rememberCoroutineScope()
+    var lastPos by remember { mutableStateOf<Offset?>(null) }
+    val shiftX = remember { Animatable(0f) }
+    val shiftY = remember { Animatable(0f) }
+    return this
+        .graphicsLayer {
+            translationX = shiftX.value
+            translationY = shiftY.value
+        }
+        .onGloballyPositioned { coords ->
+            val pos = coords.positionInParent()
+            val old = lastPos
+            lastPos = pos
+            if (old != null) {
+                val dx = old.x - pos.x
+                val dy = old.y - pos.y
+                if (abs(dx) > 0.5f || abs(dy) > 0.5f) {
+                    scope.launch {
+                        shiftX.snapTo(dx)
+                        shiftY.snapTo(dy)
+                        launch { shiftX.animateTo(0f, ATTACH_MOVE_SPEC) }
+                        launch { shiftY.animateTo(0f, ATTACH_MOVE_SPEC) }
+                    }
+                }
+            }
+        }
+}
+
+/** 缩略图里的确认层：AttTile 和 PendingTile 共用，保证三处删除手感完全一样。 */
+@Composable
+private fun AttachmentDeleteConfirm(
+    confirming: Boolean,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val a by animateFloatAsState(
+        targetValue = if (confirming) 1f else 0f,
+        animationSpec = tween(durationMillis = ATTACH_CONFIRM_MS, easing = FastOutSlowInEasing),
+        label = "attConfirmA"
+    )
+    if (a > 0.01f) {
+        Box(
+            modifier
+                .graphicsLayer {
+                    alpha = a
+                    scaleX = 0.94f + 0.06f * a
+                    scaleY = 0.94f + 0.06f * a
+                }
+                .background(Color(0xF20B0F0D).copy(alpha = 0.95f * a)),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("删除？", fontSize = 10.sp, color = Fg.copy(alpha = 0.9f))
+                Spacer(Modifier.height(5.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x1FFFFFFF))
+                            .semantics { contentDescription = "不删了" }
+                            .combinedClickable(onClick = onCancel),
+                        contentAlignment = Alignment.Center
+                    ) { Text("✕", fontSize = 10.sp, color = Fg.copy(alpha = 0.8f)) }
+                    Box(
+                        Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(Danger.copy(alpha = 0.30f))
+                            .border(1.dp, Danger.copy(alpha = 0.6f), CircleShape)
+                            .semantics { contentDescription = "确认删除" }
+                            .combinedClickable(onClick = onConfirm),
+                        contentAlignment = Alignment.Center
+                    ) { Text("✓", fontSize = 10.sp, color = Danger) }
+                }
+            }
+        }
+    }
+}
 
 internal fun stamp(ms: Long): String = if (ms <= 0L) "" else timeFmt.format(Date(ms))
 
@@ -385,6 +492,9 @@ internal fun SuijiApp(
     purgeTarget: Note?,
     busy: Boolean,
     refreshing: Boolean,
+    /** 下拉刷新结果，显示在标题栏；null 表示当前没有结果提示。 */
+    refreshNotice: String? = null,
+    refreshNoticeError: Boolean = false,
     labels: NotesRepo.Labels,
     /** 分类条长按拖动后写回新的 order（和桌面共用同一份 labels.json） */
     onLabelOrder: (List<Int>) -> Unit = {},
@@ -404,6 +514,10 @@ internal fun SuijiApp(
     onDownloadAtt: (Note, Att) -> Unit,
     onCancelDownload: (Note, Att) -> Unit,
     banner: String?,
+    clipboardLink: String? = null,
+    clipboardLinkToken: Long = 0L,
+    onClipboardLinkAdd: (String) -> Unit = {},
+    onClipboardLinkDismiss: () -> Unit = {},
     editor: EditorState?,
     deleteTarget: Note?,
     viewer: Pair<Note, String>?,
@@ -455,12 +569,12 @@ internal fun SuijiApp(
     cleanConfirm: Boolean,
     onCleanConfirm: () -> Unit,
     onCleanCancel: () -> Unit,
-    attDeleteTarget: Pair<Note, Att>?,
-    onAttDeleteRequest: (Note, Att) -> Unit,
     /** 卡片上「附件管理模式」里确认删除：直接删，不再走弹窗确认（确认已经在缩略图里做过） */
     onAttDeleteNow: (Note, Att) -> Unit = { _, _ -> },
-    onAttDeleteConfirm: () -> Unit,
-    onAttDeleteCancel: () -> Unit,
+    /** 编辑页里标记移除旧附件：只改 EditorState.removed，点保存才写云端 */
+    onStageAttRemove: (Att) -> Unit = {},
+    /** 编辑页里移除还没上传的新附件：只改 EditorState.pending */
+    onRemovePending: (PendingPick) -> Unit = {},
     uploading: Boolean,
     onAddPicked: (Uri) -> Unit,
     /** 输入框加号：拿当前文字 + 选中的本地文件，建一条带附件的笔记 */
@@ -522,6 +636,12 @@ internal fun SuijiApp(
         if (r == SnackbarResult.ActionPerformed && snackbarUndo) onUndo()
     }
 
+    LaunchedEffect(clipboardLink, clipboardLinkToken) {
+        val shown = clipboardLink ?: return@LaunchedEffect
+        delay(5000)
+        if (clipboardLink == shown) onClipboardLinkDismiss()
+    }
+
     Box(Modifier.fillMaxSize().background(Bg)) {
         Column(
             Modifier.fillMaxSize().safeDrawingPadding()
@@ -541,6 +661,8 @@ internal fun SuijiApp(
                     trashCount = trashNotes.size + trashAtts.size,
                     busy = busy,
                     refreshing = refreshing,
+                    refreshNotice = refreshNotice,
+                    refreshNoticeError = refreshNoticeError,
                     labels = labels,
                     onLabelOrder = onLabelOrder,
                     onPrefetchMedia = onPrefetchMedia,
@@ -635,7 +757,8 @@ internal fun SuijiApp(
                                     onPin = onPin,
                                     onDone = onDone,
                                     onColor = onColor,
-                                    onAttDelete = onAttDeleteRequest,
+                                    onStageRemove = onStageAttRemove,
+                                    onRemovePending = onRemovePending,
                                     uploading = uploading,
                                     onAddPicked = onAddPicked,
                                     loadThumb = loadThumb,
@@ -712,6 +835,69 @@ internal fun SuijiApp(
             }
         }
 
+        // 进入 App 时剪贴板里有链接：底部弱提示条，5 秒自动收；不挡输入、不弹窗。
+        AnimatedVisibility(
+            visible = clipboardLink != null && editor == null && !trashOpen,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = 72.dp),
+            enter = slideInVertically(animationSpec = tween(200)) { it } + fadeIn(tween(160)),
+            exit = slideOutVertically(animationSpec = tween(180)) { it } + fadeOut(tween(140))
+        ) {
+            val link = clipboardLink ?: return@AnimatedVisibility
+            Surface(
+                color = Color(0xF21B1B1B),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, LineSoft),
+                shadowElevation = 10.dp
+            ) {
+                Row(
+                    Modifier
+                        .widthIn(max = 560.dp)
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(Accent.copy(alpha = 0.85f))
+                    )
+                    Spacer(Modifier.width(9.dp))
+                    Text(
+                        "剪贴板里有链接，要存成待办吗？",
+                        color = Fg,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "存成待办",
+                        color = Accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .padding(start = 10.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .combinedClickable { onClipboardLinkAdd(link) }
+                            .padding(horizontal = 6.dp, vertical = 5.dp)
+                    )
+                    Text(
+                        "先不用",
+                        color = Sub,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .combinedClickable { onClipboardLinkDismiss() }
+                            .padding(horizontal = 6.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
         // App 内链接查看器（设置里选了「在 App 内打开」时走这里）
         LinkViewerUrl?.let { url ->
             LinkViewer(url) { LinkViewerUrl = null }
@@ -757,14 +943,6 @@ internal fun SuijiApp(
                 size = a.size,
                 onCancel = onDownloadCancel,
                 onConfirm = onDownloadConfirm
-            )
-        }
-
-        attDeleteTarget?.let { (n, a) ->
-            ConfirmRemoveAttDialog(
-                name = a.name,
-                onCancel = onAttDeleteCancel,
-                onConfirm = onAttDeleteConfirm
             )
         }
 
@@ -874,6 +1052,8 @@ private fun HomePane(
     trashCount: Int,
     busy: Boolean,
     refreshing: Boolean,
+    refreshNotice: String? = null,
+    refreshNoticeError: Boolean = false,
     syncLoaded: Int,
     syncTotal: Int,
     /** 附件下载进度（按附件 id）：只驱动那个文件格里的圆环，不在顶部挂条。 */
@@ -1321,6 +1501,8 @@ private fun HomePane(
             count = notes.size,
             busy = busy,
             refreshing = refreshing,
+            refreshNotice = refreshNotice,
+            refreshNoticeError = refreshNoticeError,
             onLogout = onLogout,
             batchMode = batchMode,
             selectedCount = selected.size,
@@ -2357,6 +2539,8 @@ private fun SlimBar(
     count: Int,
     busy: Boolean,
     refreshing: Boolean = false,
+    refreshNotice: String? = null,
+    refreshNoticeError: Boolean = false,
     onLogout: () -> Unit,
     sortMode: Boolean = false,
     onSortDone: () -> Unit = {},
@@ -2466,6 +2650,24 @@ private fun SlimBar(
         Spacer(Modifier.width(10.dp))
         BatchIconButton(active = false, onClick = onToggleBatch)
         Spacer(Modifier.weight(1f))
+        // 下拉刷新结果只在这里停一小会；刷新进行中仍用三点呼吸，不再往底部塞 toast。
+        androidx.compose.animation.AnimatedVisibility(
+            visible = refreshNotice != null && !refreshing,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(180))
+        ) {
+            Text(
+                refreshNotice.orEmpty(),
+                fontSize = 10.5.sp,
+                color = if (refreshNoticeError) Danger else Sub,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier
+                    .widthIn(max = 124.dp)
+                    .padding(end = 8.dp)
+            )
+        }
         // 刷新状态只用标题栏的三点呼吸动画表达，不再放「同步中…」这类文字。
         // 固定 24dp 槽位，动画出现/消失时头像不会左右跳。
         Box(
@@ -2721,6 +2923,8 @@ internal fun SettingsSheet(
     /** 链接默认打开方式：false = 系统浏览器，true = App 内 WebView */
     linkInApp: Boolean,
     onLinkInApp: (Boolean) -> Unit,
+    clipboardLinkPrompt: Boolean,
+    onClipboardLinkPrompt: (Boolean) -> Unit,
     labels: NotesRepo.Labels,
     onSaveLabels: (List<String>) -> Unit,
     cacheText: String,
@@ -2932,6 +3136,12 @@ internal fun SettingsSheet(
                     SGroup("操作习惯") {
                         SSwitchRow("左右滑切换完成 / 待办", "关掉后只能点左边的勾或长按菜单改状态", swipeToDone, onSwipeToDone)
                         SSwitchRow("10MB 以下的附件自动下载", "关掉后所有文件都要点一下才下", autoDl, onAutoDl)
+                        SSwitchRow(
+                            "剪贴板链接提醒",
+                            "进入 App 时，剪贴板里是链接就在底部提示存成待办",
+                            clipboardLinkPrompt,
+                            onClipboardLinkPrompt
+                        )
 
                         // 链接打开方式：两枚小胶囊，当前选中的那枚带主色底。
                         // 桌面端没有这一项 —— 桌面上点了就是交给系统浏览器，手机才需要「留在 App 里」。
@@ -3077,21 +3287,40 @@ private fun Composer(
     // 加号 = 添加手机本地文件（任意类型，可多选）。桌面端的截图识别手机上不需要。
     val ctx = LocalContext.current
     var pending by remember { mutableStateOf<List<Pair<Uri, String>>>(emptyList()) }
+    var pendingConfirm by remember { mutableStateOf<String?>(null) }
+    var addMenu by remember { mutableStateOf(false) }
     LaunchedEffect(clearToken) {
-        if (clearToken > 0) pending = emptyList()
+        if (clearToken > 0) {
+            pending = emptyList()
+            pendingConfirm = null
+        }
     }
+    // 编辑页的“图片视频”和“文件”两个入口，在输入框这里也各给一个，选完都只占位。
+    fun nameOf(u: Uri): String {
+        val nm = runCatching {
+            ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull().orEmpty()
+        return nm.ifBlank {
+            u.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "文件" }
+        }
+    }
+    fun addPending(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val named = uris.map { u -> u to nameOf(u) }
+        pending = (pending + named)
+            .distinctBy { it.first.toString() }
+            .take(9)
+    }
+    val mediaPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(9)
+    ) { uris -> addPending(uris) }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            val named = uris.map { u ->
-                val nm = runCatching {
-                    ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-                }.getOrNull().orEmpty()
-                u to nm.ifBlank { u.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "文件" } }
-            }
-            pending = (pending + named).take(9)
+    ) { uris -> addPending(uris) }
+    LaunchedEffect(pending) {
+        if (pendingConfirm != null && pending.none { it.first.toString() == pendingConfirm }) {
+            pendingConfirm = null
         }
     }
     // 有占位文件时「新建」= 文字 + 附件一起建
@@ -3100,6 +3329,7 @@ private fun Composer(
         if (pending.isNotEmpty()) {
             onCreateWithFiles(v, pending.map { it.first })
             pending = emptyList()
+            pendingConfirm = null
             onClear()
         } else if (v.isNotEmpty()) {
             onCreate()
@@ -3156,26 +3386,46 @@ private fun Composer(
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
                 )
-                // 加号 = 添加手机本地文件；新建走 Enter 或下面那行提示
+                // 加号：图片/视频和文件两个入口，跟编辑页的「＋图片视频 / ＋文件」对齐
                 Box(
                     Modifier
                         .padding(start = 6.dp, end = 2.dp, bottom = 9.dp)
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(Color(0x14FFFFFF))
-                        .semantics { contentDescription = "添加手机文件" }
-                        .combinedClickable(onClick = {
-                            filePicker.launch(arrayOf("*/*"))
-                        }),
-                    contentAlignment = Alignment.Center
                 ) {
-                    Canvas(Modifier.size(15.dp)) {
-                        val c = Fg.copy(alpha = 0.72f)
-                        val sw = 1.7.dp.toPx()
-                        drawLine(c, Offset(size.width * 0.5f, size.height * 0.16f),
-                            Offset(size.width * 0.5f, size.height * 0.84f), sw, StrokeCap.Round)
-                        drawLine(c, Offset(size.width * 0.16f, size.height * 0.5f),
-                            Offset(size.width * 0.84f, size.height * 0.5f), sw, StrokeCap.Round)
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Color(0x14FFFFFF))
+                            .semantics { contentDescription = "添加图片视频或文件" }
+                            .combinedClickable(onClick = { addMenu = true }),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Canvas(Modifier.size(15.dp)) {
+                            val c = Fg.copy(alpha = 0.72f)
+                            val sw = 1.7.dp.toPx()
+                            drawLine(c, Offset(size.width * 0.5f, size.height * 0.16f),
+                                Offset(size.width * 0.5f, size.height * 0.84f), sw, StrokeCap.Round)
+                            drawLine(c, Offset(size.width * 0.16f, size.height * 0.5f),
+                                Offset(size.width * 0.84f, size.height * 0.5f), sw, StrokeCap.Round)
+                        }
+                    }
+                    DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("图片 / 视频", fontSize = 12.5.sp, color = Fg) },
+                            onClick = {
+                                addMenu = false
+                                mediaPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                )
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("文件", fontSize = 12.5.sp, color = Fg) },
+                            onClick = {
+                                addMenu = false
+                                filePicker.launch(arrayOf("*/*"))
+                            }
+                        )
                     }
                 }
             }
@@ -3185,16 +3435,26 @@ private fun Composer(
                 FlowRow(
                     Modifier
                         .fillMaxWidth()
+                        .animateContentSize(animationSpec = ATTACH_SIZE_SPEC)
                         .padding(start = 13.dp, end = 6.dp, bottom = 9.dp, top = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(9.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    pending.forEachIndexed { idx, (uri, nm) ->
-                        PendingTile(
-                            uri = uri,
-                            name = nm,
-                            onRemove = { pending = pending.filterIndexed { i, _ -> i != idx } }
-                        )
+                    pending.forEach { (uri, nm) ->
+                        key(uri.toString()) {
+                            val cid = uri.toString()
+                            PendingTile(
+                                uri = uri,
+                                name = nm,
+                                confirming = pendingConfirm == cid,
+                                onAskRemove = { pendingConfirm = cid },
+                                onCancelRemove = { pendingConfirm = null },
+                                onConfirmRemove = {
+                                    pendingConfirm = null
+                                    pending = pending.filterNot { it.first == uri }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -3226,6 +3486,7 @@ private fun Composer(
                         .semantics { contentDescription = "清除输入" }
                         .combinedClickable(onClick = {
                             pending = emptyList()
+                            pendingConfirm = null
                             onClear()
                         })
                         .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -3768,52 +4029,56 @@ private fun NoteRow(
                     // 跟桌面 .atts{flex-wrap:wrap} 一致：附件换行铺开，不做横向滚动。
                     // 原来这里是 horizontalScroll，把横向手势全吃掉，带附件的卡片根本滑不动。
                     FlowRow(
-                        Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth().animateContentSize(animationSpec = ATTACH_SIZE_SPEC),
                         horizontalArrangement = Arrangement.spacedBy(9.dp),
                         verticalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
-                        images.forEachIndexed { i, a ->
-                            AttTile(
-                                note, a, false,
-                                onClick = {
-                                    if (batchMode) onSelect()
-                                    else if (!attManage) onOpenMedia(a.id)
-                                },
-                                loadThumb = loadThumb,
-                                dl = dlProgress[a.id],
-                                cached = isAttCached(a),
-                                onDownload = { onDownloadAtt(a) },
-                                onCancelDl = { onCancelDownload(a) },
-                                onShare = { ShareAttHandler(note, a) },
-                                manage = attManage && !batchMode,
-                                confirming = attConfirm == a.id,
-                                onAskDelete = { attConfirm = a.id },
-                                onCancelDelete = { attConfirm = null },
-                                onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) }
-                            )
+                        images.forEach { a ->
+                            key(a.id) {
+                                AttTile(
+                                    note, a, false,
+                                    onClick = {
+                                        if (batchMode) onSelect()
+                                        else if (!attManage) onOpenMedia(a.id)
+                                    },
+                                    loadThumb = loadThumb,
+                                    dl = dlProgress[a.id],
+                                    cached = isAttCached(a),
+                                    onDownload = { onDownloadAtt(a) },
+                                    onCancelDl = { onCancelDownload(a) },
+                                    onShare = { ShareAttHandler(note, a) },
+                                    manage = attManage && !batchMode,
+                                    confirming = attConfirm == a.id,
+                                    onAskDelete = { attConfirm = a.id },
+                                    onCancelDelete = { attConfirm = null },
+                                    onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) }
+                                )
+                            }
                         }
                         files.forEach { a ->
-                            AttTile(
-                                note, a, true,
-                                onClick = {
-                                    if (batchMode) onSelect()
-                                    else if (!attManage) {
-                                        // 视频不用先落到本地再交给外部播放器：直接进预览器
-                                        if (isVideoName(a.name)) onOpenMedia(a.id) else onOpenFile(a)
-                                    }
-                                },
-                                loadThumb = loadThumb,
-                                dl = dlProgress[a.id],
-                                cached = isAttCached(a),
-                                onDownload = { onDownloadAtt(a) },
-                                onCancelDl = { onCancelDownload(a) },
-                                onShare = { ShareAttHandler(note, a) },
-                                manage = attManage && !batchMode,
-                                confirming = attConfirm == a.id,
-                                onAskDelete = { attConfirm = a.id },
-                                onCancelDelete = { attConfirm = null },
-                                onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) }
-                            )
+                            key(a.id) {
+                                AttTile(
+                                    note, a, true,
+                                    onClick = {
+                                        if (batchMode) onSelect()
+                                        else if (!attManage) {
+                                            // 视频不用先落到本地再交给外部播放器：直接进预览器
+                                            if (isVideoName(a.name)) onOpenMedia(a.id) else onOpenFile(a)
+                                        }
+                                    },
+                                    loadThumb = loadThumb,
+                                    dl = dlProgress[a.id],
+                                    cached = isAttCached(a),
+                                    onDownload = { onDownloadAtt(a) },
+                                    onCancelDl = { onCancelDownload(a) },
+                                    onShare = { ShareAttHandler(note, a) },
+                                    manage = attManage && !batchMode,
+                                    confirming = attConfirm == a.id,
+                                    onAskDelete = { attConfirm = a.id },
+                                    onCancelDelete = { attConfirm = null },
+                                    onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) }
+                                )
+                            }
                         }
                     }
                 }
@@ -4056,13 +4321,21 @@ private fun PinBadge(pinned: Boolean, visible: Boolean, modifier: Modifier = Mod
  * 差别只有一处：文件还在本机、没有「下载」概念，所以这里只出「删除」这一颗。
  */
 @Composable
-private fun PendingTile(uri: Uri, name: String, onRemove: () -> Unit) {
+private fun PendingTile(
+    uri: Uri,
+    name: String,
+    confirming: Boolean,
+    onAskRemove: () -> Unit,
+    onCancelRemove: () -> Unit,
+    onConfirmRemove: () -> Unit
+) {
     val ctx = LocalContext.current
     val thumb = remember(uri) { decodeUriThumb(ctx, uri) }
     val (base, ext) = remember(name) { splitAttName(name) }
     Column(
         Modifier
             .width(72.dp)
+            .attachmentPlacement()
             .semantics { contentDescription = "待添加 $name" },
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -4089,7 +4362,7 @@ private fun PendingTile(uri: Uri, name: String, onRemove: () -> Unit) {
                     .align(Alignment.TopEnd)
                     .size(30.dp)
                     .semantics { contentDescription = "移除 $name" }
-                    .combinedClickable(onClick = onRemove)
+                    .combinedClickable(onClick = onAskRemove)
             ) {
                 Box(
                     Modifier
@@ -4115,6 +4388,12 @@ private fun PendingTile(uri: Uri, name: String, onRemove: () -> Unit) {
                     }
                 }
             }
+            AttachmentDeleteConfirm(
+                confirming = confirming,
+                onCancel = onCancelRemove,
+                onConfirm = onConfirmRemove,
+                modifier = Modifier.matchParentSize()
+            )
         }
         Row(
             Modifier.width(72.dp).padding(top = 4.dp),
@@ -4193,6 +4472,7 @@ private fun AttTile(
     Column(
         Modifier
             .width(72.dp)
+            .attachmentPlacement()
             .semantics { contentDescription = (if (isFileTile) "附件 " else "图片 ") + att.name }
             .combinedClickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -4259,40 +4539,13 @@ private fun AttTile(
                 animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow),
                 label = "delS"
             )
-            if (confirming) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .background(Color(0xF20B0F0D)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("删除？", fontSize = 10.sp, color = Fg.copy(alpha = 0.9f))
-                        Spacer(Modifier.height(5.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(
-                                Modifier
-                                    .size(24.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0x1FFFFFFF))
-                                    .semantics { contentDescription = "不删了" }
-                                    .combinedClickable(onClick = onCancelDelete),
-                                contentAlignment = Alignment.Center
-                            ) { Text("✕", fontSize = 10.sp, color = Fg.copy(alpha = 0.8f)) }
-                            Box(
-                                Modifier
-                                    .size(24.dp)
-                                    .clip(CircleShape)
-                                    .background(Danger.copy(alpha = 0.30f))
-                                    .border(1.dp, Danger.copy(alpha = 0.6f), CircleShape)
-                                    .semantics { contentDescription = "确认删除" }
-                                    .combinedClickable(onClick = onConfirmDelete),
-                                contentAlignment = Alignment.Center
-                            ) { Text("✓", fontSize = 10.sp, color = Danger) }
-                        }
-                    }
-                }
-            } else if (delA > 0.01f) {
+            AttachmentDeleteConfirm(
+                confirming = confirming,
+                onCancel = onCancelDelete,
+                onConfirm = onConfirmDelete,
+                modifier = Modifier.matchParentSize()
+            )
+            if (!confirming && delA > 0.01f) {
                 // C「贴角扇形」，视觉 19dp（只占 26%），点击热区给到 30dp —— 看得见的小，点得着的大。
                 Box(
                     Modifier
@@ -4667,7 +4920,10 @@ private fun EditorPage(
     onPin: (Note) -> Unit,
     onDone: (Note) -> Unit,
     onColor: (Note, String) -> Unit,
-    onAttDelete: (Note, Att) -> Unit,
+    /** 编辑态里标记移除旧附件：只改本地草稿，点保存才写云端。 */
+    onStageRemove: (Att) -> Unit,
+    /** 编辑态里移除还没上传的新附件：只从草稿里拿掉。 */
+    onRemovePending: (PendingPick) -> Unit,
     uploading: Boolean,
     onAddPicked: (Uri) -> Unit,
     /** 附件缩略图：和卡片列表同一个 loader，编辑页里看到的图和列表里一模一样 */
@@ -4686,11 +4942,14 @@ private fun EditorPage(
     var showLinkEdit by remember(state.token) { mutableStateOf(note?.link != null) }
     val hasLink = note?.link != null
     val dirty = editing && (text != initialBody || showLinkEdit != hasLink ||
-        (showLinkEdit && linkValue.trim() != note?.link?.url.orEmpty()))
+        (showLinkEdit && linkValue.trim() != note?.link?.url.orEmpty()) ||
+        state.pending.isNotEmpty() || state.removed.isNotEmpty())
     var confirmDiscard by remember { mutableStateOf(false) }
     var colorOpen by remember { mutableStateOf(false) }
     /** 编辑页里正在问「这个附件删不删」的那一格：和卡片里同一套贴图确认，不弹窗 */
-    var attConfirm by remember(state.note?.itemId) { mutableStateOf<String?>(null) }
+    var attConfirm by remember(state.token) { mutableStateOf<String?>(null) }
+    /** 编辑态里真正显示在网格中的旧附件：去掉已标记移除的。 */
+    val visibleAtts = note?.atts.orEmpty().filterNot { a -> state.removed.any { it.id == a.id } }
     val focus = remember { FocusRequester() }
     // 编辑页在 Dialog 自己的窗口里，根界面的 clearFocus 管不到它；这里再收一次，
     // 否则编辑到一半切后台再回来，正文光标还会在闪。
@@ -4704,7 +4963,7 @@ private fun EditorPage(
         onDispose { editorLifecycle.lifecycle.removeObserver(obs) }
     }
 
-    // 相册可以一次挑多张（手机拍照后批量加最常用）；文件走系统文档选择器
+    // 图片/视频同一入口；文件走系统文档选择器。选完只占位，不在这里上传。
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(9)
     ) { uris -> uris.forEach { onAddPicked(it) } }
@@ -4736,7 +4995,7 @@ private fun EditorPage(
             Text(if (dirty) "未保存" else "", fontSize = 11.sp, color = Faint)
             Spacer(Modifier.weight(1f))
             if (editing) {
-                val canSave = (text.isNotBlank() || (showLinkEdit && linkValue.isNotBlank())) && !busy
+                val canSave = dirty && !busy
                 TextButton(onClick = {
                     val url = when {
                         showLinkEdit -> linkValue.trim()
@@ -4849,7 +5108,7 @@ private fun EditorPage(
             }
         }
 
-        // 附件：编辑态也照常显示 —— 能加新的、也能删旧的（桌面端编辑时附件区同样在）
+        // 附件：编辑态也照常显示 —— 能加新的、也能标记删旧的；点保存才真正写云端
         note?.let { n ->
             HorizontalDivider(color = LineFaint)
             Column(
@@ -4858,8 +5117,15 @@ private fun EditorPage(
                     .verticalScroll(rememberScrollState())
                     .padding(start = 20.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
             ) {
+                val totalAtts = visibleAtts.size + state.pending.size
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (n.atts.isEmpty()) "附件" else "附件 ${n.atts.size}", fontSize = 10.5.sp, color = Faint)
+                    Text(
+                        buildString {
+                            append(if (totalAtts == 0) "附件" else "附件 $totalAtts")
+                            if (state.removed.isNotEmpty()) append(" · 待移除 ${state.removed.size}")
+                        },
+                        fontSize = 10.5.sp, color = Faint
+                    )
                     if (uploading) {
                         Spacer(Modifier.width(8.dp))
                         CircularProgressIndicator(Modifier.size(11.dp), Accent, strokeWidth = 1.6.dp)
@@ -4867,18 +5133,30 @@ private fun EditorPage(
                         Text("正在上传…", fontSize = 10.5.sp, color = Accent)
                     }
                     Spacer(Modifier.weight(1f))
-                    FootAction("＋ 图片") {
-                        if (!uploading) imagePicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }
-                    FootAction("＋ 文件") {
-                        if (!uploading) docPicker.launch(arrayOf("*/*"))
+                    if (editing) {
+                        FootAction("＋ 图片视频") {
+                            if (!uploading && !busy) imagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        }
+                        FootAction("＋ 文件") {
+                            if (!uploading && !busy) docPicker.launch(arrayOf("*/*"))
+                        }
                     }
                 }
-                if (n.atts.isEmpty()) {
+                state.status?.let { msg ->
                     Text(
-                        "还没有附件。点上面「＋ 图片」可以拍照或从相册挑，大小不限。",
+                        msg,
+                        fontSize = 10.5.sp,
+                        color = Danger,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(top = 3.dp, bottom = 1.dp)
+                    )
+                }
+                if (visibleAtts.isEmpty() && state.pending.isEmpty()) {
+                    Text(
+                        if (state.removed.isNotEmpty()) "附件都已标记移除，点保存后生效。"
+                        else "还没有附件。点上面「＋ 图片视频」可以从相册挑，也可以选文件。",
                         fontSize = 11.sp,
                         color = Faint,
                         lineHeight = 17.sp,
@@ -4886,33 +5164,54 @@ private fun EditorPage(
                     )
                 }
                 // 和列表卡片同一套：72dp 缩略图 + 右上角贴角删除键（点一下在格子里二次确认）。
-                // 原来是「图片/文件 + 文件名 + ✕」的横条列表，跟列表里的样子完全两套，已经统一掉。
+                // 编辑态点确认只改草稿，点保存才把「新增/移除」一起写云端。
                 FlowRow(
-                    Modifier.fillMaxWidth().padding(top = 8.dp),
+                    Modifier.fillMaxWidth()
+                        .animateContentSize(animationSpec = ATTACH_SIZE_SPEC)
+                        .padding(top = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(9.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    n.atts.forEach { a ->
-                        AttTile(
-                            note = n,
-                            att = a,
-                            isFileTile = !a.isImage,
-                            onClick = {
-                            if (a.isImage || isVideoName(a.name)) onOpenMedia(n, a.id) else onOpenFile(n, a)
-                        },
-                            loadThumb = loadThumb,
-                            dl = dlProgress[a.id],
-                            cached = isAttCached(n, a),
-                            onDownload = { onDownloadAtt(n, a) },
-                            onCancelDl = { onCancelDownload(n, a) },
-                            onShare = { ShareAttHandler(n, a) },
-                            // 编辑页常驻删除键：这里本来就是「改」的地方，不用再点一下卡片进管理模式
-                            manage = true,
-                            confirming = attConfirm == a.id,
-                            onAskDelete = { attConfirm = a.id },
-                            onCancelDelete = { attConfirm = null },
-                            onConfirmDelete = { attConfirm = null; if (!uploading) onAttDelete(n, a) }
-                        )
+                    visibleAtts.forEach { a ->
+                        key(a.id) {
+                            AttTile(
+                                note = n,
+                                att = a,
+                                isFileTile = !a.isImage,
+                                onClick = {
+                                    if (a.isImage || isVideoName(a.name)) onOpenMedia(n, a.id) else onOpenFile(n, a)
+                                },
+                                loadThumb = loadThumb,
+                                dl = dlProgress[a.id],
+                                cached = isAttCached(n, a),
+                                onDownload = { onDownloadAtt(n, a) },
+                                onCancelDl = { onCancelDownload(n, a) },
+                                onShare = { ShareAttHandler(n, a) },
+                                manage = editing,
+                                confirming = attConfirm == "att:${a.id}",
+                                onAskDelete = { if (editing) attConfirm = "att:${a.id}" },
+                                onCancelDelete = { attConfirm = null },
+                                onConfirmDelete = {
+                                    attConfirm = null
+                                    if (editing && !uploading && !busy) onStageRemove(a)
+                                }
+                            )
+                        }
+                    }
+                    state.pending.forEach { p ->
+                        key(p.uri.toString()) {
+                            PendingTile(
+                                uri = p.uri,
+                                name = p.name,
+                                confirming = attConfirm == "pick:${p.uri}",
+                                onAskRemove = { attConfirm = "pick:${p.uri}" },
+                                onCancelRemove = { attConfirm = null },
+                                onConfirmRemove = {
+                                    attConfirm = null
+                                    if (!uploading && !busy) onRemovePending(p)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -5524,23 +5823,6 @@ private fun ConfirmCleanDialog(count: Int, onCancel: () -> Unit, onConfirm: () -
             )
         },
         confirmButton = { TextButton(onClick = onConfirm) { Text("清理 $count 条", fontSize = 13.sp, color = Danger) } },
-        dismissButton = { TextButton(onClick = onCancel) { Text("取消", fontSize = 13.sp, color = Sub) } }
-    )
-}
-
-@Composable
-private fun ConfirmRemoveAttDialog(name: String, onCancel: () -> Unit, onConfirm: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onCancel,
-        containerColor = Color(0xFF10140F),
-        title = { Text("移除这个附件？", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Fg) },
-        text = {
-            Text(
-                "「$name」会从这条待办上摘下来放进回收站，文件不删；笔记正文不受影响。",
-                fontSize = 13.sp, lineHeight = 20.sp, color = Sub
-            )
-        },
-        confirmButton = { TextButton(onClick = onConfirm) { Text("移入回收站", fontSize = 13.sp, color = Danger) } },
         dismissButton = { TextButton(onClick = onCancel) { Text("取消", fontSize = 13.sp, color = Sub) } }
     )
 }

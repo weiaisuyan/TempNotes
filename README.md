@@ -76,6 +76,7 @@ settings.json       配色、置顶、开机自启等
 
 ## 版本记录
 
+- **v2851.14 / Android 0.9.21**（2026-12-08）**进入 App 时剪贴板链接弱提示**。Android 冷启动或从后台回来时只读一次剪贴板；剪贴板里是一条链接，就在底部弹一条非模态细提示条，约 5 秒自动消失，不挡输入。点「存成待办」直接建链接卡片，不打开编辑页；卡片自动补标题/作者，并给「撤销」入口。点「先不用」只收起。同一链接、已经在待办里的链接只提示一次；设置 → 操作习惯新增「剪贴板链接提醒」开关，关掉后不再读取剪贴板。刚切出去又马上切回来（<1.2 秒）不读，避免 Android 13+ 频繁弹系统剪贴板提示。桌面端本版仅版本号跟进，无功能改动。
 - **v2851.13**（2026-12-08）**短卡竖线长度不动、整体下移 4px（只改桌面端）**。桌面第一条待办约 80px 高，固定 `top:44px / bottom:28px` 会只剩 8px；现在矮卡顶边从 44 降到 38、底边从 28 放到 24，长度保持约 18px，整体下移 4px；长卡仍是 44/28。Android 色条不动。
 - **v2851.10**（2026-12-08）**已删笔记文件不再打开**。继续解析 6284 dump 的主线程栈，`CreateFileW` 的目标不是附件，而是 `notes\1ef58576d38f4a77aecf54105ec70049.json`；同一 id 的墓碑 `deleted\1ef585...json` 在 12:33:07 已写，说明 `PullFromDiskCore` 仍先 `File.OpenRead` 再判墓碑，OneDrive 没落地的已删文件把 UI 线程挂住。现在 `Load` / `PullFromDiskCore` 先读墓碑并按 id 跳过已删笔记文件，`TryReadNote` 遇到云端占位（`RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS` / `Offline`）直接跳过；`DeleteNoteFile`、`WriteAtomic`、`WriteChanged`、`ReadSharedBytes`、`ReadTombstoneFiles`、冲突副本整理也都加了云端占位保护。普通 pinned + reparse 的本地笔记（本机 114 条属性均为 0x80420）不受影响，不会把 0x400 当成云端。
 - **v2851.9**（2026-12-08）**文件图标生成移出 UI 线程**。笔记本卡死 dump（6284，446MB）的主线程栈落在 `KERNELBASE!CreateFileW` / `mscorlib`，不是 `EndDeferWindowPos`：`ToDto` 每次 `PushAll` 都对文件类附件同步调 `FileIconUrl`，首次访问 OneDrive 占位附件会卡在 `CreateFile` 上，窗口直接假死。现在 DTO 只读 `thumbs/ico_v3_*.png` 本地缓存；没缓存就丢进 `_iconQueue`，由独立的 STA `IconWorker` 串行生成，完成后 `setAttIcon` 只改那一格。`iconneed` 改为排队，不再同步生成；云端占位文件（`RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS` / `Offline`）只用扩展名类型图标，不打开原文件。UI 线程不再碰真实附件路径。
@@ -277,5 +278,7 @@ settings.json       配色、置顶、开机自启等
 ## 许可
 
 个人项目，未声明开源许可。默认保留所有权利。
+
+
 
 
