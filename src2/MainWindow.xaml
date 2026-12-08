@@ -238,18 +238,6 @@
                               RenderTransform="1,0,0,1,0,1.5"
                               Data="M2.6,4.2 L3.9,5.5 L6.2,2.8 M8.6,4.2 H13.4 M2.6,8.2 L3.9,9.5 L6.2,6.8 M8.6,8.2 H13.4 M2.6,12.2 L3.9,13.5 L6.2,10.8 M8.6,12.2 H13.4"/>
                     </Button>
-                    <!-- 批量模式里才出现：把「已完成」里的全部移入回收站（二次确认后执行，执行完退出批量） -->
-                    <Button x:Name="BtnCleanDone" Style="{StaticResource TBtn}"
-                            ToolTip="把已完成全部移入回收站"
-                            Visibility="Collapsed"
-                            Margin="6,0,0,0" Width="22" Height="22"
-                            VerticalContentAlignment="Center"
-                            shell:WindowChrome.IsHitTestVisibleInChrome="True" Click="BtnCleanDone_Click">
-                        <!-- 垃圾桶 + 一个勾：表示「只清掉已完成那批」 -->
-                        <Path Style="{StaticResource IconPath}" Width="13" Height="13"
-                              RenderTransform="1,0,0,1,0,1.5"
-                              Data="M3.2,4.6 H12.8 M6.2,4.6 V3.1 H9.8 V4.6 M4.3,4.6 L5,13.2 H11 L11.7,4.6 M5.8,7.6 L7.1,8.7 L9.9,5.9"/>
-                    </Button>
                 </StackPanel>
 
                 <StackPanel x:Name="TbRight" Grid.Column="2"

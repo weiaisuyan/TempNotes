@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-08-2851.14";
+var APPJS_VER = "2026-12-08-2851.15";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -4450,8 +4450,6 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     },
     setPalette: function (i) { settings.palette = i; applyPalette(i); },
     toggleBatch: function () { enterBatch(!batchMode); },
-    /* 标题栏「清理已完成」按钮（批量模式才出现）：二次确认后清空已完成 */
-    cleanDone: function () { cleanDoneConfirmed(); },
     /* 附件悬停 / 按下反馈：附件被 C# 的透明热区盖着，页面收不到鼠标事件，
        由热区转发（AttDragHost 的 MouseEnter/MouseLeave/MouseDown/Up）。 */
     attHover: function (id, on) {
