@@ -2,10 +2,21 @@
 
 原生的手机/平板端「随记」，直连 Microsoft Graph 读写同一个 OneDrive 目录，不经过电脑、不需要电脑开机。
 
-- 包名 `com.weiai.suiji`，当前版本 **0.9.20（versionCode 44）**，minSdk 26 / target 36 / compileSdk 36
+- 包名 `com.weiai.suiji`，当前版本 **0.9.23（versionCode 47）**，minSdk 26 / target 36 / compileSdk 36
 - 登录：自研 OAuth2 授权码 + PKCE（未用 MSAL），token 存 SharedPreferences `suiji_oauth`
 - 数据：`文档/数据/随记/notes/*.json` 原样读写，与桌面端字段完全一致（id/text/color/status/created/updated/atts/sort/pinned/display）
 - 构建：AGP 9.0.1 / Kotlin 2.3.20 / Compose BOM 2025.10.01 / JVM 17
+
+## 0.9.23：附件断点续传 / 系统默认打开 / 清缓存边界
+
+- **断点续传**：下载保留 `.part`，重下时带 `Range` 从已有字节继续；暂停、断网、切后台、进程被杀后都不会从 0 开始。服务端返回 206 追加，返回 200（不支持 Range）才退回整份重下；下完校验总长度，云端文件大小变了自动丢掉旧残片。
+- **暂停不是删除**：下载中右上角那颗扇形现在是「暂停」，`.part` 保留；再点下载继续。要真正清掉用设置里的「清空缓存」。
+- **清缓存边界**：只清 `cache/attachments/`（已下载附件 + `.part`），`cache/notes/`、缩略图、OneDrive 云端原件和笔记数据都不动；清之前会先停掉在飞的下载。
+- **统一系统默认打开**：图片、视频、PDF/其他附件都走系统默认应用；首次打开没下载的附件会先下再开。
+- **保存键贴角**：已下载附件的「存到手机」改成和分享/删除一致的 19dp 贴角扇形（30dp 热区），不再用内缩 22dp 圆片；附件管理缩略图中间显示大小。
+- **保存目录统一**：所有类型都存到 `Download/随记/`，重名自动 `(2)`。
+- **APK 安装权限**：清单新增 `REQUEST_INSTALL_PACKAGES`；点 APK 附件先检查「安装未知应用」，没开就跳系统开关，允许后返回自动继续。
+- 列表惯性初速度 0.58→0.70；版本号 0.9.23 / versionCode 47。
 
 ## 0.9.20：下拉刷新不再“整表重长”
 
@@ -104,7 +115,7 @@ adb -s 192.168.31.88:42915 install -r app\build\outputs\apk\debug\app-debug.apk
 
 ## 已知限制
 
-- 附件只有「打开 / 新增 / 删除」，没有另存与分享（分享进来已支持，分享出去还没有）
+- 附件支持「打开 / 新增 / 删除 / 存到手机 / 分享」；分享进来已支持，分享出去走系统面板
 - 无离线编辑队列、无按优先级筛选的 chip 条；`SEND_MULTIPLE` 多选分享只用代码覆盖，未在真机上多选实测
 - 不能给颜色起名字（`labels.json` 在桌面端本地，手机端读不到）
 - 附件多的卡片首次加载缩略图会有 1–2 秒占位（冷启动时 blobs 目录 id 还在解析，已加重试）

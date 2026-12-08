@@ -294,6 +294,9 @@ internal var AutoDownloadSmall by mutableStateOf(true)
 /** 分享附件：宿主注入（需要 FileProvider + 系统 chooser）。Ui 只负责画那颗键。 */
 internal var ShareAttHandler: (Note, Att) -> Unit = { _, _ -> }
 
+/** 把已下载的附件存到手机 Download/随记：宿主注入。 */
+internal var SaveAttHandler: (Note, Att) -> Unit = { _, _ -> }
+
 /** 卡片正文里的链接点击：宿主注入（系统浏览器 / App 内 WebView 二选一）。 */
 internal var LinkHandler: ((String) -> Unit)? = null
 
@@ -463,7 +466,7 @@ internal fun colorOf(hex: String): Color? = runCatching {
 /* ------------------------------ 根界面 ------------------------------ */
 
 /**
- * 列表惯性滑动降速：只把抛出的初速度压到 0.58，手感还在，但不会一甩就飞出去十几条。
+ * 列表惯性滑动降速：把抛出的初速度压到 0.70 —— 比默认跟手一些，但不会一甩就飞出去十几条。
  * 手指拖动的 1:1 跟手不变。
  */
 @Composable
@@ -473,7 +476,7 @@ private fun rememberSlowerFling(): FlingBehavior {
         object : FlingBehavior {
             override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
                 return with(base) {
-                    this@performFling.performFling(initialVelocity * 0.58f)
+                    this@performFling.performFling(initialVelocity * 0.70f)
                 }
             }
         }
@@ -3187,6 +3190,13 @@ internal fun SettingsSheet(
                             SmallGhost("清空缓存") { onClearCache() }
                             SmallGhost("回收站 ${if (trashCount > 0) trashCount else ""}".trim()) { onOpenTrash() }
                         }
+                        Text(
+                            "只清本机附件和未下完的残片；云端原件、笔记数据不动。",
+                            fontSize = 10.sp,
+                            color = Faint,
+                            lineHeight = 14.sp,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
                     }
 
                     Spacer(Modifier.height(26.dp))
@@ -4039,7 +4049,8 @@ private fun NoteRow(
                                     note, a, false,
                                     onClick = {
                                         if (batchMode) onSelect()
-                                        else if (!attManage) onOpenMedia(a.id)
+                                        // 图片也交给系统默认应用：和文件、视频同一条路
+                                        else if (!attManage) onOpenFile(a)
                                     },
                                     loadThumb = loadThumb,
                                     dl = dlProgress[a.id],
@@ -4061,10 +4072,8 @@ private fun NoteRow(
                                     note, a, true,
                                     onClick = {
                                         if (batchMode) onSelect()
-                                        else if (!attManage) {
-                                            // 视频不用先落到本地再交给外部播放器：直接进预览器
-                                            if (isVideoName(a.name)) onOpenMedia(a.id) else onOpenFile(a)
-                                        }
+                                        // 视频不再进内置播放器：下载好之后交给系统默认播放器
+                                        else if (!attManage) onOpenFile(a)
                                     },
                                     loadThumb = loadThumb,
                                     dl = dlProgress[a.id],
@@ -4450,7 +4459,9 @@ private fun AttTile(
     onCancelDelete: () -> Unit = {},
     onConfirmDelete: () -> Unit = {},
     /** 管理态左上角那颗分享键：调用系统分享，把原件发给别的 App */
-    onShare: () -> Unit = {}
+    onShare: () -> Unit = {},
+    /** 管理态右下角那颗保存键：把已下载的原件存到手机 Download/随记 */
+    onSave: () -> Unit = { SaveAttHandler(note, att) }
 ) {
     var bmp by remember(note.itemId, att.name, note.eTag) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(note.itemId, att.name, note.eTag) { mutableStateOf(false) }
@@ -4516,12 +4527,33 @@ private fun AttTile(
                 // 文件格本身是深底图标，蒙版给淡一点（46%），不然 EXE/PDF 字样会被压没。
                 DownloadOverlay(dl!!, dim = if (isFileTile) 0.46f else 0.55f)
             }
+            // 管理态：缩略图正中间标一下附件大小（B / KB / MB / GB）。
+            // 只在点开卡片的附件管理时出现，平时不遮图；字号和底片一起限死，
+            // 再长的「1023.9 MB」也能单行放下。
+            if (manage && !confirming && dl == null && att.size > 0L) {
+                Text(
+                    attSizeLabel(att.size),
+                    fontSize = 9.sp,
+                    lineHeight = 10.5.sp,
+                    color = Color(0xFFEAF3EF),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .widthIn(max = 66.dp)
+                        .background(Color(0xB3000000), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
             // 右下角：没下过的文件格给一个下载入口。
             // 「下载中 → 取消」不再挤在这个位置（和下载键同一个坑，容易点错），
             // 已经挪到右上角那颗贴角扇形上，和删除键共用同一套形状。
             if (isFileTile && !cached && dl == null) {
                 DownloadPill(onDownload, Modifier.align(Alignment.BottomEnd).padding(3.dp))
             }
+            // 已经下载好的附件：管理态右下角把「下载」那颗位置让给「存到手机」。
+            // 保存键本身在下面按「贴角扇形」画，和分享/删除统一。
 
             // 删除键的显隐：管理态亮起时从右上角「长出来」，退出时缩回去。
             // 透明度用 160ms 缓出，缩放在右上角做原点（transformOrigin 1,0），所以看起来是
@@ -4558,7 +4590,7 @@ private fun AttTile(
                         }
                         .size(30.dp)
                         .semantics {
-                            contentDescription = if (canceling) "取消下载 ${att.name}"
+                            contentDescription = if (canceling) "暂停下载 ${att.name}"
                             else "删除 ${att.name}"
                         }
                         .then(
@@ -4673,6 +4705,65 @@ private fun AttTile(
                     }
                 }
             }
+
+            // 保存键：和右上删除、左上分享同一套「贴角扇形」——19dp 视觉、30dp 热区、
+            // 右下角向外溢 1dp 交给缩略图圆角裁切。颜色用蓝色，和删除的红、分享的绿分开。
+            val saveShow = manage && cached && dl == null && !confirming
+            val saveA by animateFloatAsState(
+                targetValue = if (saveShow) 1f else 0f,
+                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                label = "saveA"
+            )
+            val saveS by animateFloatAsState(
+                targetValue = if (saveShow) 1f else 0.68f,
+                animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow),
+                label = "saveS"
+            )
+            if (saveA > 0.01f && !confirming && !canceling) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .graphicsLayer {
+                            alpha = saveA
+                            scaleX = saveS
+                            scaleY = saveS
+                            transformOrigin = TransformOrigin(1f, 1f)
+                        }
+                        .size(30.dp)
+                        .semantics { contentDescription = "保存 ${att.name} 到手机" }
+                        .combinedClickable(onClick = onSave)
+                ) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .offset(x = 1.dp, y = 1.dp)
+                            .size(19.dp)
+                            .clip(
+                                RoundedCornerShape(
+                                    topStart = 7.dp,
+                                    topEnd = 0.dp,
+                                    bottomEnd = 9.dp,
+                                    bottomStart = 0.dp
+                                )
+                            )
+                            .background(Color(0xF25B9DFF))
+                    ) {
+                        Canvas(Modifier.align(Alignment.Center).size(9.dp)) {
+                            val w = size.width
+                            val h = size.height
+                            val ink = Color(0xFF081120)
+                            val sw = 1.25.dp.toPx()
+                            drawLine(ink, Offset(w * 0.5f, h * 0.04f), Offset(w * 0.5f, h * 0.52f), sw, StrokeCap.Round)
+                            drawLine(ink, Offset(w * 0.24f, h * 0.32f), Offset(w * 0.5f, h * 0.58f), sw, StrokeCap.Round)
+                            drawLine(ink, Offset(w * 0.76f, h * 0.32f), Offset(w * 0.5f, h * 0.58f), sw, StrokeCap.Round)
+                            val tw = 1.05.dp.toPx()
+                            drawLine(ink, Offset(w * 0.14f, h * 0.52f), Offset(w * 0.14f, h * 0.88f), tw, StrokeCap.Round)
+                            drawLine(ink, Offset(w * 0.14f, h * 0.88f), Offset(w * 0.86f, h * 0.88f), tw, StrokeCap.Round)
+                            drawLine(ink, Offset(w * 0.86f, h * 0.52f), Offset(w * 0.86f, h * 0.88f), tw, StrokeCap.Round)
+                        }
+                    }
+                }
+            }
         }
         // 文件名：和桌面 .nm 一样拆成「主体 + 后缀」，主体省略、后缀永远留着，
         // 这样 78dp 宽也能一眼看出是 pdf 还是 exe。
@@ -4710,6 +4801,17 @@ private fun splitAttName(name: String): Pair<String, String> {
     val dot = s.lastIndexOf('.')
     return if (dot > 0 && s.length - dot <= 9) s.substring(0, dot) to s.substring(dot)
     else s to ""
+}
+
+/** 附件大小：只给一个单位、最多一位小数，保证 72dp 的格子里单行放得下。 */
+private fun attSizeLabel(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    return when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024 -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024.0)
+        bytes < 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
+        else -> String.format(java.util.Locale.US, "%.2f GB", bytes / 1073741824.0)
+    }
 }
 
 /** 文件类型色：按扩展名给一个稳定的色，别让所有文件长得一模一样。 */
@@ -5179,7 +5281,8 @@ private fun EditorPage(
                                 att = a,
                                 isFileTile = !a.isImage,
                                 onClick = {
-                                    if (a.isImage || isVideoName(a.name)) onOpenMedia(n, a.id) else onOpenFile(n, a)
+                                    // 图片/视频/文件统一交给系统默认应用
+                                    onOpenFile(n, a)
                                 },
                                 loadThumb = loadThumb,
                                 dl = dlProgress[a.id],

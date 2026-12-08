@@ -1,14 +1,23 @@
 package com.weiai.suiji
 
+import android.Manifest
+import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
@@ -70,6 +79,17 @@ class MainActivity : ComponentActivity() {
                 banner = "头像已更新"
             }
         }
+    }
+
+    /** 老系统（<29）存公共目录要先拿写权限：记住用户点的是哪个附件，授权回来接着存。 */
+    private var pendingSave: Pair<Note, Att>? = null
+    /** 点 APK 时「安装未知应用」还没开：记住这个文件，用户去系统设置开完回来接着装。 */
+    private var pendingInstall: java.io.File? = null
+    private val savePermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val p = pendingSave
+        pendingSave = null
+        if (granted && p != null) saveAttToPhone(p.first, p.second)
+        else if (!granted) notifySave("没拿到存储权限，存不到手机")
     }
 
     /** 回收站（status ≥ 2）。列表页只铺 status<2，所以这里单独存一份。 */
@@ -143,6 +163,8 @@ class MainActivity : ComponentActivity() {
     private var attVersion by mutableIntStateOf(0)
     /** 超过这个大小的附件，点下载要先弹一次确认。 */
     private var dlConfirm by mutableStateOf<Pair<Note, Att>?>(null)
+    /** 这次「下载」是不是用户点附件触发的：确认下载完要直接交给系统打开。 */
+    private var dlConfirmOpenAfter = false
 
     private var banner by mutableStateOf<String?>(null)
     private var editor by mutableStateOf<EditorState?>(null)
@@ -256,6 +278,8 @@ class MainActivity : ComponentActivity() {
         LinkHandler = { url -> runOnUiThread { openLink(url) } }
         // 附件分享角标：先确保原件在本地，再交给系统分享
         ShareAttHandler = { n, a -> runOnUiThread { requestShare(n, a) } }
+        // 附件保存角标：原件在本地就复制进 Download/随记
+        SaveAttHandler = { n, a -> runOnUiThread { saveAttToPhone(n, a) } }
 
         setContent {
             SuijiTheme {
@@ -349,9 +373,17 @@ class MainActivity : ComponentActivity() {
                         onCreateWithFiles = { text, uris -> createWithFiles(text, uris) },
                         dlConfirm = dlConfirm,
                         onDownloadConfirm = {
-                            dlConfirm?.let { (n, a) -> dlConfirm = null; startDownload(n, a) }
+                            dlConfirm?.let { (n, a) ->
+                                dlConfirm = null
+                                if (dlConfirmOpenAfter) openAfterDownload.add(a.id)
+                                dlConfirmOpenAfter = false
+                                startDownload(n, a)
+                            }
                         },
-                        onDownloadCancel = { dlConfirm = null },
+                        onDownloadCancel = {
+                            dlConfirm = null
+                            dlConfirmOpenAfter = false
+                        },
                         sortMode = sortMode,
                         composerPrefill = composerPrefill,
                         composerPrefillToken = composerPrefillToken,
@@ -468,6 +500,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 从「安装未知应用」设置页回来：权限开了就把刚才点的 APK 直接交给安装器。
+        pendingInstall?.let { f ->
+            pendingInstall = null
+            if (canRequestInstall()) openLocalFile(f)
+        }
         oauth.consumeError()?.let { msg -> banner = msg }
         if (phase == Phase.LOGIN && oauth.isSignedIn()) {
             // 回调页换完 token 后才会有 refresh_token；刚回来时可能还没写完
@@ -578,7 +615,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun bootstrap() {
-        // 上次没下完的半截文件先清掉，别让「下到一半的缓存」留在手机上
+        // 上次没下完的 0 字节残片清掉；有内容的 .part 留给断点续传
         withContext(Dispatchers.IO) { cleanPartialDownloads() }
         val signed = withContext(Dispatchers.IO) {
             oauth.isSignedIn() && runCatching { oauth.accessToken() }.isSuccess
@@ -1938,6 +1975,7 @@ class MainActivity : ComponentActivity() {
     private fun requestDownload(n: Note, att: Att, openAfter: Boolean = false) {
         if (att.size > DL_CONFIRM_BYTES) {
             dlConfirm = n to att
+            dlConfirmOpenAfter = openAfter
             return
         }
         if (openAfter) openAfterDownload.add(att.id)
@@ -2000,15 +2038,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 清空已下载的附件（云端原件不动，需要时会重新下）。 */
+    /** 清空本地附件缓存（含未下完的 .part）；云端原件和笔记数据都不动，需要时会重新下。 */
     private fun clearAttCache() {
+        // 先停掉在飞的下载，否则删完目录它们又写回来；等它们自己从 dlJobs 退场，
+        // 这中间再点下载会提示稍等，避免两个协程同时写一个 .part
+        dlCancelled.keys.toList().forEach { dlCancelled[it] = true }
+        dlJobs.values.toList().forEach { it.cancel() }
+        dlProgress.clear()
         scope.launch {
             withContext(Dispatchers.IO) {
                 runCatching { java.io.File(cacheDir, "attachments").deleteRecursively() }
             }
             attVersion++
             refreshCacheSize()
-            showTip("附件缓存已清空")
+            showTip("本地附件缓存已清空（云端原件没动）")
         }
     }
 
@@ -2073,10 +2116,17 @@ class MainActivity : ComponentActivity() {
     private fun startDownload(n: Note, att: Att) {
         val g = graph ?: return
         val b = blobsId ?: return
-        if (dlJobs.containsKey(att.id)) return
+        if (dlJobs.containsKey(att.id)) {
+            if (dlCancelled[att.id] == true) showTip("正在暂停上一次下载，稍等一下再点")
+            return
+        }
         if (isAttCached(n, att)) return
         dlCancelled[att.id] = false
-        dlProgress[att.id] = AttDl(0L, att.size)
+        // 有 .part 就从断点开始显示，不再从 0 转
+        val part = java.io.File(attDir(n.id), att.name + ".part")
+        val already = if (part.exists()) part.length() else 0L
+        val shown = if (att.size > 0L) already.coerceAtMost(att.size) else already
+        dlProgress[att.id] = AttDl(shown, att.size)
         val job = scope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
@@ -2093,9 +2143,8 @@ class MainActivity : ComponentActivity() {
                         isCancelled = { dlCancelled[att.id] == true }
                     )
                 }
-                if (dlCancelled[att.id] == true) {
-                    file.delete()
-                } else if (openAfterDownload.remove(att.id) == true) {
+                // 暂停只是止损，不删已经下完的文件；没下完的异常在下面处理
+                if (openAfterDownload.remove(att.id) == true) {
                     // 只有「用户点了这个文件」才在下载完之后自动打开。
                     // 预取/预览触发的下载绝不能自己弹一个外部 App —— 那正是「退出预览后
                     // 莫名其妙跳出别的应用、格子上还挂着 100%」的根源。
@@ -2107,7 +2156,10 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 if (t is CancellationException) return@launch
                 if (dlCancelled[att.id] != true) {
-                    banner = (t.message ?: "附件下载失败").take(160)
+                    val part = java.io.File(attDir(n.id), att.name + ".part")
+                    val kept = part.exists() && part.length() > 0L
+                    banner = (t.message ?: "附件下载失败").take(140) +
+                        if (kept) " · 已保留进度，再点继续" else ""
                 }
             } finally {
                 dlProgress.remove(att.id)
@@ -2119,17 +2171,14 @@ class MainActivity : ComponentActivity() {
         dlJobs[att.id] = job
     }
 
-    /** 取消：置位 + 掐掉协程 + 删掉半截的 .part，回到「可再次下载」状态。 */
+    /** 暂停：保留 .part，下次点下载从断点接着下；要清掉用设置里的「清空缓存」。 */
     private fun cancelDownload(n: Note, att: Att) {
         dlCancelled[att.id] = true
         dlProgress.remove(att.id)
-        dlJobs.remove(att.id)?.cancel()
+        // 不从 dlJobs 里立刻移除：等协程真正停下来，避免新旧两路同时写同一个 .part
+        dlJobs[att.id]?.cancel()
         attVersion++
-        scope.launch(Dispatchers.IO) {
-            attDir(n.id).listFiles()?.forEach { f ->
-                if (f.name.endsWith(".part")) f.delete()
-            }
-        }
+        showTip("已暂停「${att.name}」，再点下载继续")
     }
 
     /** 小于 10MB 且未完成的附件：进列表后自动下，省一次点击。 */
@@ -2146,17 +2195,46 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun canRequestInstall(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
+
     private fun openLocalFile(file: java.io.File) {
+        // APK 要先有「安装未知应用」授权；没开就直接把用户送到系统开关页，
+        // 开完返回时 onResume 会自动继续，不用再点一次。
+        if (file.name.endsWith(".apk", ignoreCase = true) && !canRequestInstall()) {
+            pendingInstall = file
+            banner = "先允许「随记」安装应用：系统设置 → 安装未知应用 → 随记 → 允许；回来会自动继续。"
+            val opened = runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            }.isSuccess
+            if (!opened) {
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }
+            }
+            return
+        }
         val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", file)
-        val ext = file.name.substringAfterLast('.', "").lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val mime = mimeFor(file.name).let {
+            if (it == "application/octet-stream") "*/*" else it
+        }
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
             startActivity(intent)
         } catch (t: android.content.ActivityNotFoundException) {
-            banner = "没有能打开 ${file.name} 的应用；文件已下到本地，可以在文件管理器里找，或到桌面端打开。"
+            banner = "没有能打开 ${file.name} 的应用；可以先在附件管理里「存到手机」，再从文件管理器打开。"
         }
     }
 
@@ -2182,20 +2260,7 @@ class MainActivity : ComponentActivity() {
     private fun shareFile(file: java.io.File, att: Att) {
         runCatching {
             val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.fileprovider", file)
-            val ext = file.name.substringAfterLast('.', "").lowercase()
-            val mime = when (ext) {
-                "heic", "heif" -> "image/heic"
-                "jpg", "jpeg" -> "image/jpeg"
-                "png" -> "image/png"
-                "webp" -> "image/webp"
-                "gif" -> "image/gif"
-                "mp4" -> "video/mp4"
-                "mov" -> "video/quicktime"
-                "pdf" -> "application/pdf"
-                "txt", "md" -> "text/plain"
-                else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-                    ?: "application/octet-stream"
-            }
+            val mime = mimeFor(file.name)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -2206,6 +2271,150 @@ class MainActivity : ComponentActivity() {
         }.onFailure {
             banner = "分享失败：${it.message ?: "没有可用的分享目标"}"
         }
+    }
+
+    /** 附件扩展名 → MIME。分享和「存到手机」用同一份判断。 */
+    private fun mimeFor(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "heic", "heif" -> "image/heic"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "mp4" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "pdf" -> "application/pdf"
+            "txt", "md" -> "text/plain"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+        }
+    }
+
+    /**
+     * 管理态「存到手机」：把已经落在 cache/attachments 里的原件统一复制到 Download/随记。
+     * Android 10+ 走 MediaStore（不要存储权限，文件管理器立刻能看到）；
+     * 8/9 走公共目录 + 写权限。成功/失败只弹一条 Snackbar。
+     */
+    private fun saveAttToPhone(n: Note, att: Att) {
+        val src = attFile(n, att)
+        if (src == null || !src.exists() || src.length() <= 0L) {
+            notifySave("「${att.name}」还没下载完，等下载好再存")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingSave = n to att
+            savePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        val display = att.name.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+            .trim()
+            .ifBlank { "附件" }
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { writeAttToPhone(src, display) }
+            }
+            res.onSuccess { place -> notifySave("已保存到 $place") }
+                .onFailure { t -> notifySave("保存失败：${(t.message ?: "未知错误").take(80)}") }
+        }
+    }
+
+    /**
+     * 保存结果提示：主界面用 App 的底部 Snackbar；编辑页是独立的 Dialog 窗口，
+     * Snackbar 会被它盖住，所以那里改用系统 Toast —— 不然点完像没反应。
+     */
+    private fun notifySave(msg: String) {
+        if (editor != null) {
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
+        } else {
+            showTip(msg)
+        }
+    }
+
+    private fun writeAttToPhone(src: java.io.File, display: String): String {
+        val mime = mimeFor(display)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveAttViaMediaStore(src, display, mime)
+        } else {
+            saveAttViaPublicDir(src, display, mime)
+        }
+    }
+
+    /** Android 10+：所有附件统一进 Download/随记，文件管理器一处就能看到。 */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun saveAttViaMediaStore(src: java.io.File, rawName: String, mime: String): String {
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val rel = Environment.DIRECTORY_DOWNLOADS + "/随记/"
+        val name = uniqueMediaName(collection, rel, rawName)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, rel)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(collection, values)
+            ?: throw java.io.IOException("系统没有返回保存位置")
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                src.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+            } ?: throw java.io.IOException("打不开保存位置")
+            contentResolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null, null
+            )
+        } catch (t: Throwable) {
+            runCatching { contentResolver.delete(uri, null, null) }
+            throw t
+        }
+        return "$rel$name"
+    }
+
+    /** 同一个目录里已有同名文件时，自动改成「名字 (2).pdf」，不覆盖。 */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun uniqueMediaName(collection: Uri, rel: String, rawName: String): String {
+        fun exists(candidate: String): Boolean = contentResolver.query(
+            collection,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?",
+            arrayOf(rel, candidate),
+            null
+        )?.use { it.count > 0 } == true
+        if (!exists(rawName)) return rawName
+        val dot = rawName.lastIndexOf('.')
+        val stem = if (dot > 0) rawName.substring(0, dot) else rawName
+        val ext = if (dot > 0) rawName.substring(dot) else ""
+        var i = 2
+        while (i < 1000) {
+            val candidate = "$stem ($i)$ext"
+            if (!exists(candidate)) return candidate
+            i++
+        }
+        return "$stem (${System.currentTimeMillis()})$ext"
+    }
+
+    /** Android 8/9：同样统一进 Download/随记，写完做一次媒体扫描。 */
+    @Suppress("DEPRECATION")
+    private fun saveAttViaPublicDir(src: java.io.File, rawName: String, mime: String): String {
+        val dirName = Environment.DIRECTORY_DOWNLOADS
+        val dir = java.io.File(Environment.getExternalStoragePublicDirectory(dirName), "随记").apply { mkdirs() }
+        var dest = java.io.File(dir, rawName)
+        if (dest.exists()) {
+            val dot = rawName.lastIndexOf('.')
+            val stem = if (dot > 0) rawName.substring(0, dot) else rawName
+            val ext = if (dot > 0) rawName.substring(dot) else ""
+            var i = 2
+            while (dest.exists() && i < 1000) {
+                dest = java.io.File(dir, "$stem ($i)$ext")
+                i++
+            }
+        }
+        src.copyTo(dest, overwrite = false)
+        MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), arrayOf(mime), null)
+        return "$dirName/随记/${dest.name}"
     }
 
     /**
@@ -2225,11 +2434,11 @@ class MainActivity : ComponentActivity() {
         if (!ok) LinkViewerUrl = url
     }
 
-    /** 清掉上次没下完的半截文件：刷新/重启后不留垃圾缓存。 */
+    /** 启动清理：只删 0 字节的 .part；有内容的保留，下次点下载从断点继续。 */
     private fun cleanPartialDownloads() {
         runCatching {
             java.io.File(cacheDir, "attachments").walkTopDown().forEach { f ->
-                if (f.isFile && f.name.endsWith(".part")) f.delete()
+                if (f.isFile && f.name.endsWith(".part") && f.length() == 0L) f.delete()
             }
         }
     }

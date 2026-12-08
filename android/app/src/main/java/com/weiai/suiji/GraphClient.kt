@@ -259,56 +259,125 @@ class GraphClient(
     fun downloadToFile(
         itemId: String,
         dest: java.io.File,
+        expectedTotal: Long = 0L,
         onProgress: ((done: Long, total: Long) -> Unit)? = null,
         isCancelled: () -> Boolean = { false }
     ): java.io.File {
-        val req = builder("https://graph.microsoft.com/v1.0/me/drive/items/$itemId/content").get().build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                if (resp.code == 401) throw AuthExpiredException()
-                throw ApiException(resp.code, "附件下载失败")
-            }
-            val body = resp.body ?: throw GraphException("附件内容为空")
-            val total = body.contentLength()
-            dest.parentFile?.mkdirs()
-            val tmp = java.io.File(dest.parentFile, dest.name + ".part")
+        dest.parentFile?.mkdirs()
+        val tmp = java.io.File(dest.parentFile, dest.name + ".part")
+        var offset = if (tmp.exists()) tmp.length() else 0L
+        val known = if (expectedTotal > 0L) expectedTotal else 0L
+        // 残片比云端文件还大：不是这份文件的，丢了重下
+        if (known > 0L && offset > known) {
             tmp.delete()
+            offset = 0L
+        }
+        // 上次已经下满、只差改名（进程正好在最后一步被杀）
+        if (known > 0L && offset == known && offset > 0L) {
+            dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            onProgress?.invoke(known, known)
+            return dest
+        }
+
+        var restarted = false
+        while (true) {
+            if (isCancelled()) throw GraphException("已取消下载")
+            val req = builder("https://graph.microsoft.com/v1.0/me/drive/items/$itemId/content")
+                .apply { if (offset > 0L) header("Range", "bytes=$offset-") }
+                .get().build()
+            val resp = http.newCall(req).execute()
+            var retryZero = false
             try {
-                body.byteStream().use { input ->
-                    tmp.outputStream().use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        var done = 0L
-                        var lastPush = 0L
-                        onProgress?.invoke(0L, total)
-                        while (true) {
-                            if (isCancelled()) throw GraphException("已取消下载")
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            done += n
-                            // 每 512KB 或最后一包刷一次，别让 UI 每 64KB 就重组一遍
-                            if (onProgress != null && (done - lastPush >= 512 * 1024 || (total > 0 && done >= total))) {
-                                lastPush = done
-                                onProgress(done, total)
+                if (resp.code == 416) {
+                    // 断点位置超过服务端长度：残片作废，从头来
+                    retryZero = true
+                } else {
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 401) throw AuthExpiredException()
+                        throw ApiException(resp.code, "附件下载失败")
+                    }
+                    val body = resp.body ?: throw GraphException("附件内容为空")
+                    var start = offset
+                    // 服务端没按 Range 回 206：这份响应是从头开始的，旧残片作废
+                    if (start > 0L && resp.code != 206) {
+                        tmp.delete()
+                        start = 0L
+                    }
+                    val remaining = body.contentLength()
+                    val total = when {
+                        resp.code == 206 -> {
+                            val cr = totalFromContentRange(resp.header("Content-Range"))
+                            when {
+                                cr > 0L -> cr
+                                remaining > 0L -> start + remaining
+                                else -> known
                             }
                         }
+                        remaining > 0L -> remaining
+                        else -> known
+                    }
+                    // 云端文件大小变了：旧断点不可信，丢掉重下
+                    if (start > 0L && known > 0L && total > 0L && total != known) {
+                        tmp.delete()
+                        retryZero = true
+                    } else {
+                        java.io.FileOutputStream(tmp, start > 0L).use { out ->
+                            body.byteStream().use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                var read = 0L
+                                var lastPush = 0L
+                                onProgress?.invoke(start, total)
+                                while (true) {
+                                    if (isCancelled()) throw GraphException("已取消下载")
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    read += n
+                                    val done = start + read
+                                    // 每 512KB 或最后一包刷一次，别让 UI 每 64KB 就重组一遍
+                                    if (onProgress != null && (done - lastPush >= 512 * 1024 || (total > 0L && done >= total))) {
+                                        lastPush = done
+                                        onProgress(done, total)
+                                    }
+                                }
+                            }
+                        }
+                        if (total > 0L && tmp.length() != total) {
+                            throw GraphException("下载不完整（${tmp.length()}/$total 字节），已保留进度")
+                        }
+                        dest.delete()
+                        if (!tmp.renameTo(dest)) {
+                            // 有些文件系统 rename 到已存在文件会失败，退一步复制
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        return dest
                     }
                 }
-                if (total > 0 && tmp.length() != total) {
-                    throw GraphException("下载不完整（${tmp.length()}/$total 字节），重试一次")
-                }
-                dest.delete()
-                if (!tmp.renameTo(dest)) {
-                    // 有些文件系统 rename 到已存在文件会失败，退一步复制
-                    tmp.copyTo(dest, overwrite = true)
-                    tmp.delete()
-                }
-            } catch (t: Throwable) {
-                tmp.delete()
-                throw t
+            } finally {
+                resp.close()
             }
+            if (retryZero) {
+                if (restarted) throw GraphException("续传失败，请重试")
+                restarted = true
+                tmp.delete()
+                offset = 0L
+                continue
+            }
+            throw GraphException("下载失败")
         }
-        return dest
+    }
+
+    /** 从 `Content-Range: bytes 0-1023/4096` 里取总长度 4096。 */
+    private fun totalFromContentRange(value: String?): Long {
+        if (value.isNullOrBlank()) return 0L
+        val slash = value.lastIndexOf('/')
+        if (slash < 0 || slash == value.lastIndex) return 0L
+        return value.substring(slash + 1).trim().toLongOrNull() ?: 0L
     }
 
     /**

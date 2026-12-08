@@ -354,7 +354,12 @@ object NotesRepo {
         if (child == null) throw GraphException("云端找不到附件 ${att.name}（可能还没同步上来）")
         val itemId = child.optString("id")
         if (itemId.isBlank()) throw GraphException("云端找不到附件 ${att.name}")
-        return g.downloadToFile(itemId, dest, onProgress, isCancelled)
+        return g.downloadToFile(
+            itemId, dest,
+            expectedTotal = att.size,
+            onProgress = onProgress,
+            isCancelled = isCancelled
+        )
     }
 
     /** 手机端下载附件的硬化常量（仅日志/展示用，实际门槛在 MainActivity 的确认弹窗）。 */
