@@ -65,6 +65,29 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     return false;
   }
 
+  /* ---------- 诊断：空 catch 统一落到 bridge.log ----------
+     以前空 catch 把异常整个吞掉：界面表现成「点了没反应」「偶发失效」，而 bridge.log 里一个字都没有，
+     只能靠复现猜。现在每个空 catch 记一条，带位置和错误消息。
+
+     三条硬约束（改了就等于回到老路）：
+       1. diag 自己绝不抛 —— 内部全程 try 包住，否则会顶掉本来该继续执行的流程；
+       2. 同一位点 5 秒内只记一条 —— 有些能力检测是「每次都抛」的，不限流会刷爆 bridge.log 和磁盘；
+       3. 全程最多 200 条 —— 到顶就停，宁可少记也不拖慢界面。
+     位点是 app.js 的行号（替换时记下的；之后增删行会让它偏移，配合错误消息够定位）。
+     想在控制台临时关掉：window.__diagOff = true */
+  var _diagSeen = {}, _diagCount = 0;
+  function diag(where, e) {
+    try {
+      if (window.__diagOff || _diagCount >= 200) return;
+      var now = Date.now();
+      if (_diagSeen[where] && now - _diagSeen[where] < 5000) return;
+      _diagSeen[where] = now;
+      _diagCount++;
+      var msg = (e && (e.message || e.name)) || String(e);
+      send("dbg|catch " + where + " " + String(msg).replace(/[|\r\n]/g, " ").slice(0, 200));
+    } catch (e2) { }
+  }
+
   /* 首次加载时 DOMContentLoaded 可能早于 WebView2 注入 chrome.webview，
      直接 send 会静默丢失（表现为 C# 收不到 ready、列表空白），所以启动消息带重试。 */
   function sendRetry(m, tries) {
@@ -101,7 +124,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       return;
     }
     _busySent = busy;
-    try { send("busy|" + (busy ? "1" : "0")); } catch (e2) { }
+    try { send("busy|" + (busy ? "1" : "0")); } catch (e2) { diag("L127", e2); }
     if (busy) setTimeout(_syncBusy, 1300);
   }
   function _syncBusySoon() { setTimeout(_syncBusy, 40); }
@@ -135,7 +158,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
         else {
           try {
             document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
-          } catch (err) {}
+          } catch (err) { diag("L161", err); }
         }
       }
     });
@@ -160,7 +183,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
         ],
         { duration: 340, easing: "cubic-bezier(.22,1,.36,1)", fill: "none" }
       );
-    } catch (e) {}
+    } catch (e) { diag("L186", e); }
 
     if (hintTimer) clearTimeout(hintTimer);
     hintTimer = setTimeout(function () {
@@ -213,7 +236,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       el.style.cursor = el.__cancelable ? "pointer" : "";
       el.classList.add("show");
       clearTimeout(_progHideTimer);
-    } catch (e) { }
+    } catch (e) { diag("L239", e); }
   }
   function progHide(delay) {
     clearTimeout(_progHideTimer);
@@ -234,7 +257,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       var msg = (e && (e.message || e)) + "";
       var st = (e && e.stack) ? String(e.stack).split("\n").slice(0, 3).join(" | ") : "";
       send("dbg|JS 异常 @" + where + " : " + msg.slice(0, 200) + (st ? (" || " + st.slice(0, 300)) : ""));
-    } catch (e2) { }
+    } catch (e2) { diag("L260", e2); }
   }
   window.addEventListener("error", function (ev) {
     logJsError("window.onerror", ev && (ev.error || ev.message));
@@ -630,10 +653,10 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       var ca = document.querySelector(".composer-area");
       if (ca) lt = Math.round(ca.getBoundingClientRect().bottom);
       else if (wrapEl) lt = Math.round(wrapEl.getBoundingClientRect().top);
-    } catch (e) { }
+    } catch (e) { diag("L656", e); }
     try {
       if (wrapEl) lb = Math.round(wrapEl.getBoundingClientRect().bottom);
-    } catch (e2) { }
+    } catch (e2) { diag("L659", e2); }
     if (lb <= lt) lb = lt + 200;
     return { top: lt, bottom: lb };
   }
@@ -880,7 +903,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     if (Math.abs(want - wrapEl.scrollTop) < 0.5) return;
     wrapEl.scrollTop = want;
     if (!clamped && _edgeDragRefresh) {
-      try { _edgeDragRefresh(); } catch (e) { }
+      try { _edgeDragRefresh(); } catch (e) { diag("L906", e); }
     }
   }
 
@@ -979,7 +1002,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       // 幽灵的「左边那一列」= 它布局位置（style.left，不含 transform），之后一直钉住
       var lf = parseFloat(fb.style.left);
       _fbFixedLeft = isNaN(lf) ? rb0.left : lf;
-      try { fb.style.left = _fbFixedLeft + "px"; } catch (e0) { }
+      try { fb.style.left = _fbFixedLeft + "px"; } catch (e0) { diag("L1005", e0); }
       lockFbX(fb);
       // 第一次看到幽灵时记录它「按下那一刻」的视口位置。
       if (_dragStartFbTop == null) _dragStartFbTop = rb0.top;
@@ -1037,7 +1060,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       var cp = (cutTop > 0 || cutBottom > 0)
         ? "inset(" + cutTop + "px 0px " + cutBottom + "px 0px)" : "";
       if ((fb.style.clipPath || "") !== cp) fb.style.clipPath = cp;
-    } catch (e0) {}
+    } catch (e0) { diag("L1063", e0); }
 
     // ③ 只锁水平（tx=0），垂直不碰
     var tf = fb.style.transform || "";
@@ -1108,9 +1131,9 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
             ? { duration: 620, easing: "cubic-bezier(.33,.02,.2,1)" }
             : { duration: 540, easing: "cubic-bezier(.16,1,.3,1)" }
         );
-        a.onfinish = function () { try { el.style.zIndex = ""; } catch (e) { } };
-        a.oncancel = function () { try { el.style.zIndex = ""; } catch (e) { } };
-      } catch (e) { }
+        a.onfinish = function () { try { el.style.zIndex = ""; } catch (e) { diag("L1134", e); } };
+        a.oncancel = function () { try { el.style.zIndex = ""; } catch (e) { diag("L1135", e); } };
+      } catch (e) { diag("L1136", e); }
     });
   }
 
@@ -1154,7 +1177,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
   function restoreHomeOrder(item) {
     if (!item || !_dragHomeParent) return;
     if (!_dragHomeOrder || !_dragHomeOrder.length) {
-      try { _dragHomeParent.insertBefore(item, _dragHomeNext); } catch (e) { }
+      try { _dragHomeParent.insertBefore(item, _dragHomeNext); } catch (e) { diag("L1180", e); }
       return;
     }
     var byId = {};
@@ -1165,11 +1188,11 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     if (selfId && !byId[selfId]) byId[selfId] = item;
     _dragHomeOrder.forEach(function (id) {
       var el = byId[id];
-      if (el) { try { _dragHomeParent.appendChild(el); } catch (e) { } }
+      if (el) { try { _dragHomeParent.appendChild(el); } catch (e) { diag("L1191", e); } }
     });
     _dragHomeParent.querySelectorAll(".note").forEach(function (c) {
       if (_dragHomeOrder.indexOf(c.getAttribute("data-id")) < 0) {
-        try { _dragHomeParent.appendChild(c); } catch (e) { }
+        try { _dragHomeParent.appendChild(c); } catch (e) { diag("L1195", e); }
       }
     });
   }
@@ -1238,14 +1261,14 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     if (first !== _dragItem) {
       var rf = first.getBoundingClientRect();
       if (py < rf.top + rf.height / 2) {
-        try { _dragZoneEl.insertBefore(_dragItem, first); } catch (e0) { }
+        try { _dragZoneEl.insertBefore(_dragItem, first); } catch (e0) { diag("L1264", e0); }
         return;
       }
     }
     if (last !== _dragItem) {
       var rl = last.getBoundingClientRect();
       if (py > rl.top + rl.height / 2) {
-        try { _dragZoneEl.appendChild(_dragItem); } catch (e1) { }
+        try { _dragZoneEl.appendChild(_dragItem); } catch (e1) { diag("L1271", e1); }
       }
     }
   }
@@ -1258,7 +1281,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       if (!_dragZoneEl) { fb.classList.remove("out-zone"); return; }
       // 和松手判定用同一套逻辑，视觉与结果才不会打架
       fb.classList.toggle("out-zone", pointerOutOfZone(_dragZoneEl));
-    } catch (e) {}
+    } catch (e) { diag("L1284", e); }
   }
 
   /* 已经顶到边上、而且这个方向也没法再滚了 → 红边闪动，卡片本身不动 */
@@ -1270,7 +1293,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       var gBot = document.querySelector(".edge-glow.bottom");
       if (gTop) gTop.style.top = Math.round(_dragListTop) + "px";
       if (gBot) gBot.style.bottom = Math.max(0, Math.round(window.innerHeight - _dragListBottom)) + "px";
-    } catch (e5) { }
+    } catch (e5) { diag("L1296", e5); }
     var lim = "";
     try {
       var maxTop = wrapEl.scrollHeight - wrapEl.clientHeight;
@@ -1291,7 +1314,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
         if (rb2.top <= _dragListTop + 1 && wrapEl.scrollTop <= 0) lim = "limit-top";
         else if (rb2.bottom >= _dragListBottom - 1 && wrapEl.scrollTop >= maxTop - 1) lim = "limit-bottom";
       }
-    } catch (e) { }
+    } catch (e) { diag("L1317", e); }
     if (lim === "limit-top" && !_limitDbgDone) {
       _limitDbgDone = true;
       try {
@@ -1305,7 +1328,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
           if (z0 && _dragItem) {
             idx0 = Array.prototype.indexOf.call(z0.querySelectorAll(".note"), _dragItem);
           }
-        } catch (e3) { }
+        } catch (e3) { diag("L1331", e3); }
         send("dbg|limittop py=" + Math.round(py) + " grab=" + Math.round(_grabY) +
           " listTop=" + Math.round(_dragListTop) +
           " startFbTop=" + (_dragStartFbTop == null ? "null" : Math.round(_dragStartFbTop)) +
@@ -1315,7 +1338,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
           " firstTop=" + (r10 ? Math.round(r10.top) : "null") +
           " firstC=" + (r10 ? Math.round(r10.top + r10.height / 2) : "null") +
           " idx=" + idx0 + " scrollTop=" + Math.round(wrapEl.scrollTop));
-      } catch (e4) { }
+      } catch (e4) { diag("L1341", e4); }
     }
     if (lim === _limitCls) return;
     _limitCls = lim;
@@ -1354,7 +1377,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
           hardEndSortDrag();
           return;
         }
-      } catch (e) {}
+      } catch (e) { diag("L1380", e); }
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
@@ -1383,7 +1406,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
         bubbles: true, cancelable: true, view: window,
         button: 0, buttons: 0, clientX: x, clientY: y
       }));
-    } catch (e1) { }
+    } catch (e1) { diag("L1409", e1); }
     setTimeout(function () {
       if (_sortDragging) hardEndSortDrag();
     }, 220);
@@ -1402,15 +1425,15 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     _dragInst = null;
     _dragZoneEl = null;
     _lastFbTop = null;
-    try { stopEdgeScroll(); } catch (e0) { }
-    try { clearLimitHint(); } catch (e1) { }
-    try { hideDropLine(); } catch (e1b) { }
+    try { stopEdgeScroll(); } catch (e0) { diag("L1428", e0); }
+    try { clearLimitHint(); } catch (e1) { diag("L1429", e1); }
+    try { hideDropLine(); } catch (e1b) { diag("L1430", e1b); }
     try {
       var fbs = document.querySelectorAll(".sortable-fallback");
       for (var i = 0; i < fbs.length; i++) {
         if (fbs[i].parentNode) fbs[i].parentNode.removeChild(fbs[i]);
       }
-    } catch (e5) { }
+    } catch (e5) { diag("L1436", e5); }
     try {
       if (it) {
         if (_dragHomeParent && _dragHomeOrder && _dragHomeOrder.length)
@@ -1426,19 +1449,19 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
         it.style.zIndex = "";
         it.style.pointerEvents = "";
       }
-    } catch (e3) { }
+    } catch (e3) { diag("L1452", e3); }
     if (inst) {
-      try { if (inst._loopId) clearInterval(inst._loopId); } catch (e6) { }
-      try { if (inst._dragStartTimer) clearTimeout(inst._dragStartTimer); } catch (e7) { }
-      try { inst._offMoveEvents(); } catch (e8) { }
-      try { inst._offUpEvents(); } catch (e9) { }
-      try { inst._nulling(); } catch (e10) { }
+      try { if (inst._loopId) clearInterval(inst._loopId); } catch (e6) { diag("L1454", e6); }
+      try { if (inst._dragStartTimer) clearTimeout(inst._dragStartTimer); } catch (e7) { diag("L1455", e7); }
+      try { inst._offMoveEvents(); } catch (e8) { diag("L1456", e8); }
+      try { inst._offUpEvents(); } catch (e9) { diag("L1457", e9); }
+      try { inst._nulling(); } catch (e10) { diag("L1458", e10); }
     }
     _dragHomeParent = null;
     _dragHomeNext = null;
     _dragHomeOrder = null;
-    try { send("dragend"); } catch (e2) { }
-    try { reportAllAtts(true); } catch (e4) { }
+    try { send("dragend"); } catch (e2) { diag("L1463", e2); }
+    try { reportAllAtts(true); } catch (e4) { diag("L1464", e4); }
     slideToSlot(it, fromTop, true);
     send("dbg|hardend 强制复位 inst=" + (inst ? 1 : 0));
   }
@@ -1588,12 +1611,12 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     st.setProperty("--edge-r", String((v >> 16) & 255));
     st.setProperty("--edge-g", String((v >> 8) & 255));
     st.setProperty("--edge-b", String(v & 255));
-    try { localStorage.setItem("edgeHintColor", hex); } catch (e) { }
+    try { localStorage.setItem("edgeHintColor", hex); } catch (e) { diag("L1614", e); }
   }
 
   function edgeColorNow() {
     var c = null;
-    try { c = localStorage.getItem("edgeHintColor"); } catch (e) { }
+    try { c = localStorage.getItem("edgeHintColor"); } catch (e) { diag("L1619", e); }
     return (c && /^#[0-9a-fA-F]{6}$/.test(c)) ? c.toUpperCase() : EDGE_COLORS[0];
   }
 
@@ -1615,7 +1638,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
 
   // 启动时恢复上次选的颜色（没有就用默认）
   (function () {
-    try { applyEdgeColor(edgeColorNow()); } catch (e) { }
+    try { applyEdgeColor(edgeColorNow()); } catch (e) { diag("L1641", e); }
   })();
 
   /* ---------- 提示闪烁节奏（慢 / 标准 / 快 / 不闪） ---------- */
@@ -1629,7 +1652,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
 
   function edgePulseNow() {
     var k = null;
-    try { k = localStorage.getItem("edgePulse"); } catch (e) { }
+    try { k = localStorage.getItem("edgePulse"); } catch (e) { diag("L1655", e); }
     for (var i = 0; i < EDGE_PULSES.length; i++) if (EDGE_PULSES[i].k === k) return EDGE_PULSES[i];
     return EDGE_PULSES[1];      // 默认「标准」
   }
@@ -1638,7 +1661,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     var item = EDGE_PULSES[1];
     for (var i = 0; i < EDGE_PULSES.length; i++) if (EDGE_PULSES[i].k === k) item = EDGE_PULSES[i];
     document.documentElement.style.setProperty("--edge-pulse-anim", item.v);
-    try { localStorage.setItem("edgePulse", item.k); } catch (e) { }
+    try { localStorage.setItem("edgePulse", item.k); } catch (e) { diag("L1664", e); }
   }
 
   function renderEdgePulses() {
@@ -1656,7 +1679,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     });
   }
 
-  (function () { try { applyEdgePulse(edgePulseNow().k); } catch (e) { } })();
+  (function () { try { applyEdgePulse(edgePulseNow().k); } catch (e) { diag("L1682", e); } })();
 
   function applyPalette(i) {
     var p = null;
@@ -1788,7 +1811,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     var inner;
     if (a.thumb) {
       inner = '<img class="thumb" draggable="false" src="' + esc(a.thumb) + '" alt="" ' +
-              'onerror="try{window.__needThumb&&window.__needThumb(this)}catch(e){}">';
+              'onerror="try{window.__needThumb&&window.__needThumb(this)}catch (e) { diag("L1814", e); }">';
       if (a.kind === "video") inner += '<span class="play">' + SVG_PLAY + '</span>';
       return '<div class="att has-thumb" data-att="' + esc(a.id) + '" data-kind="' + esc(a.kind || "file") + '" title="' + esc(a.name) + '">' +
              inner + attNameHtml(a.name) +
@@ -1826,13 +1849,13 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       _thumbAsked[id] = 1;
       want.push(id);
     }
-    if (want.length) { try { send("thumbneed|" + want.join(",")); } catch (e) { } }
+    if (want.length) { try { send("thumbneed|" + want.join(",")); } catch (e) { diag("L1852", e); } }
   }
   window.__needThumb = function (img) {
     try {
       var a = img && img.closest ? img.closest(".att") : null;
       if (a) askThumb([a.getAttribute("data-att")]);
-    } catch (e) { }
+    } catch (e) { diag("L1858", e); }
   };
   function askMissingThumbs() {
     if (!listEl) return;
@@ -1862,12 +1885,12 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
       _iconAsked[id] = 1;
       want.push(id);
     });
-    if (want.length) { try { send("iconneed|" + want.join(",")); } catch (e) { } }
+    if (want.length) { try { send("iconneed|" + want.join(",")); } catch (e) { diag("L1888", e); } }
   }
 
   /* 从别的窗口切回来时补一轮：OneDrive 常常在程序启动之后才把 blob/缩略图落盘 */
   window.addEventListener("focus", function () {
-    setTimeout(function () { try { askMissingThumbs(); } catch (e) { } }, 350);
+    setTimeout(function () { try { askMissingThumbs(); } catch (e) { diag("L1893", e); } }, 350);
   });
 
   function reportOneAtt(el) {
@@ -2018,7 +2041,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (_attResyncTimer) clearTimeout(_attResyncTimer);
     _attResyncTimer = setTimeout(function () {
       _attResyncTimer = 0;
-      try { reportAllAtts(true); } catch (e) { }
+      try { reportAllAtts(true); } catch (e) { diag("L2044", e); }
     }, Math.max(80, ms || 0));
   }
 
@@ -2189,7 +2212,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (_chipPtr || _chipDrag) {
       _chipPtr = null;
       _chipDrag = null;
-      if (_chipGhost) { try { _chipGhost.parentNode.removeChild(_chipGhost); } catch (e0) { } _chipGhost = null; }
+      if (_chipGhost) { try { _chipGhost.parentNode.removeChild(_chipGhost); } catch (e0) { diag("L2215", e0); } _chipGhost = null; }
       stopChipAutoScroll();
       document.body.classList.remove('chip-dragging');
     }
@@ -2282,7 +2305,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         _chipDrag = p.el;
         p.el.classList.add('dragging');
         document.body.classList.add('chip-dragging');
-        try { p.el.setPointerCapture(p.id); } catch (e0) { }
+        try { p.el.setPointerCapture(p.id); } catch (e0) { diag("L2308", e0); }
         /* 原生拖放时浏览器自带一个跟手的拖影；自己拖就得造一个：那颗 chip 的复印件跟着光标走,
            原位那颗淡下去当占位,让位动画照旧 */
         var r0 = p.el.getBoundingClientRect();
@@ -2344,10 +2367,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       if (!p) return;
       _chipPtr = null;
       document.body.classList.remove("chip-dragging");
-      try { p.el.releasePointerCapture(p.id); } catch (e0) { }
+      try { p.el.releasePointerCapture(p.id); } catch (e0) { diag("L2370", e0); }
       stopChipAutoScroll();
       if (!p.on) {                       // 只是点了一下，交给 click 去切筛选
-        if (_chipGhost) { try { _chipGhost.parentNode.removeChild(_chipGhost); } catch (e0) { } _chipGhost = null; }
+        if (_chipGhost) { try { _chipGhost.parentNode.removeChild(_chipGhost); } catch (e0) { diag("L2373", e0); } _chipGhost = null; }
         return;
       }
       _chipNoClick = Date.now();         // 吞掉松手后紧跟的那一次 click
@@ -2465,8 +2488,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     batchSel = {};
     /* 筛选视图里不能拖排序。Sortable 的 disabled 是初始化时设的，不会自己跟着 fkey 变，
        所以每次切筛选都得重新下发一遍 —— 否则「按住卡片还能拖」，跟批量模式的行为不统一 */
-    sortables.forEach(function (x) { try { x.option("disabled", !!fkey || batchMode); } catch (e0) { } });
-    try { if (wrapEl) wrapEl.scrollTop = 0; } catch (e0) { }
+    sortables.forEach(function (x) { try { x.option("disabled", !!fkey || batchMode); } catch (e0) { diag("L2491", e0); } });
+    try { if (wrapEl) wrapEl.scrollTop = 0; } catch (e0) { diag("L2492", e0); }
     render();
     fadeInList();
     updateBatchCnt();
@@ -2579,7 +2602,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         // 先把还在跑的 FLIP 动画停掉再量位置。
         // getBoundingClientRect 会把 transform 算进去：动画没跑完时量到的是「视觉位置」，
         // 下一轮 FLIP 就按这个错误基准算位移，连续快速切换时会一直把卡片按在原地。
-        try { c.getAnimations().forEach(function (a) { a.cancel(); }); } catch (eA) { }
+        try { c.getAnimations().forEach(function (a) { a.cancel(); }); } catch (eA) { diag("L2605", eA); }
         var ab = c.querySelector(".atts");
         _flipPrev[c.getAttribute("data-id")] = {
           top: c.getBoundingClientRect().top,
@@ -2698,7 +2721,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     bind();
     initSortable();
     reportAllAtts(true);
-    try { askMissingThumbs(); } catch (eT) { }
+    try { askMissingThumbs(); } catch (eT) { diag("L2724", eT); }
     updateTopButton();
 
     if (query) {
@@ -2773,7 +2796,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         try {
           m.el.animate([{ transform: "translateY(" + m.d + "px)" }, { transform: "none" }],
             { duration: dur, easing: "cubic-bezier(.45,0,.25,1)" });
-        } catch (e) { }
+        } catch (e) { diag("L2799", e); }
       }
     }
     // 这一轮已经消费掉「刚切换」标记：后续普通重绘不再给这张卡补对勾动画。
@@ -2813,7 +2836,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var ro = new ResizeObserver(function () { syncScrollbarGutter(); });
       ro.observe(listEl);
       ro.observe(wrapEl);
-    } catch (e) { }
+    } catch (e) { diag("L2839", e); }
   })();
 
   /* ---------- 完成/取消完成：先打勾，紧接着立刻下移（但不改滑动速度） ----------
@@ -2932,7 +2955,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           var cr0 = card.getBoundingClientRect();
           _grabY = Math.max(0, Math.min(cr0.height, e.clientY - cr0.top));
           _cardH = cr0.height;
-        } catch (e9) {}
+        } catch (e9) { diag("L2958", e9); }
         selectedId = id;
         listEl.querySelectorAll(".note").forEach(function (c) {
           c.classList.toggle("selected", c.getAttribute("data-id") === id);
@@ -3122,8 +3145,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   });
 
   function initSortable() {
-    if (sortable) { try { sortable.destroy(); } catch (e) {} sortable = null; }
-    sortables.forEach(function (x) { try { x.destroy(); } catch (e) {} });
+    if (sortable) { try { sortable.destroy(); } catch (e) { diag("L3148", e); } sortable = null; }
+    sortables.forEach(function (x) { try { x.destroy(); } catch (e) { diag("L3149", e); } });
     sortables = [];
 
     var zones = listEl.querySelectorAll(".zone");
@@ -3161,20 +3184,20 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
             var tg = evt && evt.originalEvent && evt.originalEvent.target;
             if (tg && tg.closest && tg.closest(".att")) {
               _sortDragging = false; document.body.classList.remove("sorting");
-              try { inst.cancel(); } catch (e0) { }
+              try { inst.cancel(); } catch (e0) { diag("L3187", e0); }
               return;
             }
             if (tg && tg.closest && tg.closest(".pin")) {
               _sortDragging = false; document.body.classList.remove("sorting");
-              try { inst.cancel(); } catch (e0) { }
+              try { inst.cancel(); } catch (e0) { diag("L3192", e0); }
               return;
             }
             if (tg && tg.closest && tg.closest(".ring")) {
               _sortDragging = false; document.body.classList.remove("sorting");
-              try { inst.cancel(); } catch (e0) {}
+              try { inst.cancel(); } catch (e0) { diag("L3197", e0); }
               return;
             }
-          } catch (e1) {}
+          } catch (e1) { diag("L3200", e1); }
 
           try {
             var oe0 = evt && evt.originalEvent;
@@ -3184,9 +3207,9 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
               _grabY = Math.max(0, Math.min(r0.height, oe0.clientY - r0.top));
               _cardH = r0.height;
               // 超高卡片这次拖动用更长的让位动画；普通卡片保持 560 的干脆感
-              try { inst.options.animation = (r0.height > 320) ? 760 : 560; } catch (eA) { }
+              try { inst.options.animation = (r0.height > 320) ? 760 : 560; } catch (eA) { diag("L3210", eA); }
             }
-          } catch (e2) {}
+          } catch (e2) { diag("L3212", e2); }
 
           _sortDragging = true; document.body.classList.add("sorting");
           clearAllHover();                 // 拖起来立刻清掉残留 hover，拖动过程中也不再点亮别的卡片
@@ -3248,7 +3271,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
               " wrapBot=" + Math.round(wr0.bottom) + " wrapH=" + Math.round(wr0.height) +
               " cardH=" + Math.round(hh) + " scrollTop=" + Math.round(wrapEl.scrollTop));
             _boundsDumped = true;
-          } catch (e9) { }
+          } catch (e9) { diag("L3274", e9); }
 
           send("attrects|");
           send("dragbegin");
@@ -3262,7 +3285,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
               var rbd = forceFallbackPos(fb1);
               _lastFbTop = (rbd ? rbd.top : fb1.getBoundingClientRect().top);
             }
-          } catch (e) {}
+          } catch (e) { diag("L3288", e); }
           updateOutZoneHint();
           updateDropLine();
         },
@@ -3279,10 +3302,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           // 拖动过程中占位预览就停在「本区里贴着目标区的那一端」，落点必须跟它一致。
           var outToTop = false;
           if (outZone && _dragZoneEl) {
-            try { outToTop = pointerY() < _dragZoneEl.getBoundingClientRect().top; } catch (e0) { }
+            try { outToTop = pointerY() < _dragZoneEl.getBoundingClientRect().top; } catch (e0) { diag("L3305", e0); }
           }
           // 松手前最后钉一次：快甩时最后一帧可能没赶上 rAF，落点必须跟手一致
-          if (!outZone) { try { pinDragItemByPointer(); } catch (ePin) { } }
+          if (!outZone) { try { pinDragItemByPointer(); } catch (ePin) { diag("L3308", ePin); } }
           _sortDragging = false; document.body.classList.remove("sorting");
           _dragInst = null;
           updateTopButton();
@@ -3293,7 +3316,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           try {
             var fbx = document.querySelector(".sortable-fallback");
             if (fbx) { fbx.classList.remove("out-zone"); fbx.style.clipPath = ""; }
-          } catch (e6) {}
+          } catch (e6) { diag("L3319", e6); }
           stopEdgeScroll();
           clearLimitHint();
           hideDropLine();
@@ -3338,7 +3361,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
                   _dragHomeParent.appendChild(item);
                 }
               }
-            } catch (e7) { }
+            } catch (e7) { diag("L3364", e7); }
             _dragHomeParent = null;
             _dragHomeNext = null;
             _dragHomeOrder = null;
@@ -3404,9 +3427,9 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           } catch (err) {
             _sortDragging = false; document.body.classList.remove("sorting");
             _dragInst = null;
-            try { stopEdgeScroll(); } catch (e1) { }
-            try { clearLimitHint(); } catch (e2) { }
-            try { send("dragend"); } catch (e3) { }
+            try { stopEdgeScroll(); } catch (e1) { diag("L3430", e1); }
+            try { clearLimitHint(); } catch (e2) { diag("L3431", e2); }
+            try { send("dragend"); } catch (e3) { diag("L3432", e3); }
             send("dbg|onend-err " + (err && err.message ? err.message : err));
           }
         }
@@ -3871,7 +3894,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     syncHotzones();
     updateTopButton();
     updateBatchCnt();
-    sortables.forEach(function (x) { try { x.option("disabled", flag || !!fkey); } catch (e) {} });
+    sortables.forEach(function (x) { try { x.option("disabled", flag || !!fkey); } catch (e) { diag("L3897", e); } });
   }
   function doBatch(op) {
     var ids = Object.keys(batchSel);
@@ -3930,7 +3953,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       document.addEventListener("keydown", onKey, true);
       dlg.classList.add("on");
       syncHotzones();
-      setTimeout(function () { try { cancel.focus(); } catch (e) { } }, 30);
+      setTimeout(function () { try { cancel.focus(); } catch (e) { diag("L3956", e); } }, 30);
     });
   }
 
@@ -3945,12 +3968,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       (ad && ad.classList.contains("on")) ||
       (colorPop && colorPop.classList.contains("on")) ||
       (priPop && priPop.classList.contains("on"));
-    try { send("hotzones|" + (off ? 1 : 0)); } catch (e) { }
+    try { send("hotzones|" + (off ? 1 : 0)); } catch (e) { diag("L3971", e); }
   }
 
   function openSettings(flag) {
     settingsPanel.classList.toggle("on", flag);
-    if (flag) { renderPalettes(); renderEdgeColors(); renderEdgePulses(); renderLabelGrid(); try { send("state"); } catch (e) { } }
+    if (flag) { renderPalettes(); renderEdgeColors(); renderEdgePulses(); renderLabelGrid(); try { send("state"); } catch (e) { diag("L3976", e); } }
     syncHotzones();
   }
   var _trashFromSettings = false;   // 是不是从「设置 → 回收站」进来的
@@ -3990,7 +4013,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     composerOcrBtn.addEventListener("click", function (e) {
       e.preventDefault(); e.stopPropagation();
       setOcrMode(!_ocrMode);
-      if (inputEl) { try { inputEl.focus(); } catch (e1) { } }
+      if (inputEl) { try { inputEl.focus(); } catch (e1) { diag("L4016", e1); } }
     });
   }
 
@@ -4172,7 +4195,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var el = document.elementFromPoint(_hoverPt.x, _hoverPt.y);
         var card = el && el.closest ? el.closest(".note") : null;
         if (card) cardHoverOn(card);
-      } catch (e) { }
+      } catch (e) { diag("L4198", e); }
     }, 240);
   }, { passive: true });
 
@@ -4290,14 +4313,14 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
 
       try { render(true); } catch (eR) { logJsError("setNotes/render", eR); }
       if (wrapEl) wrapEl.scrollTop = keep;
-      try { warmHaystacks(notes); } catch (e0) { }
+      try { warmHaystacks(notes); } catch (e0) { diag("L4316", e0); }
 
       // 按 Enter 新建：新卡片从「输入框那一格」滑下来落到自己的位置
       // （置顶区在上面时，就能看到它一路滑过置顶区，而不是凭空出现）
       if (_addPending) {
         var origin = _addPending === true ? null : _addPending;
         _addPending = false;
-        try { if (wrapEl) wrapEl.scrollTop = 0; } catch (e0) { }   // 先保证落点可见
+        try { if (wrapEl) wrapEl.scrollTop = 0; } catch (e0) { diag("L4323", e0); }   // 先保证落点可见
         if (fresh.length && origin) {
           try {
             var nl = listEl.querySelector('.note[data-id="' + fresh[0].id + '"]');
@@ -4315,9 +4338,9 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
                   { duration: 620, easing: "cubic-bezier(.16,1,.3,1)", fill: "none" }
                 );
                 scheduleAttResync(760);   // 新卡这条 620ms 动画跑完再重报一次矩形
-              } catch (e1) { }
+              } catch (e1) { diag("L4341", e1); }
             }
-          } catch (e2) { }
+          } catch (e2) { diag("L4343", e2); }
         }
       }
 
@@ -4531,8 +4554,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var shown = full.length > TEXT_LIMIT ? clipText(full, TEXT_LIMIT) : full;
         textEl.innerHTML = query ? hlText(shown, query) : mdHtml(shown);
         textEl.style.display = shown ? "" : "none";
-        try { syncExpand(card); } catch (e1) { }
-        try { reportAllAtts(true); } catch (e2) { }
+        try { syncExpand(card); } catch (e1) { diag("L4557", e1); }
+        try { reportAllAtts(true); } catch (e2) { diag("L4558", e2); }
         return true;
       } catch (e) { return false; }
     },
@@ -4555,8 +4578,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           if (textEl) textEl.insertAdjacentHTML("afterend", html);
           else host.insertAdjacentHTML("afterbegin", html);
         }
-        try { syncExpand(card); } catch (e1) { }
-        try { reportAllAtts(true); } catch (e2) { }
+        try { syncExpand(card); } catch (e1) { diag("L4581", e1); }
+        try { reportAllAtts(true); } catch (e2) { diag("L4582", e2); }
         return true;
       } catch (e) { return false; }
     },
@@ -4575,7 +4598,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         } else if (stage === 0) {
           progHide(200);
         }
-      } catch (e) { }
+      } catch (e) { diag("L4601", e); }
     },
     setAttThumb: function (id, url) {
       try {
@@ -4615,7 +4638,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     },
     /* C# 那边实体还没到 / 取图标失败：清标记，等下次窗口聚焦再问 */
     iconFail: function (id) {
-      try { delete _iconAsked[id]; } catch (e) { }
+      try { delete _iconAsked[id]; } catch (e) { diag("L4641", e); }
     },
     /* 分片上传的终态（C# 回调） */
     upDone: function (token) { upFinish(token, true, ""); },
@@ -4640,7 +4663,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         _wheelTarget = Math.max(0, Math.min(max, _wheelTarget + d));
         if (!_wheelRaf) _wheelRaf = requestAnimationFrame(wheelStep);
         scheduleAttRestore();
-      } catch (e) { }
+      } catch (e) { diag("L4666", e); }
     },
     hint: function (t) { showHint(t); }
   };
@@ -4691,7 +4714,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           }
         }
       }
-    } catch (e) { }
+    } catch (e) { diag("L4717", e); }
     return out;
   }
 
@@ -4983,7 +5006,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     // 取消旧动画：否则新旧两层 transform 叠加，或者从动画中值起算，会抖/飞错位置
     recs.forEach(function (rec) {
       var k = rec[0];
-      if (k.__flip) { try { k.__flip.cancel(); } catch (e) { } }
+      if (k.__flip) { try { k.__flip.cancel(); } catch (e) { diag("L5009", e); } }
       k.__flip = null;
     });
 
@@ -5009,7 +5032,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         k.__flip = a;
         a.onfinish = function () { if (k.__flip === a) k.__flip = null; };
         a.oncancel = function () { if (k.__flip === a) k.__flip = null; };
-      } catch (e) { }
+      } catch (e) { diag("L5035", e); }
     });
     return true;
   }
@@ -5109,7 +5132,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     clearAttOver();
 
     if (x == null || y == null) {                 // 取消：也走同一段回槽动画，不要瞬间跳回
-      try { d.origParent.insertBefore(d.el, d.origNext); } catch (e3) { }
+      try { d.origParent.insertBefore(d.el, d.origNext); } catch (e3) { diag("L5135", e3); }
       try {
         var gc = d.ghost;
         if (gc && gc.parentNode) {
@@ -5120,14 +5143,14 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           gc.style.transform = "translate3d(" + Math.round(to2.left) + "px," +
                                Math.round(to2.top) + "px,0) scale(1)";
           setTimeout(function () {
-            try { if (gc.parentNode) gc.parentNode.removeChild(gc); } catch (e4) { }
-            try { d.el.classList.remove("dragging-att", "hot", "press", "badgepress"); } catch (e5) { }
+            try { if (gc.parentNode) gc.parentNode.removeChild(gc); } catch (e4) { diag("L5146", e4); }
+            try { d.el.classList.remove("dragging-att", "hot", "press", "badgepress"); } catch (e5) { diag("L5147", e5); }
           }, 600);
         } else {
           d.el.classList.remove("dragging-att", "hot", "press", "badgepress");
         }
       } catch (e2) {
-        try { if (d.ghost && d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost); } catch (e6) { }
+        try { if (d.ghost && d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost); } catch (e6) { diag("L5153", e6); }
         d.el.classList.remove("dragging-att", "hot", "press", "badgepress");
       }
       return;
@@ -5150,7 +5173,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     }
 
     function finishAttDrop() {
-      try { d.el.classList.remove("dragging-att", "hot", "press", "badgepress"); } catch (e) { }
+      try { d.el.classList.remove("dragging-att", "hot", "press", "badgepress"); } catch (e) { diag("L5176", e); }
       if (moveCmd) send(moveCmd);
     }
 
@@ -5170,14 +5193,14 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         g.style.transform = "translate3d(" + Math.round(to.left) + "px," +
                             Math.round(to.top) + "px,0) scale(1)";
         setTimeout(function () {
-          try { if (g.parentNode) g.parentNode.removeChild(g); } catch (e) { }
+          try { if (g.parentNode) g.parentNode.removeChild(g); } catch (e) { diag("L5196", e); }
           finishAttDrop();
         }, 600);
         return;
       }
-    } catch (e) { }
+    } catch (e) { diag("L5201", e); }
 
-    if (d.ghost && d.ghost.parentNode) { try { d.ghost.parentNode.removeChild(d.ghost); } catch (e7) { } }
+    if (d.ghost && d.ghost.parentNode) { try { d.ghost.parentNode.removeChild(d.ghost); } catch (e7) { diag("L5203", e7); } }
     finishAttDrop();
   }
 
@@ -5189,13 +5212,13 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (!_attDrag) return;
     var d = _attDrag;
     _attDrag = null;
-    try { clearAttOver(); } catch (e0) { }
-    try { if (d.ghost && d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost); } catch (e1) { }
+    try { clearAttOver(); } catch (e0) { diag("L5215", e0); }
+    try { if (d.ghost && d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost); } catch (e1) { diag("L5216", e1); }
     try {
       if (d.origParent && d.el && d.el.parentNode !== d.origParent)
         d.origParent.insertBefore(d.el, d.origNext);
-    } catch (e2) { }
-    try { if (d.el) d.el.classList.remove("dragging-att", "hot", "press", "badgepress"); } catch (e3) { }
+    } catch (e2) { diag("L5220", e2); }
+    try { if (d.el) d.el.classList.remove("dragging-att", "hot", "press", "badgepress"); } catch (e3) { diag("L5221", e3); }
   }
   window.addEventListener("blur", killOrphanAttGhost);
   document.addEventListener("pointerdown", function (e) {
@@ -5359,11 +5382,11 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   }
   function extractDropText(dt) {
     var html = "", plain = "", uri = "";
-    try { html = dt.getData("text/html") || ""; } catch (e1) { }
-    try { plain = dt.getData("text/plain") || dt.getData("Text") || ""; } catch (e2) { }
-    try { uri = dt.getData("text/uri-list") || ""; } catch (e3) { }
+    try { html = dt.getData("text/html") || ""; } catch (e1) { diag("L5385", e1); }
+    try { plain = dt.getData("text/plain") || dt.getData("Text") || ""; } catch (e2) { diag("L5386", e2); }
+    try { uri = dt.getData("text/uri-list") || ""; } catch (e3) { diag("L5387", e3); }
     // 少数来源（微信/浏览器）只挂老式格式名，逐个再试
-    if (!uri) { try { uri = dt.getData("URL") || dt.getData("text/x-moz-url") || dt.getData("DownloadURL") || ""; } catch (e4) { } }
+    if (!uri) { try { uri = dt.getData("URL") || dt.getData("text/x-moz-url") || dt.getData("DownloadURL") || ""; } catch (e4) { diag("L5389", e4); } }
     var link = htmlLinkOf(html);
     var url = firstUrlIn(uri) || firstUrlIn(plain) || (link ? link.url : "");
     if (url) {
@@ -5400,8 +5423,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var dt = e.clipboardData;
     if (!dt) return;
     var html = "", plain = "";
-    try { html = dt.getData("text/html") || ""; } catch (e1) { }
-    try { plain = dt.getData("text/plain") || ""; } catch (e2) { }
+    try { html = dt.getData("text/html") || ""; } catch (e1) { diag("L5426", e1); }
+    try { plain = dt.getData("text/plain") || ""; } catch (e2) { diag("L5427", e2); }
     var link = htmlLinkOf(html);
     var url = (link && link.url) || firstUrlIn(plain) || "";
     if (!url) return;
@@ -5415,7 +5438,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var s = t.selectionStart, en = t.selectionEnd, v = t.value || "";
     t.value = v.slice(0, s) + md + v.slice(en);
     t.selectionStart = t.selectionEnd = s + md.length;
-    try { t.dispatchEvent(new Event("input", { bubbles: true })); } catch (e3) { }
+    try { t.dispatchEvent(new Event("input", { bubbles: true })); } catch (e3) { diag("L5441", e3); }
   }
   document.addEventListener("paste", pasteLinkAsMarkdown, true);
 
@@ -5437,7 +5460,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
           if (f) files.push(f);
         }
       }
-    } catch (e1) { }
+    } catch (e1) { diag("L5463", e1); }
     if (!files.length) return;
 
     // 卡片正文正在编辑时别抢粘贴
@@ -5455,11 +5478,11 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var nm = (files.length > 1 ? base + "_" + (idx + 1) : base) + ".png";
       try {
         Object.defineProperty(f, "name", { value: nm, configurable: true });
-      } catch (e2) { }
+      } catch (e2) { diag("L5481", e2); }
       return upTile(nm);
     });
     shelfAdd(tiles);
-    try { send("upbatch|" + files.length); } catch (e3) { }
+    try { send("upbatch|" + files.length); } catch (e3) { diag("L5485", e3); }
     for (var j = 0; j < files.length; j++) {
       // "__ocr__" 是约定目标：C# 收到后不落附件，直接跑 OCR
       startUpload(files[j], ocr ? "__ocr__" : "", tiles[j]);
@@ -5469,7 +5492,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   }
   document.addEventListener("paste", pasteImages, true);
   function clearDropTargetCard() {
-    if (_dropTargetEl) { try { _dropTargetEl.classList.remove("drop-target"); } catch (e) { } _dropTargetEl = null; }
+    if (_dropTargetEl) { try { _dropTargetEl.classList.remove("drop-target"); } catch (e) { diag("L5495", e); } _dropTargetEl = null; }
   }
   function hideDropPreview() {
     if (_dropPreviewEl && _dropPreviewEl.parentNode) _dropPreviewEl.parentNode.removeChild(_dropPreviewEl);
@@ -5531,7 +5554,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     _extOn = true;
     hitResetLayout();
     hitResetPick();
-    try { send("extdrag|1"); } catch (e) { }
+    try { send("extdrag|1"); } catch (e) { diag("L5557", e); }
   }
   function extEnd(instant) {
     edgeDragStop();
@@ -5546,7 +5569,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     _extNote = null;
     _extNoteId = "";
     _dropApplied = false; _dropAX = -9999; _dropAY = -9999;
-    try { send("extdrag|0"); } catch (e) { }
+    try { send("extdrag|0"); } catch (e) { diag("L5572", e); }
   }
 
   function ensureExtSlots(n) {
@@ -5560,7 +5583,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     }
     while (_extSlots.length > want) {
       var z = _extSlots.pop();
-      try { if (z.parentNode) z.parentNode.removeChild(z); } catch (eZ) { }
+      try { if (z.parentNode) z.parentNode.removeChild(z); } catch (eZ) { diag("L5586", eZ); }
     }
     _extSlot = _extSlots[0] || null;
     return _extSlots;
@@ -5573,7 +5596,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     _extSlot = null;
     var box = slots[0].parentNode;
     for (var i = 0; i < slots.length; i++) {
-      try { if (slots[i].parentNode) slots[i].parentNode.removeChild(slots[i]); } catch (e) { }
+      try { if (slots[i].parentNode) slots[i].parentNode.removeChild(slots[i]); } catch (e) { diag("L5599", e); }
     }
     if (animate && box && box.parentNode && !box.querySelector(".att")) {
       attBoxShrink(box, box.getBoundingClientRect().height, true);
@@ -5605,7 +5628,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     });
     recs.forEach(function (rec) {
       var k = rec[0];
-      if (k.__flip) { try { k.__flip.cancel(); } catch (e2) { } }
+      if (k.__flip) { try { k.__flip.cancel(); } catch (e2) { diag("L5631", e2); } }
       k.__flip = null;
     });
     for (var j = 0; j < slots.length; j++) box.insertBefore(slots[j], ref || null);
@@ -5623,14 +5646,14 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         k.__flip = a;
         a.onfinish = function () { if (k.__flip === a) k.__flip = null; };
         a.oncancel = function () { if (k.__flip === a) k.__flip = null; };
-      } catch (e3) { }
+      } catch (e3) { diag("L5649", e3); }
     });
   }
 
   /* 和 attInsertPointAt 同一套「阅读顺序」判定，只是没有正在拖的元素 */
   function extInsertPointAt(x, y) {
     var el = null;
-    try { el = document.elementFromPoint(x, y); } catch (e) { }
+    try { el = document.elementFromPoint(x, y); } catch (e) { diag("L5656", e); }
     var noteEl = el && el.closest ? el.closest(".note") : null;
     if (!noteEl) return null;
     var box = attBoxOf(noteEl, true);
@@ -5677,7 +5700,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
        （虚线格是"传文件"的语义，插了反而误导，还会在卡片里留下空附件区） */
     if (_dragKind === "text") {
       var tel = null;
-      try { tel = document.elementFromPoint(x, y); } catch (e5) { }
+      try { tel = document.elementFromPoint(x, y); } catch (e5) { diag("L5703", e5); }
       var tcard = tel && tel.closest ? tel.closest(".note") : null;
       removeExtSlot(true);
       _extNote = null;
@@ -5759,12 +5782,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var ty = (e.dataTransfer && e.dataTransfer.types)
           ? Array.prototype.slice.call(e.dataTransfer.types).join(",") : "none";
         if (ty !== _lastTypesLogged) { _lastTypesLogged = ty; send("droptypes|" + ty); }
-      } catch (eT) { }
+      } catch (eT) { diag("L5785", eT); }
       return;
     }
     e.preventDefault();
     // 明确要副本：不写这一句，某些来源（Word/微信文字）会按 move 处理，原文就被拿走了
-    try { e.dataTransfer.dropEffect = "copy"; } catch (eD) { }
+    try { e.dataTransfer.dropEffect = "copy"; } catch (eD) { diag("L5790", eD); }
     _lastDragOverAt = Date.now();
     _dragKind = dragHasFiles(e.dataTransfer) ? "file" : "text";
     try {
@@ -5775,7 +5798,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         // 拖 2 张图变 4 项），拿 items.length 当文件数会让预览块凭空多出来。
         var nfile = 0;
         for (var ii = 0; ii < its.length; ii++) {
-          try { if (its[ii] && its[ii].kind === "file") nfile++; } catch (eK) { }
+          try { if (its[ii] && its[ii].kind === "file") nfile++; } catch (eK) { diag("L5801", eK); }
         }
         if (nfile > 0) _dragFileCount = nfile;
         else if (e.dataTransfer.files && e.dataTransfer.files.length) _dragFileCount = e.dataTransfer.files.length;
@@ -5785,7 +5808,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       } else {
         _dragFileCount = 1;
       }
-    } catch (e12) { }
+    } catch (e12) { diag("L5811", e12); }
     // 拖进来的如果是文件，先在拖动阶段就说一句：大聊天记录（几百 MB）松手后
     // 系统要等微信把数据吐完，中间界面会静默几十秒到几分钟，不说一句像死机。
     try {
@@ -5793,7 +5816,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         _dragHintShown = true;
         progShow("① 正在接收文件", "松开鼠标后开始导入", null);
       }
-    } catch (eH2) { }
+    } catch (eH2) { diag("L5819", eH2); }
     extBegin();
     _dragPt = { x: e.clientX, y: e.clientY };
     // 拖到列表上下沿就自己滚（不然这一屏以外的待办根本放不进去）
@@ -5836,7 +5859,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     try {
       var sel = document.getSelection();
       if (sel && String(sel).trim().length) window.__internalTextDragAt = Date.now();
-    } catch (e13) { }
+    } catch (e13) { diag("L5862", e13); }
   }, true);
 
   /* ---------- 拖入的文件：分片上传（没有单文件上限） ----------
@@ -5881,7 +5904,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var pc = st.tile.querySelector(".pc");
     if (fg) fg.setAttribute("stroke-dashoffset", (RING_C * (1 - p)).toFixed(2));
     if (pc) pc.textContent = Math.min(99, Math.round(p * 100)) + "%";
-    try { progUpdateUploads(); } catch (e) { }
+    try { progUpdateUploads(); } catch (e) { diag("L5907", e); }
   }
 
   /* 汇总所有分片的真实字节数 → 进度条上的百分比 */
@@ -5925,7 +5948,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var any = false;
       for (var k in _uploads) { if (_uploads[k] && !_uploads[k].done) { any = true; break; } }
       if (!any) { clearInterval(_upWatchTimer); _upWatchTimer = 0; return; }
-      try { progUpdateUploads(); } catch (e) { }
+      try { progUpdateUploads(); } catch (e) { diag("L5951", e); }
     }, 1000);
   }
 
@@ -5938,10 +5961,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     for (var k2 in _uploads) {
       var u = _uploads[k2];
       if (!u || u.done) continue;
-      try { send("upcancel|" + k2); } catch (e) { }
+      try { send("upcancel|" + k2); } catch (e) { diag("L5964", e); }
       upFinish(k2, false, why || "已取消上传");
     }
-    try { progHide(200); } catch (e2) { }
+    try { progHide(200); } catch (e2) { diag("L5967", e2); }
   }
 
   function shelfAdd(tiles) {
@@ -5962,7 +5985,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   function shelfIdle() {
     if (!_shelf) return;
     for (var k in _uploads) { if (!_uploads[k].done) return; }
-    try { if (_shelf.parentNode) _shelf.parentNode.removeChild(_shelf); } catch (e) { }
+    try { if (_shelf.parentNode) _shelf.parentNode.removeChild(_shelf); } catch (e) { diag("L5988", e); }
     _shelf = null;
   }
 
@@ -5979,7 +6002,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       if (!(why && why.indexOf("已取消") === 0)) showHint("复制失败：" + (why || st.name), 3600);
       // 失败的块点一下就撤掉，不留在列表里碍眼
       st.tile.addEventListener("click", function () {
-        try { if (st.tile.parentNode) st.tile.parentNode.removeChild(st.tile); } catch (e) { }
+        try { if (st.tile.parentNode) st.tile.parentNode.removeChild(st.tile); } catch (e) { diag("L6005", e); }
         delete _uploads[token];
         shelfIdle();
       });
@@ -6012,7 +6035,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var token = "u" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     // 微信「多选消息 → 拖出」生成的是 聊天记录_20261119_110916.zip（C# 的 WeChatRecord.NameRx 同一套规则）。
     // 只有这类包才需要「正在解压并建立待办」那句话，别的文件传完就结束了。
-    try { if (/^聊天记录[_-]?\d{8}[_-]\d{6}\.zip$/i.test(String(file.name || ""))) _upChatZip = true; } catch (e0) { }
+    try { if (/^聊天记录[_-]?\d{8}[_-]\d{6}\.zip$/i.test(String(file.name || ""))) _upChatZip = true; } catch (e0) { diag("L6038", e0); }
     _uploads[token] = { tile: tile, name: file.name, size: file.size, done: false, lastAt: Date.now() };
     var name = String(file.name || "file").replace(/[|\r\n]/g, "_");
     send("upbegin|" + token + "|" + targetId + "|" + name + "|" + file.size);
@@ -6038,7 +6061,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
            当成完整附件落盘（C# 的总字节校验也会对不上）。原地等，等微信写完再读。 */
         if (!payload && end > off) {
           if (emptyTry++ < UP_EMPTY_RETRY) { setTimeout(step, 500); return; }
-          try { send("upcancel|" + token); } catch (e2) { }
+          try { send("upcancel|" + token); } catch (e2) { diag("L6064", e2); }
           upFinish(token, false, "源文件读不出内容（可能还在下载）");
           return;
         }
@@ -6054,13 +6077,13 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         /* 微信/网盘还在写文件时单片读取会直接报错：先重试一段时间，
            别一秒就把「还在下载」判成「复制失败」。 */
         if (errTry++ < UP_READ_RETRY) { setTimeout(step, 600); return; }
-        try { send("upcancel|" + token); } catch (e2) { }
+        try { send("upcancel|" + token); } catch (e2) { diag("L6080", e2); }
         upFinish(token, false, "文件读取失败（可能还在下载/被占用）");
       };
       try { fr.readAsDataURL(file.slice(off, end)); }
       catch (err) {
         if (errTry++ < UP_READ_RETRY) { setTimeout(step, 600); return; }
-        try { send("upcancel|" + token); } catch (e3) { }
+        try { send("upcancel|" + token); } catch (e3) { diag("L6086", e3); }
         upFinish(token, false, "文件读取失败（可能还在下载/被占用）");
       }
     }
@@ -6071,22 +6094,22 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   document.addEventListener("drop", function (e) {
     e.preventDefault();
     // 告诉来源这是「复制」，源端就不会把原文删掉
-    try { e.dataTransfer.dropEffect = "copy"; } catch (eC) { }
+    try { e.dataTransfer.dropEffect = "copy"; } catch (eC) { diag("L6097", eC); }
     window.__ourDragActive = false;
     _dropDoneAt = Date.now();
     var dt = e.dataTransfer;
     if (!dt) return;
     // C# 的系统拖拽还没结束（__sysDrag=1）：落回页面的就是自己的附件，一律不收。
     // 旧做法只靠 __internalDragAt 的 2.5 秒窗口，拖出去停一会儿再拖回来就挡不住了。
-    try { if (window.__sysDrag) return; } catch (eS) { }
+    try { if (window.__sysDrag) return; } catch (eS) { diag("L6104", eS); }
     // 自己拖出去的附件又被拖回来：忽略，否则会复制出一份新笔记
     try {
       if (dt.types && Array.prototype.indexOf.call(dt.types, "TempNotesInternal") >= 0) return;
-    } catch (e9) { }
+    } catch (e9) { diag("L6108", e9); }
     // Chromium 经常不透出自定义格式，用发起拖拽前打的时间戳兜底
     try {
       if (window.__internalDragAt && (Date.now() - window.__internalDragAt) < 2500) return;
-    } catch (e10) { }
+    } catch (e10) { diag("L6112", e10); }
     if (dragIsTextInternal()) return;
 
     // 落点决定去哪：卡片上 → 加到那条笔记；输入框/空白 → 新建一条。
@@ -6099,7 +6122,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var card = el && el.closest ? el.closest(".note") : null;
         if (card) target = card.getAttribute("data-id") || "";
       }
-    } catch (err) { }
+    } catch (err) { diag("L6125", err); }
 
     var files = [];
     // 微信聊天记录这类「虚拟文件」在取 dt.files 时，系统要等来源程序把几百 MB 吐完，
@@ -6109,8 +6132,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       if (dt.types && Array.prototype.indexOf.call(dt.types, "Files") >= 0) {
         progShow("① 正在接收文件", "系统正在把文件交给随记…", null);
       }
-    } catch (eH) { }
-    try { files = Array.prototype.slice.call(dt.files || []); } catch (e14) { }
+    } catch (eH) { diag("L6135", eH); }
+    try { files = Array.prototype.slice.call(dt.files || []); } catch (e14) { diag("L6136", e14); }
 
     /* ---------- 拖进来的是文字 / 链接（没有文件） ---------- */
     if (!files.length) {
@@ -6118,7 +6141,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var text = extractDropText(dt);
       cleanupDropUi();
       if (!text) {
-        try { send("dropempty|" + (dt.types ? Array.prototype.slice.call(dt.types).join(",") : "none")); } catch (e15) { }
+        try { send("dropempty|" + (dt.types ? Array.prototype.slice.call(dt.types).join(",") : "none")); } catch (e15) { diag("L6144", e15); }
         return;
       }
       if (target) {
@@ -6168,7 +6191,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     for (var bi = 0; bi < files.length; bi++) _bt += (files[bi].size || 0);
     _upCount = files.length; _upFinished = 0; _upChatZip = false;
     progShow("② 正在传输", "0 MB / " + fmtMB(_bt), 0);
-    try { send("upbatch|" + files.length); } catch (e11) { }
+    try { send("upbatch|" + files.length); } catch (e11) { diag("L6194", e11); }
     for (var j = 0; j < files.length; j++) startUpload(files[j], target, tiles[j]);
   });
 })();

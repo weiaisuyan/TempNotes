@@ -29,7 +29,14 @@ Windows 桌面临时笔记工具。WPF + WebView2 外壳，界面全部用 HTML/
 
 ## 编译
 
-需要：Visual Studio 2019+ 或 MSBuild 16+、x64。
+需要 x64 的 MSBuild。`build.ps1` 会自动按这个顺序找，找不到才报错：
+
+1. Visual Studio 自带的（2019 / 2022 / VS 2026 的 `18\Community`）
+2. `.NET Framework 4.x` 自带的 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe`
+
+**本机实测**：VS 2026 Community 装了但没装 MSBuild 组件，实际走的是第 2 条；
+产物一样正常（只有 `MSB3644` 警告，引用程序集回落到 `_refs\build\`）。
+所以「没装 Visual Studio 也能编译」是真的，第 2 条兜底不能删。
 
 ```powershell
 cd E:\AI\项目\随记

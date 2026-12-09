@@ -8,7 +8,11 @@ $tmp  = Join-Path $env:TEMP ('tn-tests-' + [Guid]::NewGuid().ToString('N').Subst
 $work = Join-Path $tmp 'src'
 New-Item -ItemType Directory -Force -Path (Join-Path $work 'Core\Native') | Out-Null
 
-Copy-Item -LiteralPath (Join-Path $src 'Bridge.cs') -Destination $work -Force
+# Bridge 主文件 + 所有 partial（Bridge.*.cs）：Handle() 的 61 个命令按功能域拆在这些文件里。
+# 用通配符是为了以后再加 partial 时不用改这里（csproj 那边仍需手动加 Compile 项）。
+Get-ChildItem -LiteralPath $src -Filter 'Bridge*.cs' -File | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $work -Force
+}
 foreach ($f in @('Models.cs', 'Store.cs', 'WeChatRecord.cs', 'LinkResolver.cs', 'OcrHelper.cs')) {
     Copy-Item -LiteralPath (Join-Path $src ('Core\' + $f)) -Destination (Join-Path $work 'Core') -Force
 }
@@ -27,7 +31,9 @@ $wpf = Join-Path $fw 'WPF'
     "/reference:$fw\System.Runtime.Serialization.dll" "/reference:$fw\System.IO.Compression.dll" `
     "/reference:$fw\Microsoft.VisualBasic.dll" "/reference:$fw\System.Xaml.dll" `
     "/reference:$wpf\WindowsBase.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\PresentationFramework.dll" `
-    "$work\Bridge.cs" "$work\Core\Models.cs" "$work\Core\Store.cs" "$work\Core\WeChatRecord.cs" `
+    "$work\Bridge.cs" "$work\Bridge.UI.cs" "$work\Bridge.Notes.cs" "$work\Bridge.Files.cs" `
+    "$work\Bridge.Trash.cs" "$work\Bridge.Settings.cs" `
+    "$work\Core\Models.cs" "$work\Core\Store.cs" "$work\Core\WeChatRecord.cs" `
     "$work\Core\LinkResolver.cs" "$work\Core\OcrHelper.cs" `
     "$work\Core\Native\ShellThumbnail.cs" "$work\Core\Native\RecycleBin.cs" "$work\Core\Native\Hotkey.cs"
 if ($LASTEXITCODE -ne 0) { throw "核心子集编译失败（EXIT=$LASTEXITCODE）" }

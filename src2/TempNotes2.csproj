@@ -74,6 +74,12 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Bridge.cs" />
+    <!-- Handle() 的 61 个命令按功能域拆在这 5 个 partial 文件里，见各自文件头注释 -->
+    <Compile Include="Bridge.UI.cs" />
+    <Compile Include="Bridge.Notes.cs" />
+    <Compile Include="Bridge.Files.cs" />
+    <Compile Include="Bridge.Trash.cs" />
+    <Compile Include="Bridge.Settings.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="AttDragHost.cs" />
     <Compile Include="Core\Models.cs" />
