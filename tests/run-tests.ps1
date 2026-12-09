@@ -1,4 +1,4 @@
-# 数据层回归：在临时目录编译 + 运行，不碰真实笔记。
+﻿# 数据层回归：在临时目录编译 + 运行，不碰真实笔记。
 # 用法：powershell -ExecutionPolicy Bypass -File .\run-tests.ps1
 $ErrorActionPreference = 'Stop'
 

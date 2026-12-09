@@ -1,4 +1,4 @@
-<#
+﻿<#
   随记（TempNotes）一键构建 / 部署
 
   用法：
@@ -29,7 +29,10 @@ $candidates = @(
     'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe',
     'C:\Program Files\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\MSBuild.exe',
     'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe',
-    'C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe'
+    'C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe',
+    # .NET Framework 4.x 自带的 MSBuild：本机没装 Visual Studio 时靠这个（只有 MSB3644 警告，
+    # 引用程序集回落到 _refs\build\ 或 GAC）。放最后兜底 —— VS 那套功能更全，有就优先用。
+    (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe')
 )
 foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { $msb = $c; break } }
 if (-not $msb) {
