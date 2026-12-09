@@ -45,7 +45,11 @@ if (-not $msb) {
 if (-not $msb) { throw '找不到 MSBuild。请装 Visual Studio（含 .NET 桌面开发），或把 MSBuild.exe 路径写进本脚本。' }
 
 # ---- 2) 构建 ----
-$msbArgs = @($proj, '/p:Configuration=Release', '/p:Platform=x64', '/v:minimal', '/nologo', '/clp:ErrorsOnly')
+# /p:UseSharedCompilation=false：本机同时存在 VS 18 和 .NET Framework 两个 MSBuild，
+# 它们共用一个 VBCSCompiler 编译服务进程，版本 hash 对不上就会报
+# 「CompilerServer: fatal error - server reports different hash version than build task」。
+# 关掉共享编译服务对这个小工程没有可感知的耗时影响，换来的是「不挑用哪个 MSBuild 都能编」。
+$msbArgs = @($proj, '/p:Configuration=Release', '/p:Platform=x64', '/p:UseSharedCompilation=false', '/v:minimal', '/nologo', '/clp:ErrorsOnly')
 if (Test-Path -LiteralPath $refs) {
     $msbArgs += "/p:TargetFrameworkRootPath=$refs"
 } else {
