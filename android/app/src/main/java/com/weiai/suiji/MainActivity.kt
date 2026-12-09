@@ -210,6 +210,8 @@ class MainActivity : ComponentActivity() {
     /** 每次回到前台只检查一次剪贴板，避免窗口焦点来回切时反复读、反复弹系统提示。 */
     private var clipboardCheckedThisForeground = false
     private var lastStopAt = 0L
+    /** 回前台自动刷新阈值：后台待满 5 分钟，回来静默拉一次。 */
+    private val autoRefreshTtlMs = 5 * 60_000L
     /** 设置里的「剪贴板链接提醒」开关，默认开。 */
     private var clipboardLinkPrompt by mutableStateOf(true)
 
@@ -513,6 +515,7 @@ class MainActivity : ComponentActivity() {
             refresh()
             maybeCheckClipboard()
         }
+        maybeAutoRefresh()
         maybeApplyShare()
     }
 
@@ -615,12 +618,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun bootstrap() {
-        // 上次没下完的 0 字节残片清掉；有内容的 .part 留给断点续传
-        withContext(Dispatchers.IO) { cleanPartialDownloads() }
-        val signed = withContext(Dispatchers.IO) {
-            oauth.isSignedIn() && runCatching { oauth.accessToken() }.isSuccess
-        }
-        if (!signed) {
+        // 登录票只读本地：refresh_token 在不在。不要在启动路径上用 accessToken() 换票——
+        // 隔久了 access_token 过期，这一步会走网络（超时 20~30 秒），BootView 那个大转圈就是它。
+        if (!oauth.isSignedIn()) {
             phase = Phase.LOGIN
             return
         }
@@ -636,6 +636,8 @@ class MainActivity : ComponentActivity() {
         trashNotes = cached.filter { it.status >= 2 }.sortedWith(trashOrder)
         phase = Phase.READY
         refresh(clearBanner = false)
+        // 残片清理不挡首屏；0 字节的 .part 没有续传价值，有内容的保留
+        scope.launch(Dispatchers.IO) { cleanPartialDownloads() }
     }
 
     private fun login() {
@@ -651,7 +653,7 @@ class MainActivity : ComponentActivity() {
      * 刷新列表。互斥：上一次还没回来就直接忽略，
      * 否则下拉、顶部按钮、onResume 三路并发，谁后到谁覆盖。
      */
-    private fun refresh(clearBanner: Boolean = true, feedback: Boolean = false) {
+    private fun refresh(clearBanner: Boolean = true, feedback: Boolean = false, silent: Boolean = false) {
         if (loadJob?.isActive == true) {
             // 上一次还没回来：下拉手势已经收了，静默复用这一轮，不再补 toast。
             return
@@ -670,7 +672,9 @@ class MainActivity : ComponentActivity() {
                 if (t is CancellationException) throw t
                 failed = true
                 // 下拉刷新的失败结果放标题栏，不再在输入框下面多挂一条 banner。
-                report(t, toBanner = !feedback)
+                // 自动刷新失败静默；登录失效必须报，否则卡在空列表。
+                if (t is AuthExpiredException) report(t, toBanner = !feedback)
+                else if (!silent) report(t, toBanner = !feedback)
             } finally {
                 refreshing = false
                 busy = false
@@ -689,6 +693,21 @@ class MainActivity : ComponentActivity() {
                 maybeApplyShare()
             }
         }
+    }
+
+    /**
+     * 回前台自动刷新：后台待满 5 分钟才拉，避免切进切出反复请求。
+     * 冷启动 lastStopAt=0，由 bootstrap 刷；这里只处理「进程还在、从后台回来」。
+     * 编辑/设置/回收站/图片预览/批量/排序时不打断；失败静默（登录失效除外）。
+     */
+    private fun maybeAutoRefresh() {
+        if (phase != Phase.READY) return
+        if (loadJob?.isActive == true) return
+        if (editor != null || settingsOpen || trashOpen || viewer != null || batchMode || sortMode) return
+        val stoppedAt = lastStopAt
+        if (stoppedAt <= 0L) return
+        if (System.currentTimeMillis() - stoppedAt < autoRefreshTtlMs) return
+        refresh(clearBanner = false, silent = true)
     }
 
     private suspend fun doRefresh(live: Boolean) {

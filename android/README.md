@@ -2,10 +2,17 @@
 
 原生的手机/平板端「随记」，直连 Microsoft Graph 读写同一个 OneDrive 目录，不经过电脑、不需要电脑开机。
 
-- 包名 `com.weiai.suiji`，当前版本 **0.9.23（versionCode 47）**，minSdk 26 / target 36 / compileSdk 36
+- 包名 `com.weiai.suiji`，当前版本 **0.9.26（versionCode 50）**，minSdk 26 / target 36 / compileSdk 36
 - 登录：自研 OAuth2 授权码 + PKCE（未用 MSAL），token 存 SharedPreferences `suiji_oauth`
 - 数据：`文档/数据/随记/notes/*.json` 原样读写，与桌面端字段完全一致（id/text/color/status/created/updated/atts/sort/pinned/display）
 - 构建：AGP 9.0.1 / Kotlin 2.3.20 / Compose BOM 2025.10.01 / JVM 17
+
+## 0.9.26：启动去掉中转页 + 回前台 5 分钟自动刷新
+
+- **启动不再等网络换票**：`bootstrap()` 只读本地 refresh_token 判断登录，先铺 labels + 本地缓存并进入 READY，access token 的刷新交给后台同步。之前隔久了 access token 过期，启动要等 20–30 秒网络换票，那个大转圈就是它。
+- **去掉启动中转页**：`BootView` 整个删除，BOOT 阶段只留底色；读完缓存直接进列表或登录页，不再有「正在打开」/大号 Material 转圈。系统 Splash（应用图标）仍由 Android 自己显示，App 去不掉。
+- **回前台自动刷新**：后台停留满 **5 分钟**，回来静默拉一次（标题栏三点，不弹回执）；编辑/设置/回收站/图片预览/批量/排序时不打断；失败静默，登录失效仍回登录页。
+- 其他保持：断点续传、附件统一系统默认打开、保存键贴角、保存到 `Download/随记`、APK 安装权限、列表惯性 0.70。
 
 ## 0.9.23：附件断点续传 / 系统默认打开 / 清缓存边界
 

@@ -655,7 +655,7 @@ internal fun SuijiApp(
             // 进入主界面后，提示条一律挪到输入框和第一条待办之间（见 HomePane）
             if (phase != Phase.READY) banner?.let { msg -> Banner(msg, onDismissBanner) }
             when (phase) {
-                Phase.BOOT -> BootView()
+                Phase.BOOT -> Unit
                 Phase.LOGIN -> LoginView(busy, onLogin)
                 Phase.READY -> HomePane(
                     email = email,
@@ -988,13 +988,6 @@ internal fun SuijiTheme(content: @Composable () -> Unit) {
         ),
         content = content
     )
-}
-
-@Composable
-private fun BootView() {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(color = Accent)
-    }
 }
 
 @Composable
