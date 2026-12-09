@@ -402,6 +402,8 @@ class MainActivity : ComponentActivity() {
                         onSortCancel = { sortMode = false },
                         onOpenMedia = { n, attId -> viewer = n to attId },
                         onOpenFile = { n, a -> openAttachment(n, a) },
+                        onMoveAttachment = { src, dst, a -> moveAttachment(src, dst, a) },
+                        onReorderAttachments = { n, ids -> reorderAttachments(n, ids) },
                         onCloseViewer = { viewer = null },
                         onSave = { text, link -> saveEditor(text, link) },
                         onEditorClose = { hideIme(); editor = null },
@@ -1043,7 +1045,9 @@ class MainActivity : ComponentActivity() {
         val next = if (n.status >= 1) 0 else 1
         val optimistic = n.copy(
             status = next,
-            pinned = if (next != 0) false else n.pinned,
+            // 和 NotesRepo.toggleDone 保持一致：不管完成还是撤销完成，都清掉陈旧置顶；
+            // 否则旧数据里 completed+pinned 的卡会先跳到置顶区，等云端回包再掉回待办区。
+            pinned = false,
             // 排序键一起改：乐观更新这一帧就要把它排到目标区第一条，不等云端回包
             sort = System.currentTimeMillis(),
             updated = System.currentTimeMillis()
@@ -1059,9 +1063,15 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                notes = before
-                report(t)
-                showTip("状态没写进云端，已还原")
+                if (t is ConflictException) {
+                    // 412 时 report 已经会拉一次云端；不要先 notes = before 再刷新，
+                    // 否则卡片先掉回完成区、刷新后又回待办区，看起来就是「下去又上来」。
+                    report(t)
+                } else {
+                    notes = before
+                    report(t)
+                    showTip("状态没写进云端，已还原")
+                }
             }
         }
     }
@@ -1182,6 +1192,89 @@ class MainActivity : ComponentActivity() {
         notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
         trashNotes = trashNotes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(trashOrder)
         editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+    }
+
+    /** 附件管理态：把一条附件拖到另一条待办（桌面端 MoveAttachment 同语义）。 */
+    private fun moveAttachment(source: Note, target: Note, att: Att) {
+        val g = graph ?: return
+        if (target.atts.any { it.id == att.id || it.name == att.name }) {
+            showTip("目标待办已有同名附件，先改名再移")
+            return
+        }
+        val beforeNotes = notes
+        val beforeTrash = trashNotes
+        val now = System.currentTimeMillis()
+        val optSource = source.copy(atts = source.atts.filterNot { it.id == att.id }, updated = now)
+        val noText = optSource.text.isBlank() && optSource.display.isBlank() &&
+            optSource.link?.url.isNullOrBlank()
+        val sourceEmptied = noText && optSource.atts.isEmpty() && optSource.status != 2
+        if (sourceEmptied) {
+            // 和桌面端 PruneIfEmpty 一样：空卡立刻从列表消失；还有回收站附件就先挂到回收站
+            notes = notes.filterNot { it.itemId == source.itemId }
+            if (optSource.removed.isNotEmpty()) {
+                trashNotes = (trashNotes + optSource.copy(status = 2, pinned = false)).sortedWith(trashOrder)
+            }
+        } else {
+            applyNote(optSource)
+        }
+        applyNote(target.copy(atts = target.atts + att, updated = now))
+        scope.launch {
+            busy = true
+            try {
+                val folder = deletedFolderId(g)
+                val res = withContext(Dispatchers.IO) {
+                    NotesRepo.moveAttachment(g, source, target, att, folder, noteCache())
+                }
+                applyNote(res.target)
+                val src = res.source
+                if (src == null) {
+                    notes = notes.filterNot { it.itemId == source.itemId }
+                    trashNotes = trashNotes.filterNot { it.itemId == source.itemId }
+                } else if (src.status == 2) {
+                    notes = notes.filterNot { it.itemId == src.itemId }
+                    trashNotes = (trashNotes.filterNot { it.itemId == src.itemId } + src).sortedWith(trashOrder)
+                } else {
+                    applyNote(src)
+                }
+                val label = target.text.lineSequence().firstOrNull()?.trim()?.take(12)
+                    ?.takeIf { it.isNotEmpty() } ?: "目标待办"
+                showTip("已把「${att.name}」移到「$label」")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                // 回滚到移动前，避免界面显示一个云端没落地的状态
+                notes = beforeNotes
+                trashNotes = beforeTrash
+                report(t)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** 卡片内附件重排：乐观更新顺序，网络失败回滚。 */
+    private fun reorderAttachments(source: Note, orderedIds: List<String>) {
+        if (source.atts.map { it.id } == orderedIds) return
+        val g = graph ?: return
+        val before = source
+        val byId = source.atts.associateBy { it.id }
+        val reordered = orderedIds.mapNotNull { byId[it] } +
+            source.atts.filter { it.id !in orderedIds }
+        applyNote(source.copy(atts = reordered, updated = System.currentTimeMillis()))
+        scope.launch {
+            busy = true
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    NotesRepo.reorderAttachments(g, source, orderedIds, noteCache())
+                }
+                applyNote(saved)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                applyNote(before)
+                report(t)
+            } finally {
+                busy = false
+            }
+        }
     }
 
     /** deleted/ 目录 id：内存 → SharedPreferences → 现查，三级兜底。 */
@@ -2148,29 +2241,45 @@ class MainActivity : ComponentActivity() {
         dlProgress[att.id] = AttDl(shown, att.size)
         val job = scope.launch {
             try {
-                val file = withContext(Dispatchers.IO) {
-                    NotesRepo.downloadAttachment(
-                        g, b, n.id, att, attDir(n.id),
-                        onProgress = { done, total ->
-                            // 回调在 IO 线程，写 Compose 状态要回主线程
-                            runOnUiThread {
-                                if (dlCancelled[att.id] != true) {
-                                    dlProgress[att.id] = AttDl(done, if (total > 0) total else att.size)
-                                }
-                            }
-                        },
-                        isCancelled = { dlCancelled[att.id] == true }
-                    )
-                }
-                // 暂停只是止损，不删已经下完的文件；没下完的异常在下面处理
-                if (openAfterDownload.remove(att.id) == true) {
-                    // 只有「用户点了这个文件」才在下载完之后自动打开。
-                    // 预取/预览触发的下载绝不能自己弹一个外部 App —— 那正是「退出预览后
-                    // 莫名其妙跳出别的应用、格子上还挂着 100%」的根源。
-                    openLocalFile(file)
-                } else if (shareAfterDownload.remove(att.id) == true) {
-                    // 同理：只有用户按了分享键才弹分享面板，预取不算
-                    shareFile(file, att)
+                var retried = false
+                while (true) {
+                    try {
+                        val file = withContext(Dispatchers.IO) {
+                            NotesRepo.downloadAttachment(
+                                g, b, n.id, att, attDir(n.id),
+                                onProgress = { done, total ->
+                                    // 回调在 IO 线程，写 Compose 状态要回主线程
+                                    runOnUiThread {
+                                        if (dlCancelled[att.id] != true) {
+                                            dlProgress[att.id] = AttDl(done, if (total > 0) total else att.size)
+                                        }
+                                    }
+                                },
+                                isCancelled = { dlCancelled[att.id] == true }
+                            )
+                        }
+                        // 暂停只是止损，不删已经下完的文件；没下完的异常在下面处理
+                        if (openAfterDownload.remove(att.id) == true) {
+                            // 只有「用户点了这个文件」才在下载完之后自动打开。
+                            // 预取/预览触发的下载绝不能自己弹一个外部 App —— 那正是「退出预览后
+                            // 莫名其妙跳出别的应用、格子上还挂着 100%」的根源。
+                            openLocalFile(file)
+                        } else if (shareAfterDownload.remove(att.id) == true) {
+                            // 同理：只有用户按了分享键才弹分享面板，预取不算
+                            shareFile(file, att)
+                        }
+                        break
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        // 网络抖一下（切 Wi-Fi/5G、后台被系统掐连接）自动续一次；
+                        // downloadToFile 会从 .part 断点接着下，不会从头来。
+                        if (!retried && dlCancelled[att.id] != true && isTransientDownload(t)) {
+                            retried = true
+                            delay(1000)
+                            continue
+                        }
+                        throw t
+                    }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) return@launch
@@ -2198,6 +2307,14 @@ class MainActivity : ComponentActivity() {
         dlJobs[att.id]?.cancel()
         attVersion++
         showTip("已暂停「${att.name}」，再点下载继续")
+    }
+
+    /** 下载值不值得自动续一次：网络类 IOException；取消/找不到/权限类不算。 */
+    private fun isTransientDownload(t: Throwable): Boolean {
+        if (t is AuthExpiredException || t is ApiException || t is ConflictException) return false
+        val m = (t.message ?: "").lowercase()
+        if (m.contains("已取消") || m.contains("云端找不到") || m.contains("没有能打开")) return false
+        return t is java.io.IOException
     }
 
     /** 小于 10MB 且未完成的附件：进列表后自动下，省一次点击。 */

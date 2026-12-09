@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-09-2851.17";
+var APPJS_VER = "2026-12-09-2851.18";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -1758,6 +1758,32 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
            (ext ? '<span class="ex">' + esc(ext) + '</span>' : '') + '</div>';
   }
 
+  /* 文件类型角标：Windows 没有关联图标时（apk/exe/zip…）不摆白纸，用和 Android 同色系的扩展名块 */
+  var EXT_COLORS = {
+    pdf: "#E2645C",
+    doc: "#5B9DFF", docx: "#5B9DFF", rtf: "#5B9DFF", pages: "#5B9DFF",
+    xls: "#7FAF7A", xlsx: "#7FAF7A", csv: "#7FAF7A", numbers: "#7FAF7A",
+    ppt: "#E08A4B", pptx: "#E08A4B", key: "#E08A4B",
+    zip: "#D9B94E", rar: "#D9B94E", "7z": "#D9B94E", tar: "#D9B94E", gz: "#D9B94E",
+    exe: "#8E7BE0", msi: "#8E7BE0", bat: "#8E7BE0", cmd: "#8E7BE0", apk: "#8E7BE0", dmg: "#8E7BE0",
+    txt: "#8FA3AE", md: "#8FA3AE", log: "#8FA3AE",
+    jpg: "#5FA8A0", jpeg: "#5FA8A0", png: "#5FA8A0", gif: "#5FA8A0", webp: "#5FA8A0", heic: "#5FA8A0", bmp: "#5FA8A0",
+    mp4: "#D07BA8", mov: "#D07BA8", mkv: "#D07BA8", avi: "#D07BA8",
+    psd: "#A9866B", ai: "#A9866B", sketch: "#A9866B", fig: "#A9866B"
+  };
+  var FORCE_BADGE = { apk: 1, exe: 1, msi: 1, zip: 1, rar: 1, "7z": 1, tar: 1, gz: 1, dmg: 1 };
+  function fileExt(name) {
+    var s = String(name == null ? "" : name);
+    var i = s.lastIndexOf(".");
+    return i > 0 ? s.slice(i + 1).toLowerCase() : "";
+  }
+  function fileBadgeHtml(name) {
+    var ext = fileExt(name);
+    var label = (ext || "file").slice(0, 4).toUpperCase();
+    var c = EXT_COLORS[ext] || "#8FA3AE";
+    return '<span class="extbadge" style="--ec:' + c + '"><span class="extt">' + esc(label) + '</span></span>';
+  }
+
   function attHtml(a) {
     var inner;
     if (a.thumb) {
@@ -1768,15 +1794,18 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
              inner + attNameHtml(a.name) +
              '<div class="x" data-act="delatt">' + SVG_X + '</div></div>';
     }
-    if (a.fileIcon) inner = '<img class="sysico" draggable="false" src="' + esc(a.fileIcon) + '" alt="">';
+    var ext = fileExt(a.name);
+    var forceBadge = !!FORCE_BADGE[ext];
+    if (a.fileIcon && !forceBadge) inner = '<img class="sysico" draggable="false" src="' + esc(a.fileIcon) + '" alt="">';
     // 还没抽到首帧时不要摆一个 40px 的大播放器图标，改成深色小块 + 小播放标
-    else if (a.kind === "video") inner = '<span class="vidph">' + SVG_PLAY + '</span>';
-    else if (a.kind === "image") inner = '<span class="ico">' + SVG_IMAGE + '</span>';
+    else if (a.kind === "video" && !forceBadge) inner = '<span class="vidph">' + SVG_PLAY + '</span>';
+    else if (a.kind === "image" && !forceBadge) inner = '<span class="ico">' + SVG_IMAGE + '</span>';
+    else if (a.kind === "file" || forceBadge) inner = fileBadgeHtml(a.name);
     else inner = '<span class="ico">' + SVG_DOC + '</span>';
 
     var needAttr = (a.kind === "image" || a.kind === "video")
       ? ' data-needthumb="1"'
-      : (!a.fileIcon ? ' data-needicon="1"' : '');
+      : ((!a.fileIcon && !forceBadge) ? ' data-needicon="1"' : '');
     return '<div class="att"' + needAttr +
            ' data-att="' + esc(a.id) + '" data-kind="' + esc(a.kind || "file") + '" title="' + esc(a.name) + '">' +
            '<div class="thumbbox">' + inner + '</div>' +
@@ -4574,6 +4603,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         if (!el || !url) return false;
         var box = el.querySelector(".thumbbox");
         if (!box) return false;
+        // 已经是扩展名角标的（apk/exe/zip…）不要被系统白纸图标覆盖
+        if (box.querySelector(".extbadge")) return false;
         box.innerHTML = '<img class="sysico" draggable="false" src="' + url + '" alt="">';
         el.removeAttribute("data-needicon");
         el.classList.add("has-thumb");

@@ -2,10 +2,18 @@
 
 原生的手机/平板端「随记」，直连 Microsoft Graph 读写同一个 OneDrive 目录，不经过电脑、不需要电脑开机。
 
-- 包名 `com.weiai.suiji`，当前版本 **0.9.26（versionCode 50）**，minSdk 26 / target 36 / compileSdk 36
+- 包名 `com.weiai.suiji`，当前版本 **0.9.34（versionCode 58）**，minSdk 26 / target 36 / compileSdk 36
 - 登录：自研 OAuth2 授权码 + PKCE（未用 MSAL），token 存 SharedPreferences `suiji_oauth`
 - 数据：`文档/数据/随记/notes/*.json` 原样读写，与桌面端字段完全一致（id/text/color/status/created/updated/atts/sort/pinned/display）
 - 构建：AGP 9.0.1 / Kotlin 2.3.20 / Compose BOM 2025.10.01 / JVM 17
+
+## 0.9.34：附件拖动 / 编辑页 / 列表滚动收口
+
+- **列表滚动**：惯性 0.70→0.80；拖卡贴边自动滚动 14→24..44px/帧；修「拖到屏幕上边缘瞬移到第一条」（目标索引从第一张可见卡起算）；附件/卡片矩形只在附件管理态注册，FlingBehavior 跨重组稳定，滚动不再掉帧。
+- **附件**：管理态可长按卡内排序（虚线占位 + 浮层飞到占位后提交），也可拖到别的待办（乐观更新、目标末尾占位）；来源空卡按桌面 PruneIfEmpty 自动删除/进回收站；跨卡移动后第一下点目标卡就能进管理；下载中断（如 `Software caused connection abort`）自动从 `.part` 续一次。
+- **完成区左滑**：修「先下去又上来」——乐观更新不再保留陈旧 pinned；换区后横向位移 snap 归零；412 冲突不再先回滚再刷新。
+- **编辑页**：标题栏中间加撤销/重做（↶/↷，500ms 合并、100 步，Markdown 工具条插入也进历史）；去掉「未保存」；链接输入框光标/占位统一 lineHeight 并对齐；链接块压成「预览一行 + 链接/URL/移除一行」；附件区 168→132dp（只看 210→160dp）；Markdown 工具条按键 30→26dp。
+- 版本 0.9.34 / versionCode 58。
 
 ## 0.9.26：启动去掉中转页 + 回前台 5 分钟自动刷新
 

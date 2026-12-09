@@ -10,6 +10,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -25,8 +27,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -163,6 +163,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.unit.IntSize
@@ -466,17 +468,21 @@ internal fun colorOf(hex: String): Color? = runCatching {
 /* ------------------------------ 根界面 ------------------------------ */
 
 /**
- * 列表惯性滑动降速：把抛出的初速度压到 0.70 —— 比默认跟手一些，但不会一甩就飞出去十几条。
+ * 列表惯性滑动降速：把抛出的初速度压到 0.80 —— 比默认跟手一些，但不会一甩就飞出去十几条。
  * 手指拖动的 1:1 跟手不变。
  */
 @Composable
 private fun rememberSlowerFling(): FlingBehavior {
     val base = ScrollableDefaults.flingBehavior()
-    return remember(base) {
+    val holder = remember { arrayOfNulls<FlingBehavior>(1) }
+    holder[0] = base
+    // 对象本身必须跨重组稳定：否则 HomePane 一重组（例如滚动超过 140px 显示「回到顶部」），
+    // 就会换一个 FlingBehavior，正在跑的惯性被打断，手感就是一顿一顿的。
+    return remember {
         object : FlingBehavior {
             override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
-                return with(base) {
-                    this@performFling.performFling(initialVelocity * 0.70f)
+                return with(holder[0]!!) {
+                    this@performFling.performFling(initialVelocity * 0.80f)
                 }
             }
         }
@@ -594,6 +600,10 @@ internal fun SuijiApp(
     composerPrefillToken: Long,
     onOpenMedia: (Note, String) -> Unit,
     onOpenFile: (Note, Att) -> Unit,
+    /** 附件管理态把附件拖到另一条待办 */
+    onMoveAttachment: (Note, Note, Att) -> Unit = { _, _, _ -> },
+    /** 附件管理态在卡片内重排附件顺序 */
+    onReorderAttachments: (Note, List<String>) -> Unit = { _, _ -> },
     onCloseViewer: () -> Unit,
     onSave: (String, String?) -> Unit,
     onEditorClose: () -> Unit,
@@ -687,6 +697,8 @@ internal fun SuijiApp(
                     onOpenTrash = onOpenTrash,
                     onOpenMedia = onOpenMedia,
                     onOpenFile = onOpenFile,
+                    onMoveAttachment = onMoveAttachment,
+                    onReorderAttachments = onReorderAttachments,
                     onCopyText = onCopyText,
                     onOpenLink = onOpenLink,
                     loadThumb = loadThumb,
@@ -1069,6 +1081,8 @@ private fun HomePane(
     onOpenTrash: () -> Unit,
     onOpenMedia: (Note, String) -> Unit,
     onOpenFile: (Note, Att) -> Unit,
+    onMoveAttachment: (Note, Note, Att) -> Unit = { _, _, _ -> },
+    onReorderAttachments: (Note, List<String>) -> Unit = { _, _ -> },
     onCopyText: (String) -> Unit,
     onOpenLink: (String) -> Unit = {},
     loadThumb: (Note, String) -> ByteArray?,
@@ -1253,11 +1267,11 @@ private fun HomePane(
     val dropEase = remember { CubicBezierEasing(0.16f, 1f, 0.3f, 1f) }
     val dropEaseBack = remember { CubicBezierEasing(0.33f, 0.02f, 0.2f, 1f) }
 
-    // 让位动画：桌面端 Sortable 是 animation:560 + cubic-bezier(.25,.46,.45,.94)，
-    // 这里用同一条曲线同一个时长，别人「滑」到新位置而不是瞬移。
+    // 让位动画：桌面端是 560ms；手机上跟手优先，压到 420ms，曲线保持同一条。
+    // 别人「滑」到新位置而不是瞬移，又不会拖在后面像卡住。
     val reorderSpec = remember {
         tween<androidx.compose.ui.unit.IntOffset>(
-            durationMillis = 560,
+            durationMillis = 420,
             easing = CubicBezierEasing(0.25f, 0.46f, 0.45f, 0.94f)
         )
     }
@@ -1276,6 +1290,138 @@ private fun HomePane(
 
     /** 附件管理模式开在哪张卡上：全列表只允许一张（点别的卡会把上一张的删除角标收回去） */
     var attManageId by remember { mutableStateOf<String?>(null) }
+
+    /* ---------- 附件拖动：卡片内重排 / 跨待办移动（桌面端 MoveAttachment 同语义） ---------- */
+    var attDragSource by remember { mutableStateOf<Note?>(null) }
+    var attDragAtt by remember { mutableStateOf<Att?>(null) }
+    var attDragPos by remember { mutableStateOf(Offset.Zero) }
+    var attDropTargetId by remember { mutableStateOf<String?>(null) }
+    var attDragOrder by remember { mutableStateOf<List<Att>?>(null) }
+    var attDragInSource by remember { mutableStateOf(false) }
+    var attGhostAtt by remember { mutableStateOf<Att?>(null) }
+    var attGhostPos by remember { mutableStateOf(Offset.Zero) }
+    var attGhostJob by remember { mutableStateOf<Job?>(null) }
+    var attDropSlotBounds by remember { mutableStateOf<Rect?>(null) }
+    var attDropping by remember { mutableStateOf(false) }
+    val noteBounds = remember { mutableStateMapOf<String, Rect>() }
+    val attBounds = remember { mutableStateMapOf<String, Rect>() }
+
+    fun reorderAttDragOrder(pos: Offset) {
+        val dragged = attDragAtt ?: return
+        val order = attDragOrder ?: attDragSource?.atts ?: return
+        val others = order.filterNot { it.id == dragged.id }
+        if (others.none { attBounds.containsKey(it.id) }) return
+        var dest = 0
+        for ((i, a) in others.withIndex()) {
+            val r = attBounds[a.id] ?: continue
+            val sameRow = pos.y >= r.top && pos.y <= r.bottom
+            if (pos.y > r.center.y || (sameRow && pos.x > r.center.x)) dest = i + 1
+        }
+        val next = others.toMutableList().apply { add(dest.coerceIn(0, size), dragged) }
+        if (next.map { it.id } != order.map { it.id }) {
+            attDragOrder = next
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+
+    fun updateAttTarget(pos: Offset) {
+        attDragPos = pos
+        attGhostPos = pos
+        val src = attDragSource ?: return
+        if (noteBounds[src.itemId]?.contains(pos) == true) {
+            attDragInSource = true
+            attDropTargetId = null
+            attDropSlotBounds = null
+            reorderAttDragOrder(pos)
+            return
+        }
+        attDragInSource = false
+        val hit = noteBounds.entries.firstOrNull { (id, r) ->
+            id != src.itemId && r.contains(pos) && notes.any { it.itemId == id }
+        }?.key
+        if (hit != attDropTargetId) attDropSlotBounds = null
+        attDropTargetId = hit
+    }
+
+    fun beginAttDrag(n: Note, a: Att, pos: Offset) {
+        attGhostJob?.cancel()
+        attGhostAtt = a
+        attGhostPos = pos
+        attDropping = false
+        attDropSlotBounds = null
+        attDragSource = n
+        attDragAtt = a
+        attDragOrder = n.atts
+        attDragInSource = true
+        attDragPos = pos
+        attDropTargetId = null
+        updateAttTarget(pos)
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+
+    fun clearAttDrag() {
+        attDragSource = null
+        attDragAtt = null
+        attDragOrder = null
+        attDragInSource = false
+        attDropTargetId = null
+        attDropSlotBounds = null
+        attDropping = false
+        attGhostAtt = null
+        attGhostJob = null
+    }
+
+    fun endAttDrag() {
+        val src = attDragSource ?: return
+        val a = attDragAtt ?: return
+        val targetId = attDropTargetId
+        val inSource = attDragInSource
+        val order = attDragOrder
+        val target = targetId?.let { id -> notes.firstOrNull { it.itemId == id } }
+        // 落点：卡内重排用被拖那格的矩形；跨卡用目标末尾占位格；都取不到就退回卡片中心
+        val slot = when {
+            inSource -> attBounds[a.id] ?: noteBounds[src.itemId]
+            else -> attDropSlotBounds ?: target?.let { noteBounds[it.itemId] }
+        }
+        if (slot == null) {
+            clearAttDrag()
+            return
+        }
+        attDropping = true
+        val start = attGhostPos
+        val end = slot.center
+        attGhostJob?.cancel()
+        attGhostJob = scope.launch {
+            // 松手后浮层先飞到占位格，落到位再提交；和卡片落位用同一条缓动
+            animate(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = tween(240, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+            ) { t, _ ->
+                attGhostPos = Offset(
+                    start.x + (end.x - start.x) * t,
+                    start.y + (end.y - start.y) * t
+                )
+            }
+            if (inSource) {
+                if (order != null && order.map { it.id } != src.atts.map { it.id }) {
+                    onReorderAttachments(src, order.map { it.id })
+                }
+            } else if (target != null && target.itemId != src.itemId) {
+                onMoveAttachment(src, target, a)
+                // 附件已经离开来源卡：把来源卡的附件管理态收掉。
+                // 不收的话，用户点目标卡的第一下会被当成「已有别的卡开着 → 只退出」，
+                // 要点第二次才进目标卡的附件管理。
+                attManageId = null
+            }
+            clearAttDrag()
+        }
+    }
+
+    fun cancelAttDrag() {
+        attGhostJob?.cancel()
+        clearAttDrag()
+    }
 
     // 切后台 / 切别的 App / 回桌面再回来：管理态一律作废（角标不许跨场景残留）
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1322,11 +1468,19 @@ private fun HomePane(
         if (dragKey == null || dragFrom < 0) return
         val infos = state.layoutInfo.visibleItemsInfo
         val center = fingerY - grabOff + dragH / 2f
+        // 只遍历可见卡片；先把 itemId → dragList 下标做一次映射，避免每帧 150×可见数 的循环。
+        val indexById = dragList.withIndex().associate { it.value.itemId to it.index }
+        // 基准必须是「视口里第一张可见笔记」的位置，不能从 0 起算：
+        // 列表滚到中间时把卡片拖到屏幕上边缘，原来的 t 会停在 0，
+        // 表现为「一拖到顶就瞬间跳到整张列表的第一位」。
+        val firstVisible = infos.asSequence()
+            .mapNotNull { info -> indexById[info.key] }
+            .minOrNull() ?: 0
+        var t = if (firstVisible > dragFrom) firstVisible - 1 else firstVisible
         // 去掉被拖那张后的顺序里，中心在手指上方的有几张，就插在第几位
-        var t = 0
-        for (i in dragList.indices) {
+        for (info in infos) {
+            val i = indexById[info.key] ?: continue
             if (i == dragFrom) continue
-            val info = infos.firstOrNull { it.key == dragList[i].itemId } ?: continue
             val idx = if (i > dragFrom) i - 1 else i
             if (center > info.offset + info.size / 2f) t = idx + 1
         }
@@ -1464,7 +1618,8 @@ private fun HomePane(
         }
     }
 
-    // 贴边自动滚：手指停在上下 90px 里才滚，一次滚 14px、一帧一次。
+    // 贴边自动滚：手指停在上下 90px 里才滚；越靠近边越快（24→44px/帧），
+    // 和列表本身的惯性速度接近，不再一帧只挪 14px。
     // 滚完重算一次目标位：手指没动但列表内容挪了，卡片就落到新的空档上。
     LaunchedEffect(dragKey) {
         if (dragKey == null) return@LaunchedEffect
@@ -1472,13 +1627,44 @@ private fun HomePane(
             val top = state.layoutInfo.viewportStartOffset
             val bottom = state.layoutInfo.viewportEndOffset
             val dy = when {
-                fingerY < top + 90f -> -14f
-                fingerY > bottom - 90f -> 14f
+                fingerY < top + 90f -> {
+                    val k = ((top + 90f - fingerY) / 90f).coerceIn(0f, 1f)
+                    -(24f + 20f * k)
+                }
+                fingerY > bottom - 90f -> {
+                    val k = ((fingerY - (bottom - 90f)) / 90f).coerceIn(0f, 1f)
+                    24f + 20f * k
+                }
                 else -> 0f
             }
             if (dy != 0f) {
                 state.scrollBy(dy)
                 moveDrag(0f)
+            }
+            delay(16)
+        }
+    }
+
+    // 附件拖动贴边自动滚：和卡片拖动同一档速度（24→44px/帧）。
+    LaunchedEffect(attDragAtt?.id, attDropping) {
+        if (attDragAtt == null || attDropping) return@LaunchedEffect
+        while (attDragAtt != null && !attDropping) {
+            val top = listWinOrigin.y + state.layoutInfo.viewportStartOffset
+            val bottom = listWinOrigin.y + state.layoutInfo.viewportEndOffset
+            val dy = when {
+                attDragPos.y < top + 90f -> {
+                    val k = ((top + 90f - attDragPos.y) / 90f).coerceIn(0f, 1f)
+                    -(24f + 20f * k)
+                }
+                attDragPos.y > bottom - 90f -> {
+                    val k = ((attDragPos.y - (bottom - 90f)) / 90f).coerceIn(0f, 1f)
+                    24f + 20f * k
+                }
+                else -> 0f
+            }
+            if (dy != 0f) {
+                state.scrollBy(dy)
+                updateAttTarget(attDragPos)
             }
             delay(16)
         }
@@ -1492,22 +1678,25 @@ private fun HomePane(
     }
 
     Column(Modifier.fillMaxSize()) {
-        SlimBar(
-            email = email,
-            count = notes.size,
-            busy = busy,
-            refreshing = refreshing,
-            refreshNotice = refreshNotice,
-            refreshNoticeError = refreshNoticeError,
-            onLogout = onLogout,
-            batchMode = batchMode,
-            selectedCount = selected.size,
-            onToggleBatch = { attManageId = null; if (batchMode) onBatchExit() else onBatchEnter() },
-            onBatchAll = onBatchAll,
-            onOpenProfile = { attManageId = null; onOpenProfile() },
-            avatar = avatar,
-            avatarLetter = avatarLetter
-        )
+        // 点顶栏空白（名字/计数那一带）也退出附件管理；按钮自己会消费点击
+        Box(Modifier.pointerInput(Unit) { detectTapGestures { attManageId = null } }) {
+            SlimBar(
+                email = email,
+                count = notes.size,
+                busy = busy,
+                refreshing = refreshing,
+                refreshNotice = refreshNotice,
+                refreshNoticeError = refreshNoticeError,
+                onLogout = onLogout,
+                batchMode = batchMode,
+                selectedCount = selected.size,
+                onToggleBatch = { attManageId = null; if (batchMode) onBatchExit() else onBatchEnter() },
+                onBatchAll = onBatchAll,
+                onOpenProfile = { attManageId = null; onOpenProfile() },
+                avatar = avatar,
+                avatarLetter = avatarLetter
+            )
+        }
 
         // 优先级筛选条不再单独占一条固定带子，改成列表里的第一格（见 LazyColumn 的 "strip" item）：
         // 往上滑它跟着内容一起滑出去，往下滑跟着一起回来 —— 不再靠压高度来收，
@@ -1554,8 +1743,12 @@ private fun HomePane(
             onDone = { attManageId = null; onDone(n) },
             onColor = { hex -> attManageId = null; onColor(n, hex) },
             onDelete = { attManageId = null; onDeleteRequest(n) },
-            onOpenMedia = { aId -> attManageId = null; onOpenMedia(n, aId) },
-            onOpenFile = { a -> attManageId = null; onOpenFile(n, a) },
+            onOpenMedia = { aId ->
+                if (attManageId != null) attManageId = null else onOpenMedia(n, aId)
+            },
+            onOpenFile = { a ->
+                if (attManageId != null) attManageId = null else onOpenFile(n, a)
+            },
             onDownloadAtt = { a -> onDownloadAtt(n, a) },
             onCancelDownload = { a -> onCancelDownload(n, a) },
             dlProgress = dlProgress,
@@ -1565,7 +1758,13 @@ private fun HomePane(
             loadThumb = loadThumb,
             // 附件管理态全列表只允许开一张：点别的卡片，上一张的删除角标自动收回去
             attManageOpen = attManageId == n.itemId,
-            onSetAttManage = { open -> attManageId = if (open) n.itemId else null },
+            onSetAttManage = { open ->
+                attManageId = when {
+                    !open -> null
+                    attManageId == null && n.atts.isNotEmpty() -> n.itemId
+                    else -> null   // 别的卡开着 / 这张没附件：这一下只退出
+                }
+            },
             batchMode = batchMode,
             picked = n.itemId in selected,
             onSelect = { onSelect(n) },
@@ -1573,6 +1772,17 @@ private fun HomePane(
             dragMode = false,
             dragActive = dragKey == n.itemId,
             onAttDeleteNow = onAttDeleteNow,
+            onAttDragStart = { a, pos -> beginAttDrag(n, a, pos) },
+            onAttDrag = { pos -> updateAttTarget(pos) },
+            onAttDragEnd = { endAttDrag() },
+            onAttDragCancel = { cancelAttDrag() },
+            attDragOrder = if (attDragSource?.itemId == n.itemId) attDragOrder else null,
+            attDraggingId = if (attDragSource?.itemId == n.itemId) attDragAtt?.id else null,
+            attDropAtEnd = attDragAtt != null && !attDragInSource && attDropTargetId == n.itemId,
+            onDropSlotBounds = if (attDragAtt != null && !attDragInSource && attDropTargetId == n.itemId) {
+                { r: Rect -> attDropSlotBounds = r }
+            } else null,
+            onAttBounds = { a, r -> attBounds[a.id] = r },
             onSort = { if (query.isBlank()) onSortEnter() }
         )
     }
@@ -1763,7 +1973,7 @@ private fun HomePane(
                             notes = notes,
                             hasNone = hasNone,
                             colorFilter = colorFilter,
-                            onPick = { colorFilter = it },
+                            onPick = { attManageId = null; colorFilter = it },
                             order = labels.order,
                             onLabelOrder = onLabelOrder
                         )
@@ -1800,6 +2010,8 @@ private fun HomePane(
                         ) { i, n ->
                             val dragging = dragKey != null && dragKey == n.itemId
                             val curId by rememberUpdatedState(n.itemId)
+                            // 卡片滑出视口就删掉它的窗口矩形，避免拖动附件时命中一个已经不在屏上的旧位置
+                            DisposableEffect(n.itemId) { onDispose { noteBounds.remove(n.itemId) } }
                             // 被拖的那一张在列表里占着它自己要落的那一格：高度天然等于它，
                             // 别人各按各的高度重排，不用任何位移补偿，因此不会多出空档，
                             // 也不存在「各卡让位距离不等」的错位。
@@ -1812,14 +2024,35 @@ private fun HomePane(
                                     // 用户只要求取消「长按弹动作菜单」，长按拖动换位是核心手势，必须常驻。
                                     // 这里不按 sorting 建 key：长按后由 beginDrag 自己把模式切进排序，
                                     // 「按住 → 直接拖」始终是一串连续事件，模式切换不会把手指掐断。
-                                    .pointerInput(Unit) {
-                                        detectDragGesturesAfterLongPress(
-                                            onDragStart = { pos -> beginDrag(curId, pos, i) },
-                                            onDragEnd = { finishDrag() },
-                                            onDragCancel = { finishDrag() },
-                                            onDrag = { change, amount -> change.consume(); moveDrag(amount.y) }
-                                        )
-                                    }
+                                    .then(
+                                        // 附件管理态下把整卡长按拖动关掉，长按留给附件格子做跨待办移动
+                                        if (attManageId == null) Modifier.pointerInput(Unit) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = { pos -> beginDrag(curId, pos, i) },
+                                                onDragEnd = { finishDrag() },
+                                                onDragCancel = { finishDrag() },
+                                                onDrag = { change, amount -> change.consume(); moveDrag(amount.y) }
+                                            )
+                                        } else Modifier
+                                    )
+                                    .then(
+                                        // 只有附件管理态才需要卡片矩形；平时滚动不注册回调，避免每帧白跑
+                                        if (attManageId != null) Modifier.onGloballyPositioned {
+                                            noteBounds[n.itemId] = it.boundsInWindow()
+                                        } else Modifier
+                                    )
+                                    // 附件拖动时的目标卡：accent 10% 底 + 1.5dp 实线框
+                                    .then(
+                                        if (attDropTargetId == n.itemId) Modifier.drawBehind {
+                                            val r = CornerRadius(13.dp.toPx())
+                                            drawRoundRect(Accent.copy(alpha = 0.10f), cornerRadius = r)
+                                            drawRoundRect(
+                                                color = Accent.copy(alpha = 0.75f),
+                                                cornerRadius = r,
+                                                style = Stroke(width = 1.5.dp.toPx())
+                                            )
+                                        } else Modifier
+                                    )
                                     // 长按提起后，占位格必须钉在被拖卡片「原来的高度」上。
                                     // LazyColumn 的 item 高度是无界的，占位格里的卡片带 matchParentSize /
                                     // fillMaxHeight 这类层，一旦拿到「屏幕高」的约束就会量成一整屏 ——
@@ -1880,7 +2113,6 @@ private fun HomePane(
                 label = "floatLift"
             )
             if (floatNote != null) {
-                val floatTop = clampFloatTop(if (settling) dropY.value else fingerY - grabOff)
                 // 桌面 .sortable-fallback.out-zone 的过渡：opacity .18s
                 val outFade by animateFloatAsState(
                     targetValue = if (outZone) 0.42f else 1f,
@@ -1889,7 +2121,11 @@ private fun HomePane(
                 )
                 Box(
                     Modifier
-                        .offset { androidx.compose.ui.unit.IntOffset(0, floatTop.roundToInt()) }
+                        // 手指位置在 layout 阶段读：拖动时只重排浮卡，不重组整张卡片内容
+                        .offset {
+                            val top = clampFloatTop(if (settling) dropY.value else fingerY - grabOff)
+                            androidx.compose.ui.unit.IntOffset(0, top.roundToInt())
+                        }
                         .fillMaxWidth()
                         .zIndex(2f)
                 ) {
@@ -1934,6 +2170,51 @@ private fun HomePane(
                             )
                         }
                     }
+                }
+            }
+
+            // 附件跨待办拖动：72dp 小浮层跟着手指，目标卡在列表里高亮；
+            // 松手后保留 180ms 做一次淡出/缩小，算落位动画。
+            val ghostAtt = attDragAtt ?: attGhostAtt
+            val ghostAlpha by animateFloatAsState(
+                targetValue = if (attDragAtt != null) 1f else 0f,
+                animationSpec = tween(180),
+                label = "attGhostAlpha"
+            )
+            if (ghostAtt != null) {
+                val half = with(density) { 36.dp.toPx() }
+                Box(
+                    Modifier
+                        .graphicsLayer {
+                            alpha = ghostAlpha
+                            val s = if (attDragAtt != null) 1.03f else 0.94f
+                            scaleX = s
+                            scaleY = s
+                            transformOrigin = TransformOrigin(0.5f, 0.5f)
+                        }
+                        .offset {
+                            androidx.compose.ui.unit.IntOffset(
+                                (attGhostPos.x - listWinOrigin.x - half).roundToInt(),
+                                (attGhostPos.y - listWinOrigin.y - half).roundToInt()
+                            )
+                        }
+                        .size(72.dp)
+                        .zIndex(3f)
+                        .shadow(14.dp, RoundedCornerShape(10.dp))
+                        .background(Color(0xFF141715), RoundedCornerShape(10.dp))
+                        .border(1.5.dp, Accent.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                        .padding(6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        ghostAtt.name,
+                        fontSize = 9.sp,
+                        lineHeight = 11.sp,
+                        color = Fg,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
 
@@ -2002,6 +2283,7 @@ private fun HomePane(
                     .padding(end = 44.dp, bottom = 94.dp)
             ) {
                 GlassRoundButton("跳到已完成", done = false) {
+                    attManageId = null
                     scope.launch { state.animateScrollToItem(doneStart) }
                 }
             }
@@ -2026,6 +2308,7 @@ private fun HomePane(
                     .padding(end = 44.dp, bottom = 26.dp)
             ) {
                 GlassRoundButton("回到顶部", up = true) {
+                    attManageId = null
                     scope.launch { state.animateScrollToItem(0) }
                 }
             }
@@ -3583,48 +3866,72 @@ private fun LinkEditBlock(
             if (safeTitle.isNotBlank()) append(mdCached(safeTitle, ""))
         }
     }
+    val linkStyle = TextStyle(
+        color = Fg.copy(alpha = 0.82f),
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        fontFamily = FontFamily.SansSerif,
+        letterSpacing = (-0.2).sp
+    )
     Column(
-        modifier = Modifier
+        Modifier
             .fillMaxWidth()
-            .padding(start = 18.dp, end = 18.dp, bottom = 8.dp)
+            .padding(start = 18.dp, end = 18.dp, bottom = 3.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(CardSoft)
-            .padding(start = 11.dp, end = 8.dp, top = 6.dp, bottom = 7.dp)
+            .padding(start = 10.dp, end = 8.dp, top = 3.dp, bottom = 3.dp)
     ) {
         if (same && (safeTitle.isNotBlank() || author.isNotBlank())) {
-            // 与列表态一致：作者在前、用【】括起来，和标题同一行；URL 输入放在下面。
-            Text(preview, fontSize = 11.5.sp, lineHeight = 16.sp, color = Fg.copy(alpha = 0.68f),
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(6.dp))
+            // 预览只占一行；URL 输入和「链接/移除」合并到同一行，给正文省高度
+            Text(
+                preview,
+                fontSize = 10.5.sp,
+                lineHeight = 13.sp,
+                color = Fg.copy(alpha = 0.68f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("链接", fontSize = 10.5.sp, color = Faint)
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(6.dp))
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = linkStyle,
+                cursorBrush = SolidColor(Accent),
+                decorationBox = { inner ->
+                    // 光标和占位文字用同一套 lineHeight，并在同一 Box 里 CenterStart 对齐
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                        if (value.isBlank()) {
+                            Text(
+                                "粘贴链接 URL…",
+                                style = linkStyle.copy(color = Faint.copy(alpha = 0.6f))
+                            )
+                        }
+                        inner()
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
             Text(
                 "移除",
                 fontSize = 10.5.sp,
                 color = Sub,
-                modifier = Modifier.clickable(onClick = onRemove).padding(horizontal = 4.dp, vertical = 2.dp)
+                modifier = Modifier
+                    .clickable(onClick = onRemove)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
             )
         }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = true,
-            textStyle = TextStyle(color = Fg.copy(alpha = 0.82f), fontSize = 11.sp,
-                fontFamily = FontFamily.SansSerif, letterSpacing = (-0.2).sp),
-            cursorBrush = SolidColor(Accent),
-            decorationBox = { inner ->
-                Box {
-                    if (value.isBlank()) Text("粘贴链接 URL…", fontSize = 11.sp, color = Faint.copy(alpha = 0.6f))
-                    inner()
-                }
-            },
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-        )
         if (!same && value.isNotBlank()) {
-            Text("保存后自动解析标题和作者，解析结果只读", fontSize = 10.sp,
-                color = Faint.copy(alpha = 0.7f), modifier = Modifier.padding(top = 4.dp))
+            Text(
+                "保存后自动解析标题和作者，解析结果只读",
+                fontSize = 9.5.sp,
+                color = Faint.copy(alpha = 0.7f),
+                modifier = Modifier.padding(top = 1.dp)
+            )
         }
     }
 }
@@ -3703,6 +4010,21 @@ private fun NoteRow(
     onSetAttManage: (Boolean) -> Unit = {},
     /** 卡片附件管理模式里确认删除：直接删 */
     onAttDeleteNow: (Note, Att) -> Unit = { _, _ -> },
+    /** 附件管理态长按拖动到别的卡片：把附件移过去 */
+    onAttDragStart: (Att, Offset) -> Unit = { _, _ -> },
+    onAttDrag: (Offset) -> Unit = {},
+    onAttDragEnd: () -> Unit = {},
+    onAttDragCancel: () -> Unit = {},
+    /** 拖动中的本地附件顺序（只给来源卡） */
+    attDragOrder: List<Att>? = null,
+    /** 正在被拖动的附件 id（只给来源卡） */
+    attDraggingId: String? = null,
+    /** 跨待办拖到这张卡：末尾显示一个占位格 */
+    attDropAtEnd: Boolean = false,
+    /** 跨卡占位格的窗口矩形，松手飞入动画要用 */
+    onDropSlotBounds: ((Rect) -> Unit)? = null,
+    /** 管理态把每格矩形报给列表层 */
+    onAttBounds: (Att, Rect) -> Unit = { _, _ -> },
     dragMode: Boolean = false,
     dragActive: Boolean = false,
     onSort: () -> Unit = {},
@@ -3710,8 +4032,6 @@ private fun NoteRow(
 ) {
     val done = note.status == 1
     val fm = LocalFocusManager.current
-    val images = remember(note) { note.atts.filter { it.isImage } }
-    val files = remember(note) { note.atts.filter { !it.isImage } }
     var colorOpen by remember { mutableStateOf(false) }
     /** 点一下卡片：附件进入管理模式（右上角出删除键），再点一下退出 */
     val attManage = attManageOpen
@@ -3729,6 +4049,8 @@ private fun NoteRow(
         var rowW by remember { mutableIntStateOf(0) }
         var swipeRaw by remember(note.itemId) { mutableFloatStateOf(0f) }
         var swiping by remember(note.itemId) { mutableStateOf(false) }
+        /** 提交换区后强制把横向位移 snap 回 0，避免卡片在新位置从屏幕外再滑进来 */
+        var swipeResetToken by remember(note.itemId) { mutableIntStateOf(0) }
         var passed by remember(note.itemId) { mutableStateOf(false) }
         var gestureStartMs by remember(note.itemId) { mutableLongStateOf(0L) }
         val widthPx = if (rowW > 0) rowW.toFloat() else with(LocalDensity.current) { 360.dp.toPx() }
@@ -3739,10 +4061,16 @@ private fun NoteRow(
         val haptic = LocalHapticFeedback.current
         val swipeOffset by animateFloatAsState(
             targetValue = if (swiping) swipeRaw else 0f,
-            animationSpec = if (swiping) snap()
+            animationSpec = if (swiping || swipeResetToken > 0) snap()
             else spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
             label = "swipeX"
         )
+        LaunchedEffect(swipeResetToken) {
+            if (swipeResetToken > 0) {
+                delay(24)
+                swipeResetToken = 0
+            }
+        }
         val dragAbs = kotlin.math.abs(swipeOffset)
         val visualAbs = if (dragAbs <= commitPx) dragAbs else commitPx + (dragAbs - commitPx) * 0.35f
         val translateX = kotlin.math.sign(swipeOffset) * kotlin.math.min(visualAbs, capPx)
@@ -3759,12 +4087,13 @@ private fun NoteRow(
         var leaveDir by remember(note.itemId) { mutableIntStateOf(0) }
         val leaveX by animateFloatAsState(
             targetValue = if (leaving) leaveDir * rowW.toFloat().coerceAtLeast(1f) else 0f,
-            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+            // 退场用动画；提交换区后直接 snap 回 0，不能让卡片在新位置再滑一次
+            animationSpec = if (leaving) tween(durationMillis = 200, easing = FastOutSlowInEasing) else snap(),
             label = "leaveX"
         )
         val leaveAlpha by animateFloatAsState(
             targetValue = if (leaving) 0f else 1f,
-            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            animationSpec = if (leaving) tween(durationMillis = 180, easing = FastOutSlowInEasing) else snap(),
             label = "leaveA"
         )
 
@@ -3833,7 +4162,9 @@ private fun NoteRow(
                                     delay(210)
                                     onDoneNow()
                                     // 提交后把退场态收回：同一条笔记换区后 key 不变，
-                                    // 不收就会一直 alpha=0，像凭空消失。
+                                    // 不收就会一直 alpha=0，像凭空消失。这里要 snap，不能播回场动画，
+                                    // 否则卡片在新位置会从屏幕外再滑一次（用户看到的「又跳一下」）。
+                                    swipeResetToken++
                                     leaving = false
                                     leaveDir = 0
                                     swiping = false
@@ -3983,16 +4314,12 @@ private fun NoteRow(
                     // 长按交给外层的手势：按住不动仍是「动作菜单」，按住一拖就是调整顺序。
                     // 这里不能同时挂 onLongClick，否则长按会被点击识别先吃掉，拖不起来。
                     .combinedClickable(
-                        // 单击卡片：进/出「附件管理」（附件右上角冒出删除键），没有附件就什么都不做
+                        // 单击卡片：开/关附件管理；已有别的卡开着时，这一下只退出，不切到这张
                         onClick = {
                             when {
                                 batchMode -> onSelect()
-                                // 没附件也往下走：点空白卡片 = 把别处开着的角标收掉
-                                note.atts.isNotEmpty() -> {
-                                    onSetAttManage(!attManage)
-                                    attConfirm = null
-                                }
-                                else -> if (attManage) onSetAttManage(false)
+                                attManage -> { onSetAttManage(false); attConfirm = null }
+                                else -> { onSetAttManage(true); attConfirm = null }
                             }
                         },
                         onLongClick = null,
@@ -4027,59 +4354,54 @@ private fun NoteRow(
                     )
                 }
 
-                if (images.isNotEmpty() || files.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    // 跟桌面 .atts{flex-wrap:wrap} 一致：附件换行铺开，不做横向滚动。
-                    // 原来这里是 horizontalScroll，把横向手势全吃掉，带附件的卡片根本滑不动。
-                    FlowRow(
-                        Modifier.fillMaxWidth().animateContentSize(animationSpec = ATTACH_SIZE_SPEC),
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        verticalArrangement = Arrangement.spacedBy(9.dp)
-                    ) {
-                        images.forEach { a ->
-                            key(a.id) {
-                                AttTile(
-                                    note, a, false,
-                                    onClick = {
-                                        if (batchMode) onSelect()
-                                        // 图片也交给系统默认应用：和文件、视频同一条路
-                                        else if (!attManage) onOpenFile(a)
-                                    },
-                                    loadThumb = loadThumb,
-                                    dl = dlProgress[a.id],
-                                    cached = isAttCached(a),
-                                    onDownload = { onDownloadAtt(a) },
-                                    onCancelDl = { onCancelDownload(a) },
-                                    onShare = { ShareAttHandler(note, a) },
-                                    manage = attManage && !batchMode,
-                                    confirming = attConfirm == a.id,
-                                    onAskDelete = { attConfirm = a.id },
-                                    onCancelDelete = { attConfirm = null },
-                                    onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) }
-                                )
+                val displayAtts = attDragOrder ?: note.atts
+                AnimatedVisibility(
+                    visible = displayAtts.isNotEmpty() || attDropAtEnd,
+                    enter = expandVertically(animationSpec = tween(320)) + fadeIn(tween(160)),
+                    exit = shrinkVertically(animationSpec = tween(260)) + fadeOut(tween(140))
+                ) {
+                    Column {
+                        Spacer(Modifier.height(10.dp))
+                        // 跟桌面 .atts{flex-wrap:wrap} 一致：附件按 atts 原始顺序铺开，换行不横向滚。
+                        FlowRow(
+                            Modifier.fillMaxWidth().animateContentSize(animationSpec = ATTACH_SIZE_SPEC),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            displayAtts.forEach { a ->
+                                key(a.id) {
+                                    AttTile(
+                                        note, a, !a.isImage,
+                                        onClick = {
+                                            if (batchMode) onSelect()
+                                            else if (!attManage) onOpenFile(a)
+                                        },
+                                        loadThumb = loadThumb,
+                                        dl = dlProgress[a.id],
+                                        cached = isAttCached(a),
+                                        onDownload = { onDownloadAtt(a) },
+                                        onCancelDl = { onCancelDownload(a) },
+                                        onShare = { ShareAttHandler(note, a) },
+                                        onAttDragStart = { pos -> onAttDragStart(a, pos) },
+                                        onAttDrag = onAttDrag,
+                                        onAttDragEnd = onAttDragEnd,
+                                        onAttDragCancel = onAttDragCancel,
+                                        manage = attManage && !batchMode,
+                                        confirming = attConfirm == a.id,
+                                        onAskDelete = { attConfirm = a.id },
+                                        onCancelDelete = { attConfirm = null },
+                                        onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) },
+                                        dragging = attDraggingId == a.id,
+                                        onAttBounds = if (attManage) {
+                                            { r: Rect -> onAttBounds(a, r) }
+                                        } else null
+                                    )
+                                }
                             }
-                        }
-                        files.forEach { a ->
-                            key(a.id) {
-                                AttTile(
-                                    note, a, true,
-                                    onClick = {
-                                        if (batchMode) onSelect()
-                                        // 视频不再进内置播放器：下载好之后交给系统默认播放器
-                                        else if (!attManage) onOpenFile(a)
-                                    },
-                                    loadThumb = loadThumb,
-                                    dl = dlProgress[a.id],
-                                    cached = isAttCached(a),
-                                    onDownload = { onDownloadAtt(a) },
-                                    onCancelDl = { onCancelDownload(a) },
-                                    onShare = { ShareAttHandler(note, a) },
-                                    manage = attManage && !batchMode,
-                                    confirming = attConfirm == a.id,
-                                    onAskDelete = { attConfirm = a.id },
-                                    onCancelDelete = { attConfirm = null },
-                                    onConfirmDelete = { attConfirm = null; onAttDeleteNow(note, a) }
-                                )
+                            if (attDropAtEnd) {
+                                key("att-drop") {
+                                    AttachmentDropPlaceholder(onBounds = onDropSlotBounds)
+                                }
                             }
                         }
                     }
@@ -4434,6 +4756,30 @@ private fun decodeUriThumb(ctx: Context, uri: Uri, max: Int = 512): ImageBitmap?
 }.getOrNull()
 
 @Composable
+private fun AttachmentDropPlaceholder(onBounds: ((Rect) -> Unit)? = null) {
+    Box(
+        Modifier
+            .width(72.dp)
+            .height(72.dp)
+            .onGloballyPositioned { if (onBounds != null) onBounds(it.boundsInWindow()) }
+            .drawBehind {
+                val r = CornerRadius(10.dp.toPx())
+                drawRoundRect(Accent.copy(alpha = 0.10f), cornerRadius = r)
+                drawRoundRect(
+                    color = Accent.copy(alpha = 0.65f),
+                    cornerRadius = r,
+                    style = Stroke(
+                        width = 1.5.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(
+                            floatArrayOf(6.dp.toPx(), 5.dp.toPx())
+                        )
+                    )
+                )
+            }
+    )
+}
+
+@Composable
 private fun AttTile(
     note: Note,
     att: Att,
@@ -4454,10 +4800,21 @@ private fun AttTile(
     /** 管理态左上角那颗分享键：调用系统分享，把原件发给别的 App */
     onShare: () -> Unit = {},
     /** 管理态右下角那颗保存键：把已下载的原件存到手机 Download/随记 */
-    onSave: () -> Unit = { SaveAttHandler(note, att) }
+    onSave: () -> Unit = { SaveAttHandler(note, att) },
+    /** 管理态长按拖动：把附件拖到别的卡片（pos 是窗口坐标） */
+    onAttDragStart: ((Offset) -> Unit)? = null,
+    onAttDrag: (Offset) -> Unit = {},
+    onAttDragEnd: () -> Unit = {},
+    onAttDragCancel: () -> Unit = {},
+    /** 正在被拖动的那一格：显示虚线占位，不再画缩略图/角标 */
+    dragging: Boolean = false,
+    /** 管理态把这格的窗口矩形报给列表层，卡片内重排要用 */
+    onAttBounds: ((Rect) -> Unit)? = null
 ) {
     var bmp by remember(note.itemId, att.name, note.eTag) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(note.itemId, att.name, note.eTag) { mutableStateOf(false) }
+    var tileOrigin by remember { mutableStateOf(Offset.Zero) }
+    val dragStart = onAttDragStart
     LaunchedEffect(note.itemId, att.name, note.eTag) {
         if (isFileTile) return@LaunchedEffect
         // 冷启动时 blobs 目录 id 可能还没就绪，失败后再试一次，别把「图片」占位钉死
@@ -4477,7 +4834,28 @@ private fun AttTile(
         Modifier
             .width(72.dp)
             .attachmentPlacement()
+            .then(
+                // 平时滚动不要每帧给每个附件写 tileOrigin；只有进附件管理才需要这两份坐标
+                if (manage) Modifier.onGloballyPositioned {
+                    tileOrigin = it.positionInWindow()
+                    if (onAttBounds != null) onAttBounds(it.boundsInWindow())
+                } else Modifier
+            )
             .semantics { contentDescription = (if (isFileTile) "附件 " else "图片 ") + att.name }
+            // 拖动检测放在 clickable 外面：长按拖动要先拿到事件，否则会被点击识别吃掉
+            .then(
+                if (manage && dragStart != null) Modifier.pointerInput(att.id) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { pos -> dragStart(tileOrigin + pos) },
+                        onDragEnd = { onAttDragEnd() },
+                        onDragCancel = { onAttDragCancel() },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            onAttDrag(tileOrigin + change.position)
+                        }
+                    )
+                } else Modifier
+            )
             .combinedClickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -4757,6 +5135,25 @@ private fun AttTile(
                     }
                 }
             }
+            if (dragging) {
+                // 占位预览：暗底 + 虚线框，盖住原来的缩略图和角标；真正的预览是跟手的浮层
+                Box(
+                    Modifier.matchParentSize().drawBehind {
+                        val r = CornerRadius(10.dp.toPx())
+                        drawRoundRect(Color(0xFF0B0F0D), cornerRadius = r)
+                        drawRoundRect(
+                            color = Accent.copy(alpha = 0.65f),
+                            cornerRadius = r,
+                            style = Stroke(
+                                width = 1.5.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(
+                                    floatArrayOf(6.dp.toPx(), 5.dp.toPx())
+                                )
+                            )
+                        )
+                    }
+                )
+            }
         }
         // 文件名：和桌面 .nm 一样拆成「主体 + 后缀」，主体省略、后缀永远留着，
         // 这样 78dp 宽也能一眼看出是 pdf 还是 exe。
@@ -5033,6 +5430,37 @@ private fun EditorPage(
     var value by remember(state.token) { mutableStateOf(TextFieldValue(initialBody)) }
     val text = value.text
     val editing = state.editMode
+
+    /* 正文撤销/重做：按 500ms 合并连续输入，最多 100 步 */
+    val undoStack = remember(state.token) { androidx.compose.runtime.mutableStateListOf<TextFieldValue>() }
+    val redoStack = remember(state.token) { androidx.compose.runtime.mutableStateListOf<TextFieldValue>() }
+    var lastPushAt by remember(state.token) { mutableLongStateOf(0L) }
+    fun setEditorValue(next: TextFieldValue) {
+        val prev = value
+        if (next.text != prev.text) {
+            val now = System.currentTimeMillis()
+            if (undoStack.isEmpty() || now - lastPushAt > 500L) {
+                undoStack.add(prev)
+                if (undoStack.size > 100) undoStack.removeAt(0)
+            }
+            lastPushAt = now
+            redoStack.clear()
+        }
+        value = next
+    }
+    fun undoText() {
+        if (undoStack.isEmpty()) return
+        redoStack.add(value)
+        value = undoStack.removeAt(undoStack.lastIndex)
+        lastPushAt = 0L
+    }
+    fun redoText() {
+        if (redoStack.isEmpty()) return
+        undoStack.add(value)
+        value = redoStack.removeAt(redoStack.lastIndex)
+        lastPushAt = 0L
+    }
+
     var linkValue by remember(state.token) { mutableStateOf(note?.link?.url.orEmpty()) }
     var showLinkEdit by remember(state.token) { mutableStateOf(note?.link != null) }
     val hasLink = note?.link != null
@@ -5080,14 +5508,22 @@ private fun EditorPage(
     // 键盘顶上那条约有一个键盘高的空隙就是这么来的。这里只留一份。
     Column(Modifier.fillMaxSize().background(Bg).safeDrawingPadding()) {
         Row(
-            Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             TextButton(onClick = { if (dirty) confirmDiscard = true else onClose() }) {
                 Text("‹ 返回", fontSize = 13.sp, color = Sub)
             }
             Spacer(Modifier.weight(1f))
-            Text(if (dirty) "未保存" else "", fontSize = 11.sp, color = Faint)
+            if (editing) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    EditorHistoryButton(undo = true, enabled = undoStack.isNotEmpty()) { undoText() }
+                    EditorHistoryButton(undo = false, enabled = redoStack.isNotEmpty()) { redoText() }
+                }
+            }
             Spacer(Modifier.weight(1f))
             if (editing) {
                 val canSave = dirty && !busy
@@ -5120,7 +5556,7 @@ private fun EditorPage(
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     TextField(
                         value = value,
-                        onValueChange = { value = it },
+                        onValueChange = { setEditorValue(it) },
                         modifier = Modifier.fillMaxSize().focusRequester(focus),
                         textStyle = TextStyle(color = Fg, fontSize = 14.sp, lineHeight = 22.sp),
                         placeholder = { Text("写点什么…", fontSize = 14.sp, color = Faint) },
@@ -5149,12 +5585,7 @@ private fun EditorPage(
                         onRemove = { linkValue = ""; showLinkEdit = false }
                     )
                 } else {
-                    TextButton(
-                        onClick = { showLinkEdit = true },
-                        modifier = Modifier.padding(start = 8.dp, bottom = 2.dp)
-                    ) {
-                        Text("＋ 链接", fontSize = 11.5.sp, color = Sub)
-                    }
+                    FootAction("＋ 链接") { showLinkEdit = true }
                 }
             }
             // 桌面端那套 Markdown 快捷语法：手机上收成一条可横滑的工具条，贴在键盘上方
@@ -5167,7 +5598,7 @@ private fun EditorPage(
                     val body = picked.ifEmpty { "文字" }
                     val out = s.substring(0, a) + pre + body + suf + s.substring(b)
                     val caret = a + pre.length + body.length + suf.length
-                    value = TextFieldValue(out, TextRange(caret))
+                    setEditorValue(TextFieldValue(out, TextRange(caret)))
                 },
                 onLine = { pre ->
                     val s = value.text
@@ -5176,7 +5607,7 @@ private fun EditorPage(
                     var lineStart = a
                     while (lineStart > 0 && s[lineStart - 1] != '\n') lineStart--
                     val out = s.substring(0, lineStart) + pre + s.substring(lineStart)
-                    value = TextFieldValue(out, TextRange(a + pre.length))
+                    setEditorValue(TextFieldValue(out, TextRange(a + pre.length)))
                 }
             )
             HorizontalDivider(color = LineFaint)
@@ -5208,9 +5639,9 @@ private fun EditorPage(
             HorizontalDivider(color = LineFaint)
             Column(
                 Modifier.fillMaxWidth()
-                    .heightIn(max = if (editing) 168.dp else 210.dp)
+                    .heightIn(max = if (editing) 132.dp else 160.dp)
                     .verticalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
+                    .padding(start = 20.dp, end = 12.dp, top = 3.dp, bottom = 3.dp)
             ) {
                 val totalAtts = visibleAtts.size + state.pending.size
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -5263,9 +5694,9 @@ private fun EditorPage(
                 FlowRow(
                     Modifier.fillMaxWidth()
                         .animateContentSize(animationSpec = ATTACH_SIZE_SPEC)
-                        .padding(top = 8.dp),
+                        .padding(top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     visibleAtts.forEach { a ->
                         key(a.id) {
@@ -5365,6 +5796,51 @@ private fun EditorPage(
  * 外面是横向滚动，别让按钮把行挤断；每个按钮只管「插标记」，真正的渲染交给 mdLite。
  */
 @Composable
+private fun EditorHistoryButton(undo: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = if (undo) "撤销" else "重做" },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.size(20.dp)) {
+            val c = if (enabled) Sub else Faint.copy(alpha = 0.28f)
+            val sw = 2.2.dp.toPx()
+            if (undo) {
+                drawHistoryArrow(c, sw)
+            } else {
+                scale(-1f, 1f, center) { drawHistoryArrow(c, sw) }
+            }
+        }
+    }
+}
+
+/** 粗一点的弯箭头：曲线 + 实心箭头，撤销/重做镜像。 */
+private fun DrawScope.drawHistoryArrow(color: Color, stroke: Float) {
+    val w = size.width
+    val h = size.height
+    val curve = Path().apply {
+        moveTo(w * 0.82f, h * 0.76f)
+        cubicTo(w * 0.82f, h * 0.34f, w * 0.30f, h * 0.26f, w * 0.18f, h * 0.50f)
+    }
+    drawPath(
+        curve,
+        color,
+        style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    )
+    val tip = Offset(w * 0.18f, h * 0.50f)
+    val head = Path().apply {
+        moveTo(tip.x, tip.y)
+        lineTo(tip.x + w * 0.20f, tip.y - h * 0.17f)
+        lineTo(tip.x + w * 0.20f, tip.y + h * 0.07f)
+        close()
+    }
+    drawPath(head, color)
+}
+
+@Composable
 private fun MarkdownBar(
     onWrap: (String, String) -> Unit,
     onLine: (String) -> Unit
@@ -5373,7 +5849,7 @@ private fun MarkdownBar(
         Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .padding(horizontal = 8.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -5401,18 +5877,18 @@ private fun MdKey(
 ) {
     Box(
         Modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .height(26.dp)
+            .clip(RoundedCornerShape(7.dp))
             .background(Color(0x14FFFFFF))
-            .border(1.dp, LineFaint, RoundedCornerShape(8.dp))
+            .border(1.dp, LineFaint, RoundedCornerShape(7.dp))
             .semantics { contentDescription = "Markdown $label" }
             .combinedClickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             color = Fg.copy(alpha = 0.82f),
             fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
             fontStyle = if (italic) androidx.compose.ui.text.font.FontStyle.Italic

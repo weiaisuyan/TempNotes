@@ -547,6 +547,101 @@ object NotesRepo {
         return saved
     }
 
+    /**
+     * 把一条附件从一个待办移到另一个待办（桌面端 MoveAttachment 同语义）。
+     * 顺序：先加到目标，再从来源移除 —— 目标写失败时来源不动；来源移除失败时两边都有，
+     * 宁可重复也不丢。附件 `stored` 路径保持原样，桌面端启动时的 RepairAttachmentPaths
+     * 会把它复制到新待办的 blobs 目录。
+     */
+    data class MoveAttachmentResult(val target: Note, val source: Note?)
+
+    fun moveAttachment(
+        g: GraphClient,
+        from: Note,
+        to: Note,
+        att: Att,
+        deletedFolderId: String? = null,
+        cacheDir: File? = null
+    ): MoveAttachmentResult {
+        if (from.itemId == to.itemId) throw GraphException("来源和目标同一条待办")
+        if (to.atts.any { it.id == att.id }) throw GraphException("目标待办已经有这条附件")
+        if (to.atts.any { it.name == att.name }) {
+            throw GraphException("目标待办已有同名附件，先改名再移")
+        }
+
+        val toSaved = mutate(g, to, cacheDir) { o ->
+            val atts = o.optJSONArray("atts") ?: JSONArray()
+            atts.put(
+                JSONObject()
+                    .put("id", att.id)
+                    .put("kind", att.kind)
+                    .put("orig", att.name)
+                    .put("stored", att.stored)
+                    .put("size", att.size)
+                    .put("linked", false)
+            )
+            o.put("atts", atts)
+        }
+        val fromSaved = try {
+            mutate(g, from, cacheDir) { o ->
+                val atts = o.optJSONArray("atts") ?: JSONArray()
+                val keep = JSONArray()
+                for (i in 0 until atts.length()) {
+                    val a = atts.optJSONObject(i) ?: continue
+                    if (str(a, "id") == att.id) continue
+                    keep.put(a)
+                }
+                o.put("atts", keep)
+            }
+        } catch (t: Throwable) {
+            throw GraphException("已加到目标待办，但从原待办移除失败：${t.message}")
+        }
+
+        // 和桌面端 PruneIfEmpty 对齐：来源卡没有正文、链接、附件了——
+        //  · 还有 removed 附件：整条进回收站，别让那些附件失去宿主；
+        //  · 什么都没有：删掉这张空卡（写墓碑，但保留 blobs 目录，里面还有刚移走的附件）。
+        val noText = fromSaved.text.isBlank() && fromSaved.display.isBlank() &&
+            fromSaved.link?.url.isNullOrBlank()
+        if (noText && fromSaved.atts.isEmpty() && fromSaved.status != 2) {
+            if (fromSaved.removed.isNotEmpty()) {
+                val trashed = mutate(g, fromSaved, cacheDir) { o ->
+                    o.put("status", 2)
+                    o.put("pinned", false)
+                }
+                return MoveAttachmentResult(toSaved, trashed)
+            }
+            if (!deletedFolderId.isNullOrBlank()) {
+                purge(g, fromSaved, deletedFolderId, cacheDir, blobsId = null)
+            } else {
+                g.deleteItem(fromSaved.itemId)
+            }
+            return MoveAttachmentResult(toSaved, null)
+        }
+        return MoveAttachmentResult(toSaved, fromSaved)
+    }
+
+    /** 按 orderedIds 重排一条笔记的 atts；不在列表里的（异常数据）原样追加。 */
+    fun reorderAttachments(
+        g: GraphClient,
+        note: Note,
+        orderedIds: List<String>,
+        cacheDir: File? = null
+    ): Note = mutate(g, note, cacheDir) { o ->
+        val atts = o.optJSONArray("atts") ?: JSONArray()
+        val byId = LinkedHashMap<String, JSONObject>()
+        val extras = ArrayList<JSONObject>()
+        for (i in 0 until atts.length()) {
+            val a = atts.optJSONObject(i) ?: continue
+            val id = str(a, "id")
+            if (id.isNotBlank()) byId[id] = a else extras.add(a)
+        }
+        val out = JSONArray()
+        for (id in orderedIds) byId.remove(id)?.let { out.put(it) }
+        byId.values.forEach { out.put(it) }
+        extras.forEach { out.put(it) }
+        o.put("atts", out)
+    }
+
     /* ---------------------------- 加载 ---------------------------- */
 
     /**

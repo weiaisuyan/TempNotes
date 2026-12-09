@@ -686,6 +686,23 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
   filter:drop-shadow(0 2px 5px rgba(0,0,0,.32));
 }
 .att .thumbbox .ico{display:block}
+  /* 文件类型角标：Windows 没有 APK/EXE/ZIP 关联图标时的兜底，和 Android 端同一套色系 */
+  .att .thumbbox .extbadge{
+    width:72px;height:72px;border-radius:10px;
+    display:flex;align-items:center;justify-content:center;
+    background:
+      linear-gradient(160deg, rgba(255,255,255,.055), rgba(255,255,255,.012)),
+      #101412;
+    border:1.5px solid var(--ec);
+    box-shadow:inset 0 0 0 1px rgba(0,0,0,.30), 0 2px 7px rgba(0,0,0,.28);
+    color:var(--ec);
+    font-size:14px;font-weight:700;letter-spacing:.5px;
+    font-family:ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  }
+  .att .thumbbox .extbadge .extt{
+    padding:2px 6px;border-radius:6px;
+    background:rgba(0,0,0,.20);
+  }
 
   /* 视频还没抽到首帧时的占位：深色玻璃块 + 小播放标（不再用 40px 的大播放器图标） */
   .att .vidph{
