@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.Serialization.Json;
 using System.Text;
 using TempNotes;
+using TempNotes2;
 
 /// <summary>
 /// 数据层回归。必须在临时目录里跑：Store() 的根目录是「exe 所在目录\data」，
@@ -85,6 +86,7 @@ class H
         TestMigrateLegacy();
         TestConflictSweep();
         TestRepairAttachmentPaths();
+        TestDraftStore();
 
         Console.WriteLine(fail == 0 ? "ALL PASS" : ("FAILED=" + fail));
         return fail == 0 ? 0 : 1;
@@ -269,5 +271,122 @@ class H
             Check("路径修复: StoredPath 改到可达位置", fixedPath == real, "实际=" + fixedPath);
             Check("路径修复: 文件确实可读", File.Exists(fixedPath), "读不到，缩略图/打开都会失效");
         }
+    }
+
+    // ---------------- 4. 输入框草稿（占位附件 + 文字） ----------------
+
+    /// <summary>
+    /// 草稿是本机状态的唯一副本：丢了就是用户拖进来的文件没了。
+    /// 这里覆盖「落盘 / 重排 / 重启恢复 / 删除 / 上限 / 实体丢失自修复」。
+    /// </summary>
+    static void TestDraftStore()
+    {
+        string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "case-draft");
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+
+        var d0 = new DraftStore(dir);
+        Check("草稿: 初始为空", d0.IsEmpty && d0.Count == 0, "count=" + d0.Count);
+
+        string t1 = Path.Combine(dir, "tmp-src1.bin");
+        File.WriteAllText(t1, "AAAA");
+        var a1 = d0.AddFile("报告.zip", "file", 4, t1);
+        string t2 = Path.Combine(dir, "tmp-src2.bin");
+        File.WriteAllText(t2, "BBBBBB");
+        var a2 = d0.AddFile("图.png", "image", 6, t2);
+        Check("草稿: 加两个占位", a1 != null && a2 != null && d0.Count == 2, "count=" + d0.Count);
+        Check("草稿: 实体已落草稿目录", a1 != null && File.Exists(a1.StoredPath), a1 == null ? "null" : a1.StoredPath);
+        Check("草稿: 原临时文件已移走", a1 != null && !File.Exists(t1), "还留在 tmp");
+
+        d0.SetText("买牛奶");
+        var d1 = new DraftStore(dir);          // 重启
+        Check("草稿: 重启后文字还在", d1.SnapshotText() == "买牛奶", "text=" + d1.SnapshotText());
+        Check("草稿: 重启后占位还在", d1.Count == 2, "count=" + d1.Count);
+
+        // 顺序：把第二个挪到前面，重启后保持
+        d1.Reorder(new string[] { a2.Id, a1.Id });
+        var d2 = new DraftStore(dir);
+        var order = d2.Snapshot();
+        Check("草稿: 拖动排序落盘", order.Count == 2 && order[0].Id == a2.Id && order[1].Id == a1.Id,
+              order.Count < 2 ? "count=" + order.Count : ("first=" + order[0].Id));
+
+        // 删一个：记录 + 目录都要没
+        d2.Remove(a2.Id);
+        Check("草稿: 删除后记录减少", d2.Count == 1, "count=" + d2.Count);
+        Check("草稿: 删除后实体目录已清",
+              !Directory.Exists(Path.Combine(d2.FilesDir, a2.Id)), "目录还在");
+
+        // 实体被手工删掉：重启时自动剔除，不留打不开的格子
+        if (File.Exists(a1.StoredPath)) File.Delete(a1.StoredPath);
+        var d3 = new DraftStore(dir);
+        Check("草稿: 实体丢失自动剔除", d3.Count == 0, "count=" + d3.Count);
+
+        // 上限
+        var d4 = new DraftStore(dir);
+        int added = 0;
+        for (int i = 0; i < DraftStore.MaxAtts + 3; i++)
+        {
+            string tp = Path.Combine(dir, "t" + i + ".bin");
+            File.WriteAllText(tp, "x");
+            if (d4.AddFile("f" + i + ".txt", "file", 1, tp) != null) added++;
+        }
+        Check("草稿: 上限 " + DraftStore.MaxAtts + " 个", added == DraftStore.MaxAtts && d4.Count == DraftStore.MaxAtts,
+              "added=" + added + " count=" + d4.Count);
+
+        // 文件名清洗：路径分隔符不能穿透草稿目录
+        string tp2 = Path.Combine(dir, "t9.bin");
+        File.WriteAllText(tp2, "x");
+        var bad = d4.AddFile("../../怪名.txt", "file", 1, tp2);
+        Check("草稿: 非法文件名被清洗",
+              bad == null || (bad.Name.IndexOf('/') < 0 && bad.Name.IndexOf('\\') < 0 && bad.Name != ".."),
+              bad == null ? "null" : bad.Name);
+
+        // 提交：占位实体搬进 blobs，id 原样保留；重名自动加序号
+        string cdir = Path.Combine(dir, "commit");
+        var d6 = new DraftStore(cdir);
+        string c1 = Path.Combine(cdir, "src1.bin");
+        File.WriteAllText(c1, "1234567");
+        var ca1 = d6.AddFile("同名.txt", "file", 7, c1);
+        string c2 = Path.Combine(cdir, "src2.bin");
+        File.WriteAllText(c2, "abcdefg");
+        var ca2 = d6.AddFile("同名.txt", "file", 7, c2);
+
+        string blobRoot = Path.Combine(cdir, "blobs");
+        System.Collections.Generic.List<string> movedIds;
+        string cErr;
+        var made = d6.CommitTo("note1", blobRoot, out movedIds, out cErr);
+        Check("草稿提交: 两个附件都搬走", made.Count == 2 && movedIds.Count == 2,
+              "made=" + made.Count + " ids=" + movedIds.Count);
+        Check("草稿提交: id 原样保留（缩略图不用重生成）",
+              made.Count == 2 && made[0].Id == ca1.Id, made.Count > 0 ? made[0].Id : "null");
+        Check("草稿提交: 落在 blobs\\<noteId>\\",
+              made.Count > 0 && made[0].StoredPath.StartsWith(Path.Combine(blobRoot, "note1")),
+              made.Count > 0 ? made[0].StoredPath : "null");
+        Check("草稿提交: 重名自动加序号",
+              made.Count == 2 && made[0].OrigName != made[1].OrigName,
+              made.Count > 1 ? made[0].OrigName + "/" + made[1].OrigName : "少文件");
+        Check("草稿提交: 草稿目录里的实体已移走",
+              Directory.GetFiles(Path.Combine(d6.FilesDir, ca1.Id)).Length == 0, "还在");
+
+        // 提交失败：实体被删 → 返回空 + 错因，记录仍留在草稿（不能静默丢）
+        string cdir2 = Path.Combine(dir, "commit2");
+        var d7 = new DraftStore(cdir2);
+        string c3 = Path.Combine(cdir2, "s3.bin");
+        File.WriteAllText(c3, "x");
+        var ca3 = d7.AddFile("会失败.txt", "file", 1, c3);
+        File.Delete(ca3.StoredPath);
+        System.Collections.Generic.List<string> movedIds2;
+        string err2;
+        var made2 = d7.CommitTo("note2", Path.Combine(cdir2, "blobs"), out movedIds2, out err2);
+        Check("草稿提交: 搬失败给出错因", made2.Count == 0 && !string.IsNullOrEmpty(err2), "err=" + err2);
+        Check("草稿提交: 失败项仍留在草稿里", d7.Count == 1, "count=" + d7.Count);
+
+        // 清空
+        d4.Clear();
+        var d5 = new DraftStore(dir);
+        Check("草稿: 清空后重启仍为空", d5.IsEmpty && d5.Count == 0,
+              "text=" + d5.SnapshotText() + " count=" + d5.Count);
+        Check("草稿: 清空后 files 目录已空",
+              Directory.GetDirectories(d5.FilesDir).Length == 0,
+              "dirs=" + Directory.GetDirectories(d5.FilesDir).Length);
     }
 }

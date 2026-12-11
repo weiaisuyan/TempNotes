@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -1336,6 +1336,26 @@ namespace TempNotes2
                     cw.SetVirtualHostNameToFolderMapping("thumbs.local", thumbs, CoreWebView2HostResourceAccessKind.Allow);
 
                 cw.Settings.AreDefaultContextMenusEnabled = false;
+                // WebView2 渲染进程崩掉（内存爆 / 图片解码异常）时：主进程还活着、窗口白屏，
+                // 用户看到的就是「程序崩了」，而 bridge.log 里一个字都没有（实测 2026-12-09）。
+                // 这里必须记一笔，并自动重载页面把人救回来。
+                cw.ProcessFailed += (s2, e2) =>
+                {
+                    try
+                    {
+                        log("WebView2 进程失败 kind=" + e2.ProcessFailedKind + " reason=" + e2.Reason);
+                        if (e2.ProcessFailedKind == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedKind.RenderProcessExited ||
+                            e2.ProcessFailedKind == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                        {
+                            Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                try { cw.Reload(); log("WebView2 渲染进程失败：已自动重载页面"); }
+                                catch (Exception ex2) { log("WebView2 自动重载失败 " + ex2.Message); }
+                            }));
+                        }
+                    }
+                    catch (Exception ex) { log("WebView2 进程失败处理异常 " + ex.Message); }
+                };
                 cw.Settings.IsStatusBarEnabled = false;
                 cw.Settings.AreDevToolsEnabled = true;
                 // 必须保持 true：WebView2 是一个独立 HWND，把它设成 false 后

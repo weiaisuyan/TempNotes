@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -167,6 +169,8 @@ class MainActivity : ComponentActivity() {
     private var dlConfirmOpenAfter = false
 
     private var banner by mutableStateOf<String?>(null)
+    /** 当前横幅是不是「上次闪退」：用户关掉时一并删掉 crash/last.txt，避免每次启动都弹。 */
+    private var bannerIsCrash by mutableStateOf(false)
     private var editor by mutableStateOf<EditorState?>(null)
 
     /* ---------- 设置（对齐桌面端 设置面板，落 SharedPreferences） ---------- */
@@ -210,14 +214,27 @@ class MainActivity : ComponentActivity() {
     /** 每次回到前台只检查一次剪贴板，避免窗口焦点来回切时反复读、反复弹系统提示。 */
     private var clipboardCheckedThisForeground = false
     private var lastStopAt = 0L
+    /** 最近一次完整同步成功的时间：编辑页返回时用它决定要不要补刷。 */
+    private var lastSyncAt = 0L
     /** 回前台自动刷新阈值：后台待满 5 分钟，回来静默拉一次。 */
-    private val autoRefreshTtlMs = 5 * 60_000L
+    private val autoRefreshTtlMs = 30_000L
+    /** 网络恢复监听：网络一回来就静默补刷，不用用户下拉。 */
+    private var netWatch: ConnectivityManager.NetworkCallback? = null
+    private var lastNetRetryAt = 0L
     /** 设置里的「剪贴板链接提醒」开关，默认开。 */
     private var clipboardLinkPrompt by mutableStateOf(true)
 
     /** 分享进来的纯文字：塞进输入框让用户先看一眼再保存。 */
     private var composerPrefill by mutableStateOf("")
     private var composerPrefillToken by mutableLongStateOf(0L)
+    /** 恢复草稿时只填字、不弹键盘；系统分享才聚焦 */
+    private var composerPrefillFocus by mutableStateOf(true)
+    /** 分享/新建后让列表滚到新卡并闪一下：itemId + 一次性 token */
+    private var newNoteSignal by mutableStateOf<Pair<String, Long>?>(null)
+    /* 输入框草稿：还没提交的文字 + 占位附件。进程被杀也不丢（文件已复制进 filesDir/draft）。 */
+    private var draftText by mutableStateOf("")
+    private var draftPicks by mutableStateOf<List<DraftPick>>(emptyList())
+    private var draftSaveJob: Job? = null
 
     /** 分享进来的一份内容：正文 + 可选链接 + 附件。链接不能混进正文。 */
     private data class SharedPayload(
@@ -258,6 +275,44 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         oauth = OAuthManager(this)
+
+        // 输入框草稿：上次没提交的文字 + 占位附件先回到界面（不聚焦、不弹键盘）
+        runCatching {
+            val d = DraftStore.load(this)
+            draftText = d.text
+            draftPicks = d.picks
+            if (d.text.isNotBlank()) {
+                composerPrefill = d.text
+                composerPrefillFocus = false
+                composerPrefillToken = System.nanoTime()
+            }
+        }
+
+        // 上次闪退的现场：只弹一条可截图的文字，不打断使用。
+        // 手机没连电脑时，这是唯一能拿到异常类型的入口。
+        runCatching { Diag.lastCrash(this) }.getOrNull()?.let { txt ->
+            val line = txt.lineSequence().firstOrNull {
+                it.contains("Exception") || it.startsWith("java.") || it.startsWith("kotlin.")
+            } ?: "堆栈已存 files/crash/last.txt"
+            val stage = txt.lineSequence().firstOrNull { it.startsWith("阶段：") }
+                ?.removePrefix("阶段：")?.trim().orEmpty()
+            val ver = txt.lineSequence().firstOrNull { it.startsWith("版本：") }
+                ?.removePrefix("版本：")?.trim().orEmpty()
+            // 带上前几层堆栈：截图就能定位到具体调用点，不用再猜是哪种异常。
+            val frames = txt.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("at ") }
+                .take(3)
+                .joinToString("\n") { "· " + it.removePrefix("at ").take(90) }
+            if (banner == null) {
+                banner = "上次运行异常" + (if (ver.isNotEmpty()) " v$ver" else "") +
+                    (if (stage.isNotEmpty()) "[$stage]" else "") +
+                    "：" + line.take(100) + (if (frames.isNotEmpty()) "\n$frames" else "")
+                bannerIsCrash = true
+            }
+        }
+        Diag.mark("MainActivity.onCreate")
+        watchNetwork()
 
         // 先恢复设置再 setContent：主题色一进场就是用户选的那套，不会闪一下默认绿
         themeId = prefs.getInt("theme", 9)
@@ -327,7 +382,13 @@ class MainActivity : ComponentActivity() {
                         onLogin = { login() },
                         onRefresh = { refresh(feedback = true) },
                         onLogout = { logout() },
-                        onDismissBanner = { banner = null },
+                        onDismissBanner = {
+                            banner = null
+                            if (bannerIsCrash) {
+                                bannerIsCrash = false
+                                Diag.clearLastCrash(this@MainActivity)
+                            }
+                        },
                         onCreate = { text -> quickCreate(text) },
                         onOpen = { n -> hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = false) },
                         onEdit = { n -> hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = true) },
@@ -372,7 +433,6 @@ class MainActivity : ComponentActivity() {
                         onRemovePending = { p -> removePending(p) },
                         uploading = uploading,
                         onAddPicked = { uri -> stagePicked(uri) },
-                        onCreateWithFiles = { text, uris -> createWithFiles(text, uris) },
                         dlConfirm = dlConfirm,
                         onDownloadConfirm = {
                             dlConfirm?.let { (n, a) ->
@@ -389,6 +449,21 @@ class MainActivity : ComponentActivity() {
                         sortMode = sortMode,
                         composerPrefill = composerPrefill,
                         composerPrefillToken = composerPrefillToken,
+                        composerPrefillFocus = composerPrefillFocus,
+                        newNoteSignal = newNoteSignal,
+                        draftPicks = draftPicks,
+                        onDraftText = { s -> draftText = s; persistDraftSoon() },
+                        onPickFiles = { uris -> addPickedToDraft(uris) },
+                        onRemovePick = { id -> removeDraftPick(id) },
+                        onReorderPicks = { list -> draftPicks = list },
+                        onReorderDone = { persistDraftNow() },
+                        onClearDraft = {
+                            DraftStore.clear(draftPicks)
+                            draftPicks = emptyList()
+                            draftText = ""
+                            persistDraftNow()
+                        },
+                        onCommitDraft = { text -> commitDraft(text) },
                         onSortEnter = {
                             hideIme()
                             selected = emptySet()
@@ -402,11 +477,11 @@ class MainActivity : ComponentActivity() {
                         onSortCancel = { sortMode = false },
                         onOpenMedia = { n, attId -> viewer = n to attId },
                         onOpenFile = { n, a -> openAttachment(n, a) },
-                        onMoveAttachment = { src, dst, a -> moveAttachment(src, dst, a) },
+                        onMoveAttachment = { src, dst, a, at -> moveAttachment(src, dst, a, at) },
                         onReorderAttachments = { n, ids -> reorderAttachments(n, ids) },
                         onCloseViewer = { viewer = null },
                         onSave = { text, link -> saveEditor(text, link) },
-                        onEditorClose = { hideIme(); editor = null },
+                        onEditorClose = { hideIme(); editor = null; refreshAfterEditor() },
                         onOpenLink = { url -> openExternalLink(url) },
                         onUndo = { undoLast() },
                         onCopyText = { text ->
@@ -491,6 +566,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        netWatch?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        netWatch = null
         scope.cancel()
         super.onDestroy()
     }
@@ -547,6 +626,33 @@ class MainActivity : ComponentActivity() {
         // 否则再进来光标还会在闪（用户报的就是这个）。
         hideIme()
         window.decorView.clearFocus()
+        // 草稿最后一笔立刻落盘：防抖窗口里被系统杀掉也不会丢
+        persistDraftNow()
+    }
+
+    /**
+     * 网络一恢复就静默补一次：断网/DNS 抖动结束、Wi‑Fi 与流量切换完成时，
+     * 不需要用户自己去下拉。只在列表页、数据已过期时做，失败仍然静默。
+     */
+    private fun watchNetwork() {
+        if (netWatch != null) return
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastNetRetryAt < 5_000L) return
+                    lastNetRetryAt = now
+                    runOnUiThread {
+                        if (phase != Phase.READY) return@runOnUiThread
+                        if (System.currentTimeMillis() - lastSyncAt < autoRefreshTtlMs) return@runOnUiThread
+                        autoRefresh()
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            netWatch = cb
+        }
     }
 
     /**
@@ -631,9 +737,33 @@ class MainActivity : ComponentActivity() {
         withContext(Dispatchers.IO) {
             getSharedPreferences("suiji_labels", MODE_PRIVATE).getString("json", null)
         }?.let { json -> NotesRepo.parseLabels(json)?.let { labels = it } }
-        // 先把上次缓存的笔记铺出来（毫秒级），网络同步在后台接着跑；离线也能看
-        val cached = withContext(Dispatchers.IO) { runCatching { NotesRepo.loadFromCache(noteCache()) }.getOrNull() }
-            .orEmpty()
+        // 先把上次缓存的笔记铺出来（毫秒级），网络同步在后台接着跑；离线也能看。
+        // 但不能无脑铺：缓存里可能有服务器上已经删掉的旧笔记（墓碑/外部写入留下的），
+        // 冷启动会先闪出来，刷新才消失。这里按「上次成功同步的服务器 id 集合」过滤，
+        // 并把不在集合里的缓存文件直接删掉；刚升级到新版本的那一次干脆不铺缓存，
+        // 等网络结果一次到位（避免升级后第一次打开看到旧残影）。
+        val idsPrefs = getSharedPreferences("suiji_ids", MODE_PRIVATE)
+        val lastVer = idsPrefs.getInt("cache_ver", 0)
+        val upgraded = lastVer != 0 && lastVer != BuildConfig.VERSION_CODE
+        idsPrefs.edit().putInt("cache_ver", BuildConfig.VERSION_CODE).apply()
+        val knownIds = idsPrefs.getStringSet("cache_ids", null)
+        val cached = withContext(Dispatchers.IO) {
+            if (upgraded) {
+                emptyList()
+            } else {
+                val all = runCatching { NotesRepo.loadFromCache(noteCache()) }.getOrNull().orEmpty()
+                if (knownIds.isNullOrEmpty()) {
+                    all
+                } else {
+                    val dir = noteCache()
+                    all.filter { it.itemId !in knownIds }.forEach { n ->
+                        java.io.File(dir, "${n.itemId}.json").delete()
+                        java.io.File(dir, "${n.itemId}.etag").delete()
+                    }
+                    all.filter { it.itemId in knownIds }
+                }
+            }
+        }
         cached.filter { it.status < 2 }.takeIf { it.isNotEmpty() }?.let { notes = it }
         trashNotes = cached.filter { it.status >= 2 }.sortedWith(trashOrder)
         phase = Phase.READY
@@ -691,6 +821,16 @@ class MainActivity : ComponentActivity() {
                         error = failed
                     )
                 }
+                // 首屏/后台刷新失败：6 秒后静默再补一次（DNS 抖动通常这时已恢复），
+                // 不重复弹错误；仍失败就等网络回调或用户下拉。
+                if (failed && !feedback) {
+                    scope.launch {
+                        delay(6_000)
+                        if (phase == Phase.READY && !refreshing && !busy && !uploading &&
+                            loadJob?.isActive != true
+                        ) autoRefresh()
+                    }
+                }
                 // graph / 目录 id 这时才齐；分享进来的文件要等到这里才落地
                 maybeApplyShare()
             }
@@ -698,7 +838,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 回前台自动刷新：后台待满 5 分钟才拉，避免切进切出反复请求。
+     * 回前台自动刷新：后台待满 30 秒就静默拉一次，避免切进切出反复请求。
      * 冷启动 lastStopAt=0，由 bootstrap 刷；这里只处理「进程还在、从后台回来」。
      * 编辑/设置/回收站/图片预览/批量/排序时不打断；失败静默（登录失效除外）。
      */
@@ -709,15 +849,45 @@ class MainActivity : ComponentActivity() {
         val stoppedAt = lastStopAt
         if (stoppedAt <= 0L) return
         if (System.currentTimeMillis() - stoppedAt < autoRefreshTtlMs) return
-        refresh(clearBanner = false, silent = true)
+        autoRefresh()
+    }
+
+    /**
+     * 静默自动刷新：不置 refreshing/busy，不转圈、不弹提示、不显示同步进度。
+     * 只在列表页、没有编辑/设置/回收站/看图/批量/排序、没有上传/保存时跑；
+     * 失败也静默（登录失效例外），用户下拉时才需要看到失败。
+     */
+    private fun autoRefresh() {
+        if (phase != Phase.READY) return
+        if (loadJob?.isActive == true) return
+        if (editor != null || settingsOpen || trashOpen || viewer != null || batchMode || sortMode) return
+        if (uploading || busy) return
+        loadJob = scope.launch {
+            try {
+                doRefresh(live = false)
+                // 之前那条「连不上 OneDrive」如果还挂着，现在通了就撤掉，不用用户点关闭。
+                if (!bannerIsCrash && banner?.contains("OneDrive") == true) banner = null
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (t is AuthExpiredException) report(t, toBanner = true)
+            }
+        }
+    }
+
+    /** 从编辑页回到列表：距上次同步超过 30 秒就静默补一次。 */
+    private fun refreshAfterEditor() {
+        if (System.currentTimeMillis() - lastSyncAt < autoRefreshTtlMs) return
+        autoRefresh()
     }
 
     private suspend fun doRefresh(live: Boolean) {
         var healed = false
-        var retriedNet = false
+        var netRetried = false
+        var dnsTries = 0
         while (true) {
             try {
                 loadOnce(live)
+                repairDuplicateAtts()
                 return
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -732,15 +902,28 @@ class MainActivity : ComponentActivity() {
                     deletedId = null
                     continue
                 }
-                // 网络抖一下（超时/连不上）就别急着喊「网络不通」：静默再试一次
-                if (!retriedNet && isTransientNet(t)) {
-                    retriedNet = true
+                // DNS 抖动最常见（Wi‑Fi/流量切换、刚回前台、路由器 DNS 抽风）：
+                // 多试几次再报错，别让用户刚打开就看到红色的「域名解析失败」。
+                if (isDnsFailure(t) && dnsTries < 3) {
+                    dnsTries++
+                    delay(900L * dnsTries)
+                    continue
+                }
+                // 其它网络抖动（超时/连不上/断连）：静默再试一次
+                if (!netRetried && isTransientNet(t)) {
+                    netRetried = true
                     delay(800)
                     continue
                 }
                 throw t
             }
         }
+    }
+
+    private fun isDnsFailure(t: Throwable): Boolean {
+        if (t is java.net.UnknownHostException) return true
+        val m = (t.message ?: "").lowercase()
+        return m.contains("unable to resolve host") || m.contains("no address associated")
     }
 
     /** 值得自动重试一次的临时性故障：超时、连不上、断连、限流、5xx。 */
@@ -791,14 +974,19 @@ class MainActivity : ComponentActivity() {
         val result = NotesRepo.load(g, fid, noteCache(), notes + trashNotes) { partial, loaded, total ->
             if (live) {
                 // 首屏/收件箱首次加载才边到边显示
-                notes = partial.filter { it.status < 2 }
+                notes = applyLocalEdits(partial.filter { it.status < 2 })
                 trashNotes = partial.filter { it.status >= 2 }.sortedWith(trashOrder)
                 syncLoaded = loaded
                 syncTotal = total
             }
         }
-        notes = result.notes.filter { it.status < 2 }
+        notes = applyLocalEdits(result.notes.filter { it.status < 2 })
         trashNotes = result.notes.filter { it.status >= 2 }.sortedWith(trashOrder)
+        // 记下这次服务器真实返回的 id 集合：下次冷启动只铺这些缓存，
+        // 服务器上已经删掉、但缓存文件还在的旧笔记不会再闪出来。
+        getSharedPreferences("suiji_ids", MODE_PRIVATE).edit()
+            .putStringSet("cache_ids", result.notes.map { it.itemId }.toSet()).apply()
+        lastSyncAt = System.currentTimeMillis()
         // 未完成的小附件（<10MB）自动下到本地；已完成的一律不下，点下载才下
         autoDownloadSmall(notes.filter { it.status == 0 })
         syncLoaded = 0
@@ -828,19 +1016,52 @@ class MainActivity : ComponentActivity() {
     /**
      * 顶部输入框的「＋」：一步建好。
      * 与桌面端 Enter 新建走同一条路（create 一步写内容，不先建空文件）。
+     *
+     * 乐观：按下去先本地插一张临时卡，用户立刻看到；云端回来换成真身，失败就摘掉并把文字退回输入框。
+     * 以前是等 Graph 往返（1 秒左右）才插列表 —— 慢网下像按了没反应。
      */
     private fun quickCreate(text: String) {
         val g = graph ?: run { banner = "还在连接，稍等一下再试。"; return }
         val fid = folderId ?: run { banner = "还在同步中，等列表出来再建这条。"; return }
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        val localId = "local-" + now
+        val local = Note(
+            id = localId,
+            itemId = localId,
+            name = "",
+            text = trimmed,
+            display = "",
+            status = 0,
+            pinned = false,
+            created = now,
+            updated = now,
+            sort = now,
+            color = "",
+            eTag = "",
+            rawJson = ""
+        )
+        notes = (notes + local).sortedWith(noteOrder)
+        draftText = ""
+        persistDraftNow()
+
         scope.launch {
             try {
                 val saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, trimmed, noteCache()) }
-                notes = (notes + saved).sortedWith(noteOrder)
+                notes = notes.filterNot { it.itemId == localId } + saved
+                notes = notes.sortedWith(noteOrder)
                 showUndo("已新建笔记") { trash(saved) }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                notes = notes.filterNot { it.itemId == localId }
+                // 失败：把文字退回输入框，别让用户白打一遍
+                composerPrefill = trimmed
+                composerPrefillFocus = true
+                composerPrefillToken = System.nanoTime()
+                draftText = trimmed
+                persistDraftNow()
                 report(t)
             }
         }
@@ -971,6 +1192,8 @@ class MainActivity : ComponentActivity() {
             } finally {
                 uploading = false
                 busy = false
+                // 保存/冲突关闭编辑页后回到列表：静默补一次，能看到别的设备刚改的内容。
+                if (editor == null) refreshAfterEditor()
             }
         }
     }
@@ -1009,20 +1232,46 @@ class MainActivity : ComponentActivity() {
         }.onFailure { banner = "打不开这个链接：$url" }
     }
 
+    /**
+     * 用户刚做的本地改动（乐观更新）：在过期前压过任何刷新结果。
+     * 不加这层的话，启动/回前台那次 loadList 一完成就用云端旧数据把「刚置顶的卡」冲回原位 ——
+     * 现象就是「跑到第一个 → 回到第二个 → 又回第一个」（用户 2026-12-09 反馈）。
+     */
+    private val localEdits = java.util.concurrent.ConcurrentHashMap<String, Pair<Note, Long>>()
+
+    private fun markLocalEdit(n: Note) {
+        localEdits[n.itemId] = n to (System.currentTimeMillis() + 8000)
+    }
+
+    private fun clearLocalEdit(id: String) {
+        localEdits.remove(id)
+    }
+
+    /** 把仍在有效期内的本地改动盖回刷新结果上 */
+    private fun applyLocalEdits(list: List<Note>): List<Note> {
+        if (localEdits.isEmpty()) return list
+        val now = System.currentTimeMillis()
+        localEdits.entries.removeAll { it.value.second < now }
+        if (localEdits.isEmpty()) return list
+        return list.map { n -> localEdits[n.itemId]?.first ?: n }.sortedWith(noteOrder)
+    }
+
     private fun togglePin(n: Note) {
         val g = graph ?: return
         // 乐观更新：点了就先把本地这张翻过来，界面立刻重排（跨区也是立刻滑走），
         // 云端成功再对齐真实返回值，失败就整体回滚 + 顶部报错。
         val before = notes
-        notes = notes.map {
-            if (it.itemId == n.itemId) {
-                // 置顶 = 排到置顶区第一条：排序键跟着刷新，否则会按创建时间插到区中间
-                n.copy(pinned = !n.pinned, sort = if (!n.pinned) System.currentTimeMillis() else n.sort)
-            } else it
-        }.sortedWith(noteOrder)
+        val optimistic = n.copy(pinned = !n.pinned, sort = if (!n.pinned) System.currentTimeMillis() else n.sort)
+        Diag.mark("置顶 本地 pinned=${optimistic.pinned} sort=${optimistic.sort}")
+        markLocalEdit(optimistic)
+        notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
         scope.launch {
             try {
-                val saved = withContext(Dispatchers.IO) { NotesRepo.togglePinned(g, n, noteCache()) }
+                val raw = withContext(Dispatchers.IO) { NotesRepo.togglePinned(g, n, noteCache()) }
+                // 云端回包只认 pinned；sort 用本地的乐观值，避免服务器时间戳差异把卡在置顶区里再挪一次
+                val saved = if (raw.pinned == optimistic.pinned) raw.copy(sort = optimistic.sort) else raw
+                Diag.mark("置顶 云端 pinned=${saved.pinned} 原sort=${raw.sort} 用sort=${saved.sort}")
+                markLocalEdit(saved)
                 notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
                 editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
                 showUndo(if (saved.pinned) "已置顶" else "已取消置顶") {
@@ -1030,6 +1279,7 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                clearLocalEdit(n.itemId)
                 notes = before
                 report(t)
                 showTip("置顶没写进云端，已还原")
@@ -1053,9 +1303,11 @@ class MainActivity : ComponentActivity() {
             updated = System.currentTimeMillis()
         )
         notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
+        markLocalEdit(optimistic)
         scope.launch {
             try {
                 val saved = withContext(Dispatchers.IO) { NotesRepo.toggleDone(g, n, noteCache()) }
+                markLocalEdit(saved)
                 notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
                 editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
                 showUndo(if (saved.status >= 1) "已标记完成" else "已回到待办") {
@@ -1189,22 +1441,28 @@ class MainActivity : ComponentActivity() {
 
     /** 同一条笔记的新版本写回三个地方：主列表、回收站、正在开的编辑器。 */
     private fun applyNote(saved: Note) {
+        Diag.mark("applyNote ${saved.itemId.take(8)} 命中=${notes.any { it.itemId == saved.itemId }} updated=${saved.updated} atts=${saved.atts.map { it.id.take(4) }}")
         notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
         trashNotes = trashNotes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(trashOrder)
         editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
     }
 
     /** 附件管理态：把一条附件拖到另一条待办（桌面端 MoveAttachment 同语义）。 */
-    private fun moveAttachment(source: Note, target: Note, att: Att) {
-        val g = graph ?: return
-        if (target.atts.any { it.id == att.id || it.name == att.name }) {
+    private fun moveAttachment(source: Note, target: Note, att: Att, index: Int = -1): Boolean {
+        val g = graph ?: return false
+        // 附件的主键口径必须和界面完全一致（id 为空的老附件用 stored 兜底）：
+        // 只按 id 比，遇到没有 id 的老附件会「目标判重判不到、来源过滤删不掉」，
+        // 表现就是松手后旧卡还留着同一份，等网络回包（1~2 秒）才消失。
+        fun keyOf(a: Att): String = a.id.ifBlank { a.stored }
+        val attKey = keyOf(att)
+        if (target.atts.any { keyOf(it) == attKey || it.name == att.name }) {
             showTip("目标待办已有同名附件，先改名再移")
-            return
+            return false
         }
         val beforeNotes = notes
         val beforeTrash = trashNotes
         val now = System.currentTimeMillis()
-        val optSource = source.copy(atts = source.atts.filterNot { it.id == att.id }, updated = now)
+        val optSource = source.copy(atts = source.atts.filterNot { keyOf(it) == attKey }, updated = now)
         val noText = optSource.text.isBlank() && optSource.display.isBlank() &&
             optSource.link?.url.isNullOrBlank()
         val sourceEmptied = noText && optSource.atts.isEmpty() && optSource.status != 2
@@ -1215,16 +1473,27 @@ class MainActivity : ComponentActivity() {
                 trashNotes = (trashNotes + optSource.copy(status = 2, pinned = false)).sortedWith(trashOrder)
             }
         } else {
+            markLocalEdit(optSource)
             applyNote(optSource)
         }
-        applyNote(target.copy(atts = target.atts + att, updated = now))
+        // 目标卡可能已含同 id 附件（UI 还没刷新到最新）：先剔除再加，避免卡片网格出现重复 key。
+        // 插到目标卡的第 index 位（-1 = 追加到末尾）
+        val baseAtts = target.atts.filterNot { keyOf(it) == attKey }
+        val at = if (index in 0..baseAtts.size) index else baseAtts.size
+        val optTarget = target.copy(
+            atts = baseAtts.toMutableList().apply { add(at, att) },
+            updated = now
+        )
+        markLocalEdit(optTarget)
+        applyNote(optTarget)
         scope.launch {
             busy = true
             try {
                 val folder = deletedFolderId(g)
                 val res = withContext(Dispatchers.IO) {
-                    NotesRepo.moveAttachment(g, source, target, att, folder, noteCache())
+                    NotesRepo.moveAttachment(g, source, target, att, folder, noteCache(), index = index)
                 }
+                markLocalEdit(res.target)
                 applyNote(res.target)
                 val src = res.source
                 if (src == null) {
@@ -1234,11 +1503,10 @@ class MainActivity : ComponentActivity() {
                     notes = notes.filterNot { it.itemId == src.itemId }
                     trashNotes = (trashNotes.filterNot { it.itemId == src.itemId } + src).sortedWith(trashOrder)
                 } else {
+                    markLocalEdit(src)
                     applyNote(src)
                 }
-                val label = target.text.lineSequence().firstOrNull()?.trim()?.take(12)
-                    ?.takeIf { it.isNotEmpty() } ?: "目标待办"
-                showTip("已把「${att.name}」移到「$label」")
+                // 乐观更新已经即时反映在界面上；成功不再弹提示，只在失败时提示。
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 // 回滚到移动前，避免界面显示一个云端没落地的状态
@@ -1249,32 +1517,67 @@ class MainActivity : ComponentActivity() {
                 busy = false
             }
         }
+        return true
     }
 
     /** 卡片内附件重排：乐观更新顺序，网络失败回滚。 */
     private fun reorderAttachments(source: Note, orderedIds: List<String>) {
-        if (source.atts.map { it.id } == orderedIds) return
+        // 一律用「当前真实数据」而不是拖动开始那一刻的旧对象。
+        // 跨卡移动刚把某条附件从这条待办里移走时，库的 onDragEnd 仍会按旧顺序回调一次重排，
+        // 旧对象里还带着那条附件；按旧对象重排会把它重新写回源卡，
+        // 表现就是「松手后旧位置又出现，一两秒后等网络回包才消失」。
+        // 这里只认当前还挂在这一条里的附件 id，已经移走的一律忽略。
+        // 这条已经不在任何列表里（比如最后一条附件刚被拖走、空卡被收掉）就别再写：
+        // 拿旧对象去重排只会把已移走的附件又塞回去。
+        val live = notes.firstOrNull { it.itemId == source.itemId }
+            ?: trashNotes.firstOrNull { it.itemId == source.itemId }
+            ?: return
+        val liveIds = live.atts.map { it.id }
+        val ids = orderedIds.filter { it in liveIds }
+        if (ids == liveIds) return
         val g = graph ?: return
-        val before = source
-        val byId = source.atts.associateBy { it.id }
-        val reordered = orderedIds.mapNotNull { byId[it] } +
-            source.atts.filter { it.id !in orderedIds }
-        applyNote(source.copy(atts = reordered, updated = System.currentTimeMillis()))
+        val before = live
+        // 按 id 逐个取出（不用 associateBy：重复 id / 空 id 的老附件会丢）
+        val rest = live.atts.toMutableList()
+        val reordered = ArrayList<Att>(live.atts.size)
+        for (id in ids) {
+            val at = rest.indexOfFirst { it.id == id }
+            if (at >= 0) reordered.add(rest.removeAt(at))
+        }
+        reordered.addAll(rest)
+        val optimistic = live.copy(atts = reordered, updated = System.currentTimeMillis())
+        Diag.mark("重排开始 ${live.atts.map { it.name.take(4) }} -> ${ids.map { it.take(4) }}")
+        markLocalEdit(optimistic)
+        applyNote(optimistic)
+        Diag.mark("重排 optimize -> ${optimistic.atts.map { it.name.take(4) }}")
         scope.launch {
             busy = true
             try {
                 val saved = withContext(Dispatchers.IO) {
-                    NotesRepo.reorderAttachments(g, source, orderedIds, noteCache())
+                    NotesRepo.reorderAttachments(g, live, ids, noteCache())
                 }
+                Diag.mark("重排 saved -> ${saved.atts.map { it.name.take(4) }}")
+                markLocalEdit(saved)
                 applyNote(saved)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                clearLocalEdit(source.itemId)
                 applyNote(before)
                 report(t)
             } finally {
                 busy = false
             }
         }
+    }
+
+    /** 刷新完收敛一遍跨笔记重复附件（移动第二步失败留下的残留）。 */
+    private suspend fun repairDuplicateAtts() {
+        val g = graph ?: return
+        val r = runCatching { NotesRepo.repairDuplicateAtts(g, notes, noteCache()) }.getOrNull() ?: return
+        if (r.removed <= 0) return
+        r.notes.forEach { markLocalEdit(it); applyNote(it) }
+        Diag.mark("重复附件已收敛 ${r.removed} 条")
+        showTip("已修正 ${r.removed} 条重复附件")
     }
 
     /** deleted/ 目录 id：内存 → SharedPreferences → 现查，三级兜底。 */
@@ -1716,6 +2019,8 @@ class MainActivity : ComponentActivity() {
                     NotesRepo.createLink(g, fid, p.text, lk, noteCache())
                 }
                 notes = (notes + saved).sortedWith(noteOrder)
+                // 分享建卡：让列表滚到新卡并闪一下，用户才知道落点了
+                newNoteSignal = saved.itemId to System.nanoTime()
                 trashOpen = false
                 viewer = null
                 showTip("已从分享建好一条链接笔记")
@@ -1751,6 +2056,7 @@ class MainActivity : ComponentActivity() {
                         else NotesRepo.create(g, fid, p.text, noteCache())
                     }
                     notes = (notes + cur).sortedWith(noteOrder)
+                    newNoteSignal = cur.itemId to System.nanoTime()
                     if (p.link != null) resolveLinkAsync(cur)
                     val b = blobsFolder(g)
                     for (u in p.uris) {
@@ -1805,49 +2111,194 @@ class MainActivity : ComponentActivity() {
     }.getOrNull()?.also { blobsId = it }
 
     /**
-     * 输入框加号挑的文件：先建一条待办（正文 = 输入的文字，没文字就用文件名），
-     * 再把文件按顺序挂上去。整条流程串行，避免并发写同一条笔记。
+     * 输入框的「＋」/Enter，带占位附件：先建一条待办（正文 = 输入的文字），再把草稿文件逐个挂上去。
+     * 草稿文件已经是本地实体（filesDir/draft/），不用再从 content:// 读一遍。
+     * 同样乐观：先插临时卡，用户立刻看到这条已经建了。
      */
-    private fun createWithFiles(text: String, uris: List<Uri>) {
+    private fun createWithFiles(text: String, picks: List<DraftPick>) {
         val g = graph ?: run { banner = "还在连接，稍等一下再试。"; return }
         val fid = folderId ?: run { banner = "还在同步中，等列表出来再建。"; return }
+        val now = System.currentTimeMillis()
+        val localId = "local-" + now
+        val body = text.trim()
+        // 按 Enter 的这一刻输入框和草稿立刻清空：附件已经复制进 filesDir/draft，
+        // 上传用的是这些文件；草稿 JSON 不再引用它们，失败时再把未传的还回输入框。
+        val remaining = picks.toMutableList()
+        UploadBus.pending = picks.map { it.id }.toSet()
+        UploadBus.uploading = null
+        draftText = ""
+        draftPicks = emptyList()
+        persistDraftNow()
+        // 本地草稿附件先跟着临时卡一起出现：按文件类型给 kind，stored 指到 filesDir/draft 的实体，
+        // loadThumb 会优先读这个本地文件，所以图片选中后立刻能看到缩略图，不会先出现一张空卡。
+        val localAtts = picks.map { p ->
+            Att(
+                id = p.id,
+                kind = if (p.mime.startsWith("image/")) "image" else "file",
+                name = p.name,
+                size = p.size,
+                stored = p.file.absolutePath
+            )
+        }
+        notes = (notes + Note(
+            id = localId,
+            itemId = localId,
+            name = "",
+            text = body,
+            display = "",
+            status = 0,
+            pinned = false,
+            created = now,
+            updated = now,
+            sort = now,
+            color = "",
+            eTag = "",
+            rawJson = "",
+            attSummary = if (localAtts.isEmpty()) "" else localAtts.joinToString(" · ") { it.name },
+            imageAtt = localAtts.firstOrNull { it.isImage }?.name,
+            atts = localAtts
+        )).sortedWith(noteOrder)
         scope.launch {
             uploadLock.withLock {
                 uploading = true
                 try {
-                    // 只选附件、没打字时正文就留空。以前这里拿第一个文件名顶正文，
-                    // 结果「加了两张图」变成正文里多出一行图片名 —— 文件名只是文件名，不往正文里塞。
-                    val body = text.trim()
                     var saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, body, noteCache()) }
-                    notes = (notes + saved).sortedWith(noteOrder)
+                    // 云端附件刚挂上时缩略图还要等；先把本地原图字节按「云端 noteId|文件名」存一份，
+                    // loadThumb 优先读它，格子不会从本地缩略图变成转圈。
+                    val localBytes = withContext(Dispatchers.IO) {
+                        picks.associate { p -> p.id to runCatching { p.file.readBytes() }.getOrNull() }
+                    }
+                    picks.forEach { p ->
+                        localBytes[p.id]?.let { LocalThumb.map[saved.itemId + "|" + p.name] = it }
+                    }
+                    // 上传过程中这张卡要一直显示「已传的云端附件 + 还没传的本地附件」，
+                    // 按 picks 原顺序合并，避免传一个就少一个、卡片先空后满。
+                    fun merged(base: Note): Note {
+                        val uiAtts = picks.map { p ->
+                            base.atts.firstOrNull { it.name == p.name }
+                                ?: localAtts.first { it.id == p.id }
+                        }
+                        return base.copy(
+                            atts = uiAtts,
+                            attSummary = uiAtts.joinToString(" · ") { it.name },
+                            imageAtt = uiAtts.firstOrNull { it.isImage }?.name
+                        )
+                    }
+                    notes = notes.filterNot { it.itemId == localId } + merged(saved)
+                    notes = notes.sortedWith(noteOrder)
                     val b = blobsFolder(g)
                         ?: throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认「随记」已同步。")
-                    uris.forEach { u ->
+                    for (p in picks) {
+                        UploadBus.uploading = p.id
                         val before = saved
-                        val picked = withContext(Dispatchers.IO) { readPicked(u) }
-                        try {
-                            saved = withContext(Dispatchers.IO) {
-                                NotesRepo.addAttachment(g, b, saved, picked.name, picked.mime, picked.file, noteCache(), thumbCache())
-                            }
-                            // 本地挑进来的原件直接落进本机缓存：本来就是这台机器上的东西，
-                            // 之后预览不该再「下载原图」。超大文件不复制第二份，预览时按需下载。
-                            val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
-                            if (added != null && picked.size <= CACHE_ORIGINAL_MAX) {
-                                cacheOriginal(saved.id, added, picked.file.readBytes())
-                            }
-                            notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
-                        } finally {
-                            picked.file.delete()
+                        saved = withContext(Dispatchers.IO) {
+                            NotesRepo.addAttachment(g, b, saved, p.name, p.mime, p.file, noteCache(), thumbCache())
                         }
+                        UploadBus.pending = UploadBus.pending - p.id
+                        UploadBus.uploading = null
+                        remaining.remove(p)
+                        val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
+                        if (added != null && p.size in 1..CACHE_ORIGINAL_MAX) {
+                            runCatching { cacheOriginal(saved.id, added, p.file.readBytes()) }
+                        }
+                        // 这一格已经从草稿变成真附件：草稿记录和实体都清掉
+                        draftPicks = draftPicks.filterNot { it.id == p.id }
+                        DraftStore.removePick(p)
+                        persistDraftNow()
+                        notes = notes.map { if (it.itemId == saved.itemId) merged(saved) else it }.sortedWith(noteOrder)
                     }
-                    showTip(if (uris.size == 1) "已新建，带 1 个文件" else "已新建，带 ${uris.size} 个文件")
+                    draftText = ""
+                    persistDraftNow()
+                    // 卡片本身已经即时显示；成功不再弹提示，只有失败才 report/banner。
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
+                    // 失败：已传的留在卡片里，没传的退回输入框，文件还在，用户点一下就能重试。
+                    UploadBus.pending = emptySet()
+                    UploadBus.uploading = null
+                    draftText = body
+                    draftPicks = remaining
+                    persistDraftNow()
+                    notes = notes.filterNot { it.itemId == localId }
                     report(t)
                 } finally {
+                    UploadBus.pending = emptySet()
+                    UploadBus.uploading = null
                     uploading = false
                 }
             }
+        }
+    }
+
+    /* ---------------------------- 输入框草稿 ---------------------------- */
+
+    /** 打字 400ms 防抖落盘（每敲一个字都写文件太费电，防抖窗口里被杀的损失可以忽略） */
+    private fun persistDraftSoon() {
+        draftSaveJob?.cancel()
+        draftSaveJob = scope.launch {
+            delay(400)
+            DraftStore.save(this@MainActivity, DraftStore.State(draftText, draftPicks))
+        }
+    }
+
+    /** 立刻落盘：提交 / 删除 / 退到后台 / 选完附件 */
+    private fun persistDraftNow() {
+        draftSaveJob?.cancel()
+        val t = draftText
+        val p = draftPicks
+        scope.launch(Dispatchers.IO) { DraftStore.save(this@MainActivity, DraftStore.State(t, p)) }
+    }
+
+    /**
+     * 输入框「＋」选完文件：立刻复制进草稿目录并持久化。
+     * 不复制就保不住 —— content:// 的临时读权限进程一死就失效，下次打开只剩一个打不开的空格子。
+     * 先插一格「准备中」，复制完再换成真缩略图。
+     */
+    private fun addPickedToDraft(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            for (uri in uris) {
+                if (draftPicks.size >= DraftStore.MAX) {
+                    showTip("输入框里最多放 ${DraftStore.MAX} 个附件")
+                    break
+                }
+                val (name, mime) = withContext(Dispatchers.IO) { DraftStore.metaOf(this@MainActivity, uri) }
+                val id = DraftStore.newId()
+                val ghost = java.io.File(DraftStore.filesDir(this@MainActivity), "${id}_$name")
+                draftPicks = draftPicks + DraftPick(id, name, mime, -1, ghost, ready = false)
+                persistDraftSoon()
+                val pick = withContext(Dispatchers.IO) { DraftStore.copyIn(this@MainActivity, id, uri, name, mime) }
+                if (pick == null) {
+                    draftPicks = draftPicks.filterNot { it.id == id }
+                    showTip("「$name」读不出来，换一个再试")
+                } else {
+                    draftPicks = draftPicks.map { if (it.id == id) pick else it }
+                }
+                persistDraftNow()
+            }
+            hideIme()
+        }
+    }
+
+    private fun removeDraftPick(id: String) {
+        val p = draftPicks.firstOrNull { it.id == id } ?: return
+        draftPicks = draftPicks.filterNot { it.id == id }
+        DraftStore.removePick(p)
+        persistDraftNow()
+    }
+
+    /** Enter / 「＋ 新建这条」：有占位附件走上传，没有就走纯文字。 */
+    private fun commitDraft(text: String) {
+        val picks = draftPicks
+        if (picks.any { !it.ready }) {
+            banner = "还有文件在准备，等一下再新建这条。"
+            return
+        }
+        if (picks.isEmpty()) {
+            quickCreate(text)
+            draftText = ""
+            persistDraftNow()
+        } else {
+            createWithFiles(text, picks)
         }
     }
 
@@ -1928,6 +2379,28 @@ class MainActivity : ComponentActivity() {
      */
     private fun removeAttachment(n: Note, a: Att) {
         val g = graph ?: return
+
+        fun attKey(x: Att): String = x.id.ifBlank { x.stored }
+
+        // 乐观更新：卡片里删附件是确认过的动作，界面立刻拿掉，网络在后台跑。
+        // 以前等 removeAttachment 回包（1~2 秒）才 applyNote，用户看到的就是「点了没反应」。
+        val cur = notes.firstOrNull { it.itemId == n.itemId } ?: n
+        val at = cur.atts.indexOfFirst { attKey(it) == attKey(a) }
+        val optimistic = at >= 0
+        if (optimistic) {
+            val kept = cur.atts.filterIndexed { i, _ -> i != at }
+            if (kept.isEmpty() && cur.text.isBlank()) {
+                // 只剩附件、删完就空了：整张卡先收掉，等回包再进回收站
+                notes = notes.filterNot { it.itemId == cur.itemId }
+            } else {
+                applyNote(cur.copy(
+                    atts = kept,
+                    attSummary = NotesRepo.summaryOf(kept),
+                    imageAtt = kept.firstOrNull { it.isImage }?.name
+                ))
+            }
+        }
+
         scope.launch {
             uploadLock.withLock {
                 uploading = true
@@ -1945,6 +2418,21 @@ class MainActivity : ComponentActivity() {
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
+                    // 失败回滚：把这一格放回原来的位置，别覆盖这期间的其它改动
+                    if (optimistic) {
+                        val now = notes.firstOrNull { it.itemId == cur.itemId }
+                        if (now == null) {
+                            notes = (notes + cur).sortedWith(noteOrder)
+                        } else if (now.atts.none { attKey(it) == attKey(a) }) {
+                            val list = now.atts.toMutableList()
+                            list.add(at.coerceIn(0, list.size), a)
+                            applyNote(now.copy(
+                                atts = list,
+                                attSummary = NotesRepo.summaryOf(list),
+                                imageAtt = list.firstOrNull { it.isImage }?.name
+                            ))
+                        }
+                    }
                     report(t)
                 } finally {
                     uploading = false
@@ -2052,6 +2540,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadThumb(n: Note, name: String): ByteArray? {
+        // 新建待办的临时卡：附件还是 filesDir/draft 里的本地实体，直接读，别去云端绕一圈。
+        val localPath = n.atts.firstOrNull { it.name == name }?.stored.orEmpty()
+        if (localPath.isNotBlank()) {
+            val f = java.io.File(localPath)
+            if (f.isFile && f.length() > 0) return runCatching { f.readBytes() }.getOrNull()
+        }
+        // 刚上传的云端附件：先用本地原图字节顶上，等云端缩略图回来再自然替换。
+        LocalThumb.map[n.itemId + "|" + name]?.let { return it }
         val g = graph ?: return null
         // blobs 目录 id 可能还没解析好（冷启动那一两秒），这里自己补一次，
         // 否则首屏缩略图会一直停在「图片」占位。
@@ -2176,6 +2672,11 @@ class MainActivity : ComponentActivity() {
     /** 这个附件是否已完整落在本地（length 对得上；老数据没记大小就只认非空）。 */
     private fun isAttCached(n: Note, att: Att): Boolean {
         @Suppress("UNUSED_EXPRESSION") attVersion
+        // 新建待办临时卡上的草稿附件：本地实体就是原件，直接算已缓存，别显示下载角标。
+        if (att.stored.isNotBlank()) {
+            val local = java.io.File(att.stored)
+            if (local.isFile && local.length() > 0) return true
+        }
         val f = java.io.File(attDir(n.id), att.name)
         return f.exists() && f.length() > 0 && (att.size <= 0L || f.length() == att.size)
     }
@@ -2284,10 +2785,14 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 if (t is CancellationException) return@launch
                 if (dlCancelled[att.id] != true) {
+                    // 退到桌面/切后台时系统会掐断连接，这是预期内的断流：
+                    // .part 已保留，附件格上还能再点续传；不要回到前台后弹一条全局错误。
                     val part = java.io.File(attDir(n.id), att.name + ".part")
                     val kept = part.exists() && part.length() > 0L
-                    banner = (t.message ?: "附件下载失败").take(140) +
-                        if (kept) " · 已保留进度，再点继续" else ""
+                    if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                        banner = (t.message ?: "附件下载失败").take(140) +
+                            if (kept) " · 已保留进度，再点继续" else ""
+                    }
                 }
             } finally {
                 dlProgress.remove(att.id)
@@ -2643,11 +3148,11 @@ class MainActivity : ComponentActivity() {
                     "客户端 ID 对不上（invalid_client）。核对 Application (client) ID。\n$raw"
                 raw.contains("AADSTS65001") -> "授权不足，重新登录同意一次。\n$raw"
                 raw.contains("Unable to resolve host") ->
-                    "连不上 OneDrive：域名解析失败，检查网络或代理。已保留当前内容，下拉可重试。"
+                    "网络暂时连不上 OneDrive（域名解析失败），先显示本地内容；网络恢复会自动刷新，也可以下拉重试。"
                 raw.contains("timeout") || raw.contains("timed out") ||
                     raw.contains("Failed to connect") || raw.contains("Connection reset") ||
                     raw.contains("broken pipe") ->
-                    "连不上 OneDrive：网络超时（已自动重试过一次）。已保留当前内容，下拉可重试。"
+                    "网络暂时连不上 OneDrive（超时），先显示本地内容；稍后会自动重试，也可以下拉刷新。"
                 else -> raw
             }
         }

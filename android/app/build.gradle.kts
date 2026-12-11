@@ -12,8 +12,8 @@ android {
         applicationId = "com.weiai.suiji"
         minSdk = 26
         targetSdk = 36
-        versionCode = 58
-        versionName = "0.9.34"
+        versionCode = 137
+        versionName = "0.9.113"
     }
 
     buildFeatures {
@@ -46,7 +46,7 @@ kotlin {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2025.10.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.02.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
@@ -57,6 +57,9 @@ dependencies {
     // 不用 MSAL：其 common 依赖 com.microsoft.device.display:display-mask:0.3.0（公开仓库不存在）
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    // 拖拽排序标准库（Apache-2.0）：LazyGrid + animateItem，长按拖动/自动滚动由库处理
+    // 跨列表拖拽：DragAndDropContainer + draggable/dropTarget/reorderableItem
+    implementation(files("libs/compose-dnd-android-1.0.0-alpha01.aar"))
 }
 
 

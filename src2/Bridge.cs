@@ -196,6 +196,7 @@ namespace TempNotes2
             {
                 if (HandleUiCommand(cmd, p, raw)) return;
                 if (HandleNoteCommand(cmd, p, raw)) return;
+                if (HandleDraftCommand(cmd, p, raw)) return;
                 if (HandleFileCommand(cmd, p, raw)) return;
                 if (HandleTrashCommand(cmd, p, raw)) return;
                 if (HandleSettingCommand(cmd, p, raw)) return;
@@ -1153,14 +1154,21 @@ namespace TempNotes2
 
             try
             {
-                string tmpDir = Path.Combine(Path.GetTempPath(), "TempNotes-upload");
+                // 草稿的临时分片放草稿目录里（启动时会整目录清掉，不会和正式上传混淆）；
+                // 微信聊天记录拖进输入框时仍然走「拆成多条待办」，不能挂在草稿上。
+                bool isDraft = (p[2] ?? "") == "__draft__" && !WeChatRecord.IsChatRecordName(name);
+                string targetId = (p[2] ?? "");
+                if ((p[2] ?? "") == "__draft__" && !isDraft) targetId = "";
+                string tmpDir = isDraft
+                    ? _draft.TmpDir
+                    : Path.Combine(Path.GetTempPath(), "TempNotes-upload");
                 Directory.CreateDirectory(tmpDir);
                 string tmp = Path.Combine(tmpDir, token + ".part");
                 var u = new Upload
                 {
                     Token = token,
                     Name = name,
-                    TargetId = p[2] ?? "",
+                    TargetId = isDraft ? "__draft__" : targetId,
                     TempPath = tmp,
                     Size = size,
                     Fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16)
@@ -1248,6 +1256,13 @@ namespace TempNotes2
                     UpBatchStep();
                     Hint("已拆成 " + wxCount + " 条待办");
                     _log("微信聊天记录拆条 " + wxCount + " 条");
+                    return;
+                }
+
+                // 输入框草稿：只落草稿目录，不建待办 —— 等用户按 Enter 才提交
+                if (u.TargetId == "__draft__")
+                {
+                    DraftAttach(u);
                     return;
                 }
 
@@ -2022,7 +2037,22 @@ namespace TempNotes2
                 att = n.Attachments.FirstOrDefault(x => x != null && x.Id == attId);
                 if (att != null) break;
             }
-            if (att == null) return;
+            if (att == null)
+            {
+                // 草稿里的占位附件不在任何待办上：这里补一条，
+                // 否则「生成和渲染撞车」时草稿格会永远停在类型图标上。
+                var d = _draft.Snapshot().FirstOrDefault(x => x != null &&
+                        string.Equals(x.Id, attId, StringComparison.OrdinalIgnoreCase));
+                if (d == null) return;
+                att = new Attachment
+                {
+                    Id = d.Id,
+                    Kind = d.Kind,
+                    OrigName = d.Name,
+                    StoredPath = d.StoredPath,
+                    Size = d.Size
+                };
+            }
             if (att.Kind != "image" && att.Kind != "video") return;
 
             int tries;

@@ -27,6 +27,8 @@ namespace TempNotes2
             if (cmd == "ready")
             {
                     PushAll();
+                    // 启动时把上次没提交的草稿（文字 + 占位附件）还给页面
+                    PushDraft(true);
                 return true;
             }
 

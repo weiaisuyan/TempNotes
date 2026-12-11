@@ -5,8 +5,8 @@ using System.Runtime.InteropServices;
 // 发新版时把这里和 web/app.js 里的版本标记一起改。
 [assembly: AssemblyTitle("随记")]
 [assembly: AssemblyProduct("随记")]
-[assembly: AssemblyVersion("2851.18.0.0")]
-[assembly: AssemblyFileVersion("2851.18.0.0")]
+[assembly: AssemblyVersion("2851.20.0.0")]
+[assembly: AssemblyFileVersion("2851.20.0.0")]
 [assembly: ComVisible(false)]
 
 

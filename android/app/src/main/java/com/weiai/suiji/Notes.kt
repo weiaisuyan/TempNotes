@@ -31,7 +31,13 @@ data class Att(
     val size: Long,
     val stored: String = "",
     /** 从待办上摘下来的时间；>0 表示这条附件正在回收站里（文件还没删）。 */
-    val removedAt: Long = 0L
+    val removedAt: Long = 0L,
+    /**
+     * 跨待办移动落到这条笔记的时间。
+     * 移动是"先写目标、再删来源"两次独立网络写，第二步失败/进程被杀时云端会两边都有；
+     * 收敛重复时用这个字段判谁是新家（大的留下）。0 = 老数据，没有这个信息。
+     */
+    val movedAt: Long = 0L
 ) {
     val isImage: Boolean get() = kind == "image"
 
@@ -561,7 +567,8 @@ object NotesRepo {
         to: Note,
         att: Att,
         deletedFolderId: String? = null,
-        cacheDir: File? = null
+        cacheDir: File? = null,
+        index: Int = -1
     ): MoveAttachmentResult {
         if (from.itemId == to.itemId) throw GraphException("来源和目标同一条待办")
         if (to.atts.any { it.id == att.id }) throw GraphException("目标待办已经有这条附件")
@@ -569,32 +576,68 @@ object NotesRepo {
             throw GraphException("目标待办已有同名附件，先改名再移")
         }
 
+        val movedAt = System.currentTimeMillis()
         val toSaved = mutate(g, to, cacheDir) { o ->
             val atts = o.optJSONArray("atts") ?: JSONArray()
-            atts.put(
-                JSONObject()
-                    .put("id", att.id)
-                    .put("kind", att.kind)
-                    .put("orig", att.name)
-                    .put("stored", att.stored)
-                    .put("size", att.size)
-                    .put("linked", false)
-            )
-            o.put("atts", atts)
-        }
-        val fromSaved = try {
-            mutate(g, from, cacheDir) { o ->
-                val atts = o.optJSONArray("atts") ?: JSONArray()
-                val keep = JSONArray()
-                for (i in 0 until atts.length()) {
-                    val a = atts.optJSONObject(i) ?: continue
-                    if (str(a, "id") == att.id) continue
-                    keep.put(a)
-                }
-                o.put("atts", keep)
+            val obj = JSONObject()
+                .put("id", att.id)
+                .put("kind", att.kind)
+                .put("orig", att.name)
+                .put("stored", att.stored)
+                .put("size", att.size)
+                .put("linked", false)
+                .put("movedAt", movedAt)
+            val at = if (index in 0..atts.length()) index else atts.length()
+            val next = JSONArray()
+            for (i in 0 until atts.length()) {
+                if (i == at) next.put(obj)
+                next.put(atts.optJSONObject(i))
             }
-        } catch (t: Throwable) {
-            throw GraphException("已加到目标待办，但从原待办移除失败：${t.message}")
+            if (at >= atts.length()) next.put(obj)
+            o.put("atts", next)
+        }
+        // 第二步（从来源删）失败先重试；仍失败就把第一步加进去的删掉。
+        // 不回滚的话云端会留下「同一附件在两条笔记里各一份」，
+        // 之后把这拖到目标卡就会撞 LazyGrid 重复 key 直接闪退。
+        var srcResult: Note? = null
+        var lastErr: Throwable? = null
+        for (attempt in 0..2) {
+            try {
+                srcResult = mutate(g, from, cacheDir) { o ->
+                    val atts = o.optJSONArray("atts") ?: JSONArray()
+                    val keep = JSONArray()
+                    for (i in 0 until atts.length()) {
+                        val a = atts.optJSONObject(i) ?: continue
+                        if (str(a, "id") == att.id) continue
+                        keep.put(a)
+                    }
+                    o.put("atts", keep)
+                }
+                lastErr = null
+                break
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                lastErr = t
+                if (attempt < 2) runCatching { Thread.sleep(350L * (attempt + 1)) }
+            }
+        }
+        val fromSaved: Note = srcResult ?: run {
+            val rolledBack = runCatching {
+                mutate(g, toSaved, cacheDir) { o ->
+                    val atts = o.optJSONArray("atts") ?: JSONArray()
+                    val keep = JSONArray()
+                    for (i in 0 until atts.length()) {
+                        val a = atts.optJSONObject(i) ?: continue
+                        if (str(a, "id") == att.id) continue
+                        keep.put(a)
+                    }
+                    o.put("atts", keep)
+                }
+            }.isSuccess
+            throw GraphException(
+                (if (rolledBack) "从原待办移除失败，已回滚（不会留下重复）："
+                else "从原待办移除失败，回滚也没成功，云端可能留下重复：") + (lastErr?.message ?: "")
+            )
         }
 
         // 和桌面端 PruneIfEmpty 对齐：来源卡没有正文、链接、附件了——
@@ -618,6 +661,57 @@ object NotesRepo {
             return MoveAttachmentResult(toSaved, null)
         }
         return MoveAttachmentResult(toSaved, fromSaved)
+    }
+
+    /** 重复附件收敛结果：被改写的笔记 + 清掉了几份。 */
+    data class DuplicateRepair(val notes: List<Note>, val removed: Int)
+
+    /**
+     * 跨笔记重复附件收敛。
+     *
+     * 移动是「先写目标、再删来源」两次独立网络写：第二步失败或进程被杀，云端就会两边都有，
+     * 而以前失败只回滚界面、云端那份没人管，之后再把这条拖到目标卡就会撞 LazyGrid 重复 key 闪退。
+     * 这里找出同一个附件（按 id，退化成 stored）挂在多条笔记上的情况，只保留 movedAt 较大的那份，
+     * 其余删掉。movedAt 完全相同（加字段之前的老重复）时**不动**——没有依据就不乱删。
+     */
+    suspend fun repairDuplicateAtts(
+        g: GraphClient,
+        notes: List<Note>,
+        cacheDir: File? = null
+    ): DuplicateRepair = withContext(Dispatchers.IO) {
+        fun keyOf(a: Att): String = a.id.ifBlank { a.stored }
+        val holders = LinkedHashMap<String, MutableList<Pair<Note, Att>>>()
+        for (n in notes) for (a in n.atts) {
+            if (a.removedAt > 0) continue
+            val k = keyOf(a)
+            if (k.isBlank()) continue
+            holders.getOrPut(k) { ArrayList() }.add(n to a)
+        }
+        val fixed = ArrayList<Note>()
+        var removed = 0
+        for ((k, list) in holders) {
+            if (list.size < 2) continue
+            if (list.map { it.second.movedAt }.toSet().size < 2) continue
+            val keep = list.maxByOrNull { it.second.movedAt }!!.first
+            for ((n, a) in list) {
+                if (n.itemId == keep.itemId) continue
+                val saved = runCatching {
+                    mutate(g, n, cacheDir) { o ->
+                        val atts = o.optJSONArray("atts") ?: JSONArray()
+                        val out = JSONArray()
+                        for (i in 0 until atts.length()) {
+                            val x = atts.optJSONObject(i) ?: continue
+                            if (str(x, "id").ifBlank { str(x, "stored") } == keyOf(a)) continue
+                            out.put(x)
+                        }
+                        o.put("atts", out)
+                    }
+                }.getOrNull() ?: continue
+                fixed.add(saved)
+                removed++
+            }
+        }
+        DuplicateRepair(fixed, removed)
     }
 
     /** 按 orderedIds 重排一条笔记的 atts；不在列表里的（异常数据）原样追加。 */
@@ -672,10 +766,14 @@ object NotesRepo {
             if (o.has("file") && o.optString("name").endsWith(".json")) entries.add(o)
         }
         val total = entries.size
+        // 本次服务端真实存在的条目。种子只能从这里面取：
+        // 否则「刚删掉的笔记」会在刷新前半程被 seed 重新塞回列表，
+        // 用户看到的就是「打开多出两条、刷新又消失」。
+        val serverIds = entries.map { it.optString("id") }.filter { it.isNotBlank() }.toSet()
         // 以当前界面上的列表做种子：刷新时网络结果还没回来，列表不会先缩水再长回来。
         // 同 itemId 的网络结果会覆盖种子；最后再按本次服务端 entries 剪掉已删除的笔记。
         val acc = LinkedHashMap<String, Note>(total + seed.size)
-        for (n in seed) acc[n.itemId] = n
+        for (n in seed) if (n.itemId in serverIds) acc[n.itemId] = n
 
         fun emit() {
             onPartial?.invoke(acc.values.sortedWith(noteOrder), served, total)
@@ -698,9 +796,16 @@ object NotesRepo {
             // 缓存命中也算「这一条已经处理过」，否则加了 seed 后进度会虚高。
             served++
             if (cached != null) {
-                hits++
-                runCatching { acc[itemId] = parseNote(cached, itemId, name, eTag) }
-                    .onFailure { failed++ }
+                val parsed = runCatching { parseNote(cached, itemId, name, eTag) }
+                if (parsed.isSuccess) {
+                    hits++
+                    acc[itemId] = parsed.getOrThrow()
+                } else {
+                    // 本地缓存损坏：删掉 {id}.json / .etag，走网络重拉。
+                    // 旧逻辑只 failed++ 跳过，整条笔记会消失并弹「有 N 条读取失败」。
+                    deleteNoteCache(cacheDir, itemId)
+                    misses.add(o)
+                }
             } else {
                 misses.add(o)
             }
@@ -749,8 +854,10 @@ object NotesRepo {
 
         // 本次服务端 entries 里已经没有的笔记（例如在桌面端删掉了）不能靠 seed 留在列表里。
         // 网络失败但服务端仍存在的条目保留 seed 的旧内容，避免一断网就掉卡片。
-        val serverIds = entries.map { it.optString("id") }.filter { it.isNotBlank() }.toSet()
         val ok = acc.values.filter { it.itemId in serverIds }.sortedWith(noteOrder)
+        // 枚举成功就是一次可信的「服务器上有什么」。缓存里已经不在服务器上的旧笔记
+        // 直接删掉，否则它们每次冷启动都会被 loadFromCache 铺出来，直到下一次刷新才消失。
+        pruneCache(cacheDir, serverIds)
         android.util.Log.i(
             "SuijiLoad",
             "共 $total 条 · 命中缓存 $hits · 走网络 ${total - hits} · 失败 $failed · 用时 ${System.currentTimeMillis() - t0}ms"
@@ -780,6 +887,33 @@ object NotesRepo {
             cacheDir.mkdirs()
             File(cacheDir, "$itemId.json").writeText(json)
             if (eTag.isNotBlank()) File(cacheDir, "$itemId.etag").writeText(eTag)
+        }
+    }
+
+    /** 缓存损坏时删除这一条的 .json/.etag，让网络重拉能重新写入。 */
+    private fun deleteNoteCache(cacheDir: File?, itemId: String) {
+        if (cacheDir == null || itemId.isBlank()) return
+        runCatching {
+            File(cacheDir, "$itemId.json").delete()
+            File(cacheDir, "$itemId.etag").delete()
+        }
+    }
+
+    /**
+     * 清掉服务器上已经不存在的笔记缓存。
+     * load() 成功枚举了 notes 目录后调用；只删 {itemId}.json/.etag，
+     * 不碰目录里的其它文件。离线时不会走到这里，所以断网仍能看上次的缓存。
+     */
+    private fun pruneCache(cacheDir: File?, serverIds: Set<String>) {
+        if (cacheDir == null) return
+        runCatching {
+            cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.forEach { f ->
+                val itemId = f.name.removeSuffix(".json")
+                if (itemId.isNotBlank() && itemId !in serverIds) {
+                    f.delete()
+                    File(cacheDir, "$itemId.etag").delete()
+                }
+            }
         }
     }
 
@@ -875,11 +1009,15 @@ object NotesRepo {
                     name = fileName,
                     size = a.optLong("size", 0L),
                     stored = stored,
-                    removedAt = a.optLong("removed", 0L)
+                    removedAt = a.optLong("removed", 0L),
+                    movedAt = a.optLong("movedAt", 0L)
                 )
             )
         }
-        return out
+        // 同一附件 id 在一条笔记里出现两次会让 Compose 的 key 冲突
+        // （IllegalArgumentException: Key ... was already used）。跨卡移动的乐观更新
+        // 遇到旧目标数据时最容易产生这种重复，解析层先按 id/stored 去重。
+        return out.distinctBy { it.id.ifBlank { it.stored } }
     }
 
     /**
@@ -903,6 +1041,9 @@ object NotesRepo {
             if (files > 0) "文件 $files" else null
         ).joinToString(" · ")
     }
+
+    /** 乐观更新时自己算摘要：删除附件先在界面上生效，不等网络回包。 */
+    fun summaryOf(atts: List<Att>): String = summary(atts)
 
     /* ---------------------------- 文本处理 ---------------------------- */
 

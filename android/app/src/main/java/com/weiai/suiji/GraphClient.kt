@@ -44,9 +44,9 @@ class GraphClient(
 ) {
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -54,8 +54,8 @@ class GraphClient(
 
     /** 分片上传专用：单块 10MiB，弱网下 30s 读写超时不够用。 */
     private val uploadHttp = http.newBuilder()
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
         .build()
 
     private fun builder(url: String, token: String? = null): Request.Builder = Request.Builder()

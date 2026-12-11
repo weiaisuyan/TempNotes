@@ -27,8 +27,8 @@ class OAuthManager(context: Context) {
     private val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     fun isSignedIn(): Boolean = !prefs.getString(KEY_REFRESH, null).isNullOrBlank()

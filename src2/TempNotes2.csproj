@@ -80,10 +80,12 @@
     <Compile Include="Bridge.Files.cs" />
     <Compile Include="Bridge.Trash.cs" />
     <Compile Include="Bridge.Settings.cs" />
+    <Compile Include="Bridge.Draft.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="AttDragHost.cs" />
     <Compile Include="Core\Models.cs" />
     <Compile Include="Core\Store.cs" />
+    <Compile Include="Core\DraftStore.cs" />
     <Compile Include="Core\WeChatRecord.cs" />
     <Compile Include="Core\LinkResolver.cs" />
     <Compile Include="Core\OcrHelper.cs" />

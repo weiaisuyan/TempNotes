@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>随记</title>
-<link rel="stylesheet" href="style.css?v=2851.18">
+<link rel="stylesheet" href="style.css?v=2851.19">
 </head>
 <body>
 
@@ -23,6 +23,8 @@
                   title="清除输入" aria-label="清除输入">清除</button>
         </div>
         <div class="cdrop" id="composerDrop" aria-hidden="true"></div>
+        <!-- 草稿占位附件：拖进来的文件先摆在这里，按 Enter 才建待办 -->
+        <div class="catts" id="composerAtts"></div>
       </div>
     </div>
     <!-- 批量编辑时占用输入框的位置（输入框隐藏），全选在左，操作在右 -->
@@ -186,7 +188,7 @@
   </div>
 
   <script src="Sortable.min.js?v=2846"></script>
-  <script src="app.js?v=2851.18"></script>
+  <script src="app.js?v=2851.20"></script>
 </body>
 </html>
 

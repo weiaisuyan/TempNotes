@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-09-2851.18";
+var APPJS_VER = "2026-12-11-2851.20";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -1851,11 +1851,44 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     }
     if (want.length) { try { send("thumbneed|" + want.join(",")); } catch (e) { diag("L1852", e); } }
   }
+  /* 图片加载失败（缓存被清/缩略图文件丢了）：先把这格换成类型图标，别留一个空白方块，
+     再向 C# 要一次缩略图；生成好会走 setAttThumb 把这格换回真图。 */
+  function attBoxForImg(a) {
+    var box = a.querySelector(".thumbbox");
+    if (box) return box;
+    box = document.createElement("div");
+    box.className = "thumbbox";
+    a.insertBefore(box, a.firstChild);
+    return box;
+  }
   window.__needThumb = function (img) {
     try {
       var a = img && img.closest ? img.closest(".att") : null;
-      if (a) askThumb([a.getAttribute("data-att")]);
+      if (!a) return;
+      var kind = a.getAttribute("data-kind");
+      var box = attBoxForImg(a);
+      box.innerHTML = kind === "video"
+        ? '<span class="vidph">' + SVG_PLAY + '</span>'
+        : '<span class="ico">' + SVG_IMAGE + '</span>';
+      // 播放标跟着旧图一起没了，重新挂上（真图回来时 setAttThumb 会再补一次）
+      var id = a.getAttribute("data-att");
+      if (id) askThumb([id]);
     } catch (e) { diag("L1858", e); }
+  };
+  /* 文件图标加载失败：同样先退回内置文档图标，再要一次系统图标 */
+  window.__needIcon = function (img) {
+    try {
+      var a = img && img.closest ? img.closest(".att") : null;
+      if (!a) return;
+      var box = attBoxForImg(a);
+      box.innerHTML = '<span class="ico">' + SVG_DOC + '</span>';
+      var id = a.getAttribute("data-att");
+      if (id) {
+        a.setAttribute("data-needicon", "1");
+        delete _iconAsked[id];
+        askMissingIcons();
+      }
+    } catch (e) { diag("L0", e); }
   };
   function askMissingThumbs() {
     if (!listEl) return;
@@ -1927,6 +1960,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
   var _upCount = 0, _upFinished = 0;   // 这一批拖入几个文件、已完成几个（进度条阶段 2→3）
   var _upCanceled = false;             // 用户点了进度卡取消：整批收尾时别再报「已保存」
   var _upChatZip = false;  // 这一批里有没有微信聊天记录包：那条路的进度由 C# 逐条回报、自己收尾
+  var _upDraft = false;    // 这一批是「加进输入框草稿」：收尾话术不同，也不做整表重渲染
 var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还是文字/链接
   var _topScrollRaf = 0;
   var _wheelTarget = 0;      // 热区转发的滚轮：累计目标位置
@@ -4017,6 +4051,289 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     });
   }
 
+  /* ---------- 输入框草稿：文字 + 占位附件（关掉程序也不丢） ----------
+     拖文件到输入框不再「松手就生成一条待办」，而是先在框里摆一格占位；
+     按 Enter / 点「＋ 新建这条」才真正落库。文字同样处理：打字防抖落盘，
+     下次启动原样回来。草稿存本机 AppData（不进数据目录）——
+     它是未提交状态，跟着 OneDrive 跑既费流量、两台机器还会互相覆盖。 */
+  var draftAttsEl = document.getElementById("composerAtts");
+  var draft = { text: "", atts: [] };
+  var _draftTextTimer = 0;
+  var _draftTextSent = "";
+  var _draftSig = "";
+  var _draftCommitting = false;
+  var DRAFT_MAX = 9;
+
+  function draftRoom() {
+    var uping = draftAttsEl ? draftAttsEl.querySelectorAll(".att.uping").length : 0;
+    return Math.max(0, DRAFT_MAX - draft.atts.length - uping);
+  }
+
+  /* 只重建正式格，上传中的进度格原地保留（它们由 startUpload 管） */
+  function renderDraftAtts(force) {
+    if (!draftAttsEl) return;
+    var sig = draft.atts.map(function (a) { return a.id; }).join(",");
+    if (!force && sig === _draftSig) return;
+    _draftSig = sig;
+    Array.prototype.forEach.call(draftAttsEl.querySelectorAll(".att:not(.uping)"), function (el) {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    });
+    var anchor = draftAttsEl.querySelector(".att.uping");
+    draft.atts.forEach(function (a) {
+      var holder = document.createElement("div");
+      holder.innerHTML = attHtml(a);
+      var el = holder.firstElementChild;
+      if (!el) return;
+      el.classList.add("catt");
+      el.setAttribute("data-cid", a.id);
+      draftAttsEl.insertBefore(el, anchor || null);
+    });
+    draftAttsEl.classList.toggle("on", draftAttsEl.children.length > 0);
+  }
+
+  function draftUpTile(name) {
+    var t = upTile(name);
+    t.classList.add("catt", "uping");
+    if (draftAttsEl) {
+      draftAttsEl.appendChild(t);
+      draftAttsEl.classList.add("on");
+    }
+    return t;
+  }
+
+  /* 拖进来的文件 → 草稿。走和卡片附件同一条分片管线，只是目标标记成 __draft__。 */
+  function draftAddFiles(files) {
+    if (!files || !files.length) return;
+    var room = draftRoom();
+    if (room <= 0) { showHint("输入框里最多放 " + DRAFT_MAX + " 个附件", 3200); return; }
+    var use = files.slice(0, room);
+    if (use.length < files.length)
+      showHint("最多 " + DRAFT_MAX + " 个，多出的 " + (files.length - use.length) + " 个没加进来", 3600);
+    _upCount = (_upCount || 0) + use.length;
+    _upChatZip = false; _upCanceled = false; _upDraft = true;
+    for (var i = 0; i < use.length; i++) {
+      var f = use[i];
+      var tile = draftUpTile(f.name);
+      startUpload(f, "__draft__", tile);
+    }
+  }
+
+  /* 拖进来的文字/链接 → 追加到输入框（和打字一个效果，不新建卡片） */
+  function draftAppendText(text) {
+    if (!text || !inputEl) return;
+    var cur = inputEl.value;
+    inputEl.value = cur ? (cur.replace(/\s+$/, "") + "\n" + text) : text;
+    inputEl.style.height = "auto";
+    inputEl.style.height = Math.min(220, Math.max(46, inputEl.scrollHeight)) + "px";
+    if (typeof syncComposerClear === "function") syncComposerClear();
+    markTyping();
+    draftSaveTextSoon();
+    showHint("已放进输入框，按 Enter 新建");
+  }
+
+  function draftSaveTextSoon() {
+    if (!inputEl) return;
+    if (_draftTextTimer) clearTimeout(_draftTextTimer);
+    _draftTextTimer = setTimeout(flushDraftText, 300);
+  }
+
+  /* 立刻落盘（失焦 / 切走 / 关闭窗口前）：防抖窗口里直接关程序也不会丢最后几个字 */
+  function flushDraftText() {
+    if (!inputEl) return;
+    if (_draftTextTimer) { clearTimeout(_draftTextTimer); _draftTextTimer = 0; }
+    var v = inputEl.value;
+    if (v === _draftTextSent) return;
+    _draftTextSent = v;
+    send("drafttext|" + encodeURIComponent(v));
+  }
+
+  /* 本机先清（乐观），C# 成功会推空草稿、失败会把占位推回来 */
+  function draftClearLocal() {
+    draft.text = "";
+    draft.atts = [];
+    _draftSig = "";
+    _draftTextSent = "";
+    renderDraftAtts(true);
+  }
+
+  function draftClearAll() {
+    if (_draftTextTimer) { clearTimeout(_draftTextTimer); _draftTextTimer = 0; }
+    draftClearLocal();
+    send("draftclear");
+  }
+
+  /* Enter：草稿 → 一条待办。文字和附件走同一条命令，空文字带附件也允许建。 */
+  function draftCommitNow() {
+    if (_draftCommitting) return false;
+    var v = inputEl ? inputEl.value.trim() : "";
+    var hasAtts = draft.atts.length > 0;
+    var uping = draftAttsEl ? draftAttsEl.querySelectorAll(".att.uping").length : 0;
+    if (!v && !hasAtts && !uping) return false;
+    if (uping) { showHint("还有文件在复制，等这一格转完再新建", 3200); return false; }
+    var cbox = document.querySelector(".composer-box") || inputEl;
+    var cr = cbox ? cbox.getBoundingClientRect() : null;
+    _addPending = cr ? { top: cr.top, left: cr.left, w: cr.width } : true;
+    _draftCommitting = true;
+    if (draftAttsEl) draftAttsEl.classList.add("committing");
+    // 乐观：先在本地插一张临时卡，按 Enter 立刻就能看到；C# 落库后 setNotes 会把它换成真卡片。
+    // 以前是等「写盘 + PushAll + 全表重渲染」回来才出现，实测要一秒左右。
+    try {
+      var tmpId = "tmp-" + Date.now();
+      var tmpNote = {
+        id: tmpId, text: v, display: "", color: (fkey && fkey !== "__none__" ? fkey : ""),
+        status: 0, created: Date.now(), updated: Date.now(), sort: Date.now(),
+        pinned: false, atts: []
+      };
+      var at = 0;
+      for (; at < notes.length; at++) if (notes[at] && notes[at].status !== 0) break;
+      notes.splice(at, 0, tmpNote);
+    } catch (eTmp) { diag("L0", eTmp); }
+    send("adddraft|" + (fkey && fkey !== "__none__" ? fkey : "") + "|" + encodeURIComponent(v));
+    if (inputEl) { inputEl.value = ""; inputEl.style.height = "auto"; }
+    query = "";
+    draftClearLocal();
+    if (typeof syncComposerClear === "function") syncComposerClear();
+    render();
+    setTimeout(function () {
+      _draftCommitting = false;
+      if (draftAttsEl) draftAttsEl.classList.remove("committing");
+    }, 1400);
+    return true;
+  }
+
+  /* ---------- 草稿占位附件：删除 + 拖动排序 ---------- */
+  if (draftAttsEl) {
+    draftAttsEl.addEventListener("click", function (e) {
+      var x = e.target && e.target.closest ? e.target.closest(".x") : null;
+      if (!x) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var el = x.closest(".att");
+      if (!el) return;
+      var id = el.getAttribute("data-cid");
+      if (!id) return;
+      // 先播退场动画再报给 C#；setDraft 回来时结构已一致，不会把动画打断
+      el.classList.add("leaving");
+      draft.atts = draft.atts.filter(function (a) { return a.id !== id; });
+      _draftSig = draft.atts.map(function (a) { return a.id; }).join(",");
+      setTimeout(function () { send("draftdel|" + id); }, 170);
+    });
+
+    var _cd = null;
+    function cdGhost() {
+      var el = _cd.el;
+      var r = el.getBoundingClientRect();
+      var g = el.cloneNode(true);
+      g.classList.remove("leaving");
+      g.classList.add("catt-ghost");
+      g.style.left = r.left + "px";
+      g.style.top = r.top + "px";
+      g.style.width = r.width + "px";
+      document.body.appendChild(g);
+      _cd.ghost = g;
+      _cd.offX = _cd.x0 - r.left;
+      _cd.offY = _cd.y0 - r.top;
+      el.classList.add("dragging-att");
+    }
+    function cdOthers() {
+      return Array.prototype.slice.call(draftAttsEl.querySelectorAll(".att:not(.uping)"))
+        .filter(function (k) { return k !== _cd.el; });
+    }
+    function cdMoveGhost(x, y) {
+      var g = _cd.ghost;
+      if (!g) return;
+      g.style.transform = "translate(" + (x - _cd.offX - parseFloat(g.style.left)) + "px," +
+        (y - _cd.offY - parseFloat(g.style.top)) + "px)";
+    }
+    /* 拖到哪一格：按「阅读顺序」决定插在前面还是后面（同一行看 x 中线，跨行看 y） */
+    function cdReorderAt(x, y) {
+      var others = cdOthers();
+      if (!others.length) return;
+      var best = -1, bestD = Infinity, bestBefore = true;
+      for (var i = 0; i < others.length; i++) {
+        var r = others[i].getBoundingClientRect();
+        var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        var d = Math.abs(x - cx) + Math.abs(y - cy) * 1.7;
+        if (d < bestD) {
+          bestD = d; best = i;
+          bestBefore = (y < r.top + r.height * 0.5) || (y <= r.bottom && x < cx);
+        }
+      }
+      if (best < 0) return;
+      var idx = bestBefore ? best : best + 1;
+      var ref = others[idx] || null;
+      if (_cd.el.nextElementSibling === ref && _cd.el.parentNode === draftAttsEl) return;
+      if (!ref && draftAttsEl.lastElementChild === _cd.el) return;
+      var before = others.map(function (k) { return k.getBoundingClientRect(); });
+      draftAttsEl.insertBefore(_cd.el, ref);
+      others.forEach(function (k, i) {
+        var r = k.getBoundingClientRect();
+        var dx = before[i].left - r.left, dy = before[i].top - r.top;
+        if (!dx && !dy) return;
+        try {
+          k.animate([{ transform: "translate(" + dx + "px," + dy + "px)" }, { transform: "none" }],
+            { duration: 220, easing: "cubic-bezier(.22,1,.36,1)" });
+        } catch (e) { diag("L0", e); }
+      });
+    }
+    draftAttsEl.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || _draftCommitting) return;
+      var el = e.target && e.target.closest ? e.target.closest(".att") : null;
+      if (!el || el.parentNode !== draftAttsEl) return;
+      if (el.classList.contains("uping")) return;
+      if (e.target.closest(".x")) return;
+      var id = el.getAttribute("data-cid");
+      if (!id) return;
+      _cd = { el: el, id: id, x0: e.clientX, y0: e.clientY, dragging: false, ghost: null, offX: 0, offY: 0 };
+      try { el.setPointerCapture(e.pointerId); } catch (e1) { diag("L0", e1); }
+      e.preventDefault();
+    });
+    draftAttsEl.addEventListener("pointermove", function (e) {
+      if (!_cd) return;
+      if (!_cd.dragging) {
+        if (Math.abs(e.clientX - _cd.x0) + Math.abs(e.clientY - _cd.y0) < 5) return;
+        _cd.dragging = true;
+        cdGhost();
+      }
+      cdMoveGhost(e.clientX, e.clientY);
+      cdReorderAt(e.clientX, e.clientY);
+      e.preventDefault();
+    });
+    function cdEnd(commit) {
+      if (!_cd) return;
+      var st = _cd;
+      _cd = null;
+      if (!st.dragging) return;
+      var el = st.el;
+      var g = st.ghost;
+      try {
+        if (g) {
+          var r = el.getBoundingClientRect();
+          var gl = parseFloat(g.style.left), gt = parseFloat(g.style.top);
+          var a = g.animate(
+            [{ transform: g.style.transform || "none" },
+             { transform: "translate(" + (r.left - gl) + "px," + (r.top - gt) + "px) scale(.92)", opacity: 0.15 }],
+            { duration: 200, easing: "cubic-bezier(.22,1,.36,1)" });
+          a.onfinish = function () { try { if (g.parentNode) g.parentNode.removeChild(g); } catch (e) { } };
+          setTimeout(function () { try { if (g.parentNode) g.parentNode.removeChild(g); } catch (e) { } }, 320);
+        }
+      } catch (e2) { diag("L0", e2); }
+      el.classList.remove("dragging-att");
+      if (!commit) { renderDraftAtts(true); return; }
+      // 本地顺序 = DOM 顺序；立刻落盘，C# 回推同序时不会重建（sig 相同）
+      var ids = [];
+      Array.prototype.forEach.call(draftAttsEl.querySelectorAll(".att:not(.uping)"), function (k) {
+        var id = k.getAttribute("data-cid");
+        if (id) ids.push(id);
+      });
+      draft.atts.sort(function (a, b) { return ids.indexOf(a.id) - ids.indexOf(b.id); });
+      _draftSig = draft.atts.map(function (a) { return a.id; }).join(",");
+      if (ids.length) send("draftorder|" + ids.join(","));
+    }
+    draftAttsEl.addEventListener("pointerup", function (e) { cdEnd(true); try { if (e.target.releasePointerCapture) e.target.releasePointerCapture(e.pointerId); } catch (er) { } });
+    draftAttsEl.addEventListener("pointercancel", function () { cdEnd(false); });
+  }
+
   /* ---------- 输入框 ---------- */
   if (inputEl) {
     var syncComposerClear = function () {
@@ -4032,6 +4349,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       inputEl.value = "";
       query = "";
       inputEl.style.height = "auto";
+      draftClearAll();                    // 文字 + 占位附件一起清（用户点「清除」就是不要了）
       syncComposerClear();
       render();
       inputEl.focus();
@@ -4041,6 +4359,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       inputEl.style.height = "auto";
       inputEl.style.height = Math.min(220, Math.max(46, inputEl.scrollHeight)) + "px";
       syncComposerClear();
+      draftSaveTextSoon();                 // 打字即落盘（300ms 防抖），关程序不丢
       var v = inputEl.value.trim();
       if (v === query) return;
       // 防抖：连续输入时只渲染最后一次，避免每个字符都重建整表（慢且闪）
@@ -4053,26 +4372,30 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     });
     inputEl.addEventListener("blur", function () {
       if (composerHint) composerHint.classList.remove("on");
+      flushDraftText();
     });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) flushDraftText();
+    });
+    window.addEventListener("beforeunload", function () { flushDraftText(); });
     inputEl.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
-        if (inputEl.value || query) clearComposer();
+        if (inputEl.value || query) {
+          // 只清文字和筛选，占位附件保留 —— 误按一下 Esc 不该把拖进来的文件弄丢
+          if (_qTimer) { clearTimeout(_qTimer); _qTimer = null; }
+          inputEl.value = "";
+          query = "";
+          inputEl.style.height = "auto";
+          syncComposerClear();
+          draftSaveTextSoon();
+          render();
+        }
         else if (batchMode) enterBatch(false);
         return;
       }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        var v = inputEl.value.trim();
-        if (!v) return;
-        var _cbox = document.querySelector(".composer-box") || inputEl;
-        var _cr = _cbox ? _cbox.getBoundingClientRect() : null;
-        _addPending = _cr ? { top: _cr.top, left: _cr.left, w: _cr.width } : true;
-        // 正在筛某个优先级时，新建的卡片直接继承这个颜色（否则刚加的立刻被筛没，像没加上）
-        send("add|" + encodeURIComponent(v) + (fkey && fkey !== "__none__" ? ("|" + fkey) : ""));
-        inputEl.value = ""; query = "";
-        inputEl.style.height = "auto";
-        syncComposerClear();
-        render();
+        draftCommitNow();
       }
     });
 
@@ -4606,7 +4929,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         if (!el || !url) return false;
         var box = el.querySelector(".thumbbox");
         if (!box) return false;
-        box.innerHTML = '<img class="thumb" draggable="false" src="' + url + '" alt="">';
+        box.innerHTML = '<img class="thumb" draggable="false" src="' + url + '" alt="" ' +
+          'onerror="try{window.__needThumb&&window.__needThumb(this)}catch(e){}">';
         // 缩略图是后台异步生成的：视频的播放标要在缩略图真的出来之后补上
         if (el.getAttribute("data-kind") === "video") {
           var pb = document.createElement("span");
@@ -4628,7 +4952,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         if (!box) return false;
         // 已经是扩展名角标的（apk/exe/zip…）不要被系统白纸图标覆盖
         if (box.querySelector(".extbadge")) return false;
-        box.innerHTML = '<img class="sysico" draggable="false" src="' + url + '" alt="">';
+        box.innerHTML = '<img class="sysico" draggable="false" src="' + url + '" alt="" ' +
+          'onerror="try{window.__needIcon&&window.__needIcon(this)}catch(e){}">';
         el.removeAttribute("data-needicon");
         el.classList.add("has-thumb");
         delete _iconAsked[id];
@@ -4641,8 +4966,60 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       try { delete _iconAsked[id]; } catch (e) { diag("L4641", e); }
     },
     /* 分片上传的终态（C# 回调） */
-    upDone: function (token) { upFinish(token, true, ""); },
+    upDone: function (token, attId) {
+      var st = _uploads[token];
+      upFinish(token, true, "");
+      // 草稿的进度格（.uping）由 setDraft 换成正式占位，这里先撤掉；
+      // 卡片附件的进度格保持原样，等 PushAll 整表重建时一起换。
+      if (st && st.tile && st.tile.parentNode &&
+          (attId || st.tile.classList.contains("uping"))) {
+        try { st.tile.parentNode.removeChild(st.tile); } catch (e) { diag("L0", e); }
+      }
+    },
     upFail: function (token, why) { upFinish(token, false, why); },
+    /* 草稿（输入框里还没提交的文字 + 占位附件）由 C# 推下来。
+       启动时的恢复也走这里：文字只在输入框空着时填，且不立刻筛选。 */
+    setDraft: function (d) {
+      try {
+        d = d || {};
+        var next = { text: String(d.text == null ? "" : d.text), atts: [] };
+        if (d.atts && d.atts.length) {
+          for (var i = 0; i < d.atts.length; i++) {
+            var a = d.atts[i];
+            if (a && a.id) next.atts.push(a);
+          }
+        }
+        var textChanged = next.text !== draft.text;
+        draft = next;
+        if (textChanged && next.text && inputEl && !inputEl.value) {
+          inputEl.value = next.text;
+          _draftTextSent = next.text;
+          inputEl.style.height = "auto";
+          inputEl.style.height = Math.min(220, Math.max(46, inputEl.scrollHeight)) + "px";
+          if (typeof syncComposerClear === "function") syncComposerClear();
+        }
+        renderDraftAtts(false);
+        // 草稿格子缺缩略图时补问一次：C# 那边可能在本轮渲染之前就生成完、
+        // setAttThumb 找不到 DOM 就打空了，这里补一条（每格每次运行只问一次）
+        setTimeout(function () {
+          try {
+            var ids = [];
+            for (var i = 0; i < draft.atts.length; i++) {
+              var a = draft.atts[i];
+              if (!a.thumb && (a.kind === "image" || a.kind === "video")) ids.push(a.id);
+            }
+            if (ids.length) askThumb(ids);
+          } catch (e2) { diag("L0", e2); }
+        }, 600);
+        return true;
+      } catch (e) { diag("L0", e); return false; }
+    },
+    /* 提交完成：新卡片的入场动画由 _addPending 负责，这里只补一次高亮 */
+    draftCommitted: function (noteId) {
+      try {
+        if (noteId) setTimeout(function () { try { flashNote(noteId); } catch (e) { } }, 320);
+      } catch (e) { diag("L0", e); }
+    },
     /* 滚轮落在 C# 的透明热区上时由 C# 转发过来。
        C# 已经先收起发送滚轮的那个热区，后面的滚轮直接由页面原生处理。
 
@@ -4780,7 +5157,9 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       box.style.overflow = "";
       box.style.marginTop = "";
       box.style.display = "";
-      if (removeAfter && box.parentNode) box.parentNode.removeChild(box);
+      // 动画这 40ms 里可能已经有新附件插进来（上传完成/拖回）：还有格子就绝不能删容器，
+      // 否则整片附件区会凭空消失，看起来像「前面的附件都没了」。
+      if (removeAfter && box.parentNode && !box.querySelector(".att")) box.parentNode.removeChild(box);
     }, ATT_BOX_MS + 40);
   }
 
@@ -5095,6 +5474,21 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     attDragMove(_attDrag.id, _attDrag.lx, _attDrag.ly);
   }
 
+  /* 拖到卡片下部时，附件槽常常落在视口外：先把列表滚到槽可见，再让松手动画量位置。
+     以前不滚，幽灵会朝屏幕外的旧坐标飞，看起来就是「往上/往右上角飞走」。 */
+  var _attRevealRaf = 0;
+  function revealAttSlot(el) {
+    if (!el || !wrapEl) return false;
+    var wr = wrapEl.getBoundingClientRect();
+    var r = el.getBoundingClientRect();
+    var pad = 12, dy = 0;
+    if (r.bottom > wr.bottom - pad) dy = Math.min(r.bottom - (wr.bottom - pad), 160);
+    else if (r.top < wr.top + pad) dy = -Math.min((wr.top + pad) - r.top, 160);
+    if (!dy) return false;
+    wrapEl.scrollTop += dy;
+    return true;
+  }
+
   function attDragMove(id, x, y) {
     if (!_attDrag || _attDrag.id !== id) return;
     _attDrag.lx = x; _attDrag.ly = y;
@@ -5116,6 +5510,13 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (hit && hit.noteEl) {
       hit.noteEl.classList.add("att-over");
       attMoveWithFlip(hit.box, _attDrag.el, hit.ref);
+      // 即使这一帧没有换位，也要确认槽在视口里（列表滚动/卡片靠下时会已经移好但在屏幕外）。
+      if (revealAttSlot(_attDrag.el) && !_attRevealRaf) {
+        _attRevealRaf = requestAnimationFrame(function () {
+          _attRevealRaf = 0;
+          attDragRefresh();
+        });
+      }
     }
   }
 
@@ -5180,18 +5581,23 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     // 松手：幽灵从光标位置滑到它真正的槽位，落地后再撤掉、再提交状态
     try {
       var to = d.el.getBoundingClientRect();
+      // 槽还在视口外（拖到卡片很靠下、滚不完）：先把列表滚一格再量，别往屏幕外飞。
+      if (to.top < 0 || to.bottom > window.innerHeight) {
+        revealAttSlot(d.el);
+        to = d.el.getBoundingClientRect();
+      }
       var g = d.ghost;
       if (g && g.parentNode && to.width > 0) {
         g.style.width = to.width + "px";
         g.style.height = to.height + "px";
-        // 松手后滑到槽位：560ms，慢到看得清走位，又不会拖沓。
-        // 用 important：.att-ghost 上曾经有一条带 !important 的 transition:none，
-        // 会把这条 inline 过渡一起压掉，表现就是「一松手瞬间归位」。
+        // 松手后滑到槽位：560ms，和移动端同一条曲线/时长。
         g.style.setProperty("transition",
           "transform .56s cubic-bezier(.22,1,.36,1), opacity .56s ease", "important");
         g.getBoundingClientRect();          // 先把 transition 落下去，再改 transform，确保真的走动画
-        g.style.transform = "translate3d(" + Math.round(to.left) + "px," +
-                            Math.round(to.top) + "px,0) scale(1)";
+        var tx = Math.max(0, Math.min(window.innerWidth - to.width, to.left));
+        var ty = Math.max(0, Math.min(window.innerHeight - to.height, to.top));
+        g.style.transform = "translate3d(" + Math.round(tx) + "px," +
+                            Math.round(ty) + "px,0) scale(1)";
         setTimeout(function () {
           try { if (g.parentNode) g.parentNode.removeChild(g); } catch (e) { diag("L5196", e); }
           finishAttDrop();
@@ -5481,14 +5887,22 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       } catch (e2) { diag("L5481", e2); }
       return upTile(nm);
     });
-    shelfAdd(tiles);
-    try { send("upbatch|" + files.length); } catch (e3) { diag("L5485", e3); }
-    for (var j = 0; j < files.length; j++) {
-      // "__ocr__" 是约定目标：C# 收到后不落附件，直接跑 OCR
-      startUpload(files[j], ocr ? "__ocr__" : "", tiles[j]);
+    if (ocr) {
+      // 截图识别：不是附件，直接进「拆成多条待办」那条路
+      shelfAdd(tiles);
+      try { send("upbatch|" + files.length); } catch (e3) { diag("L5485", e3); }
+      for (var j = 0; j < files.length; j++) startUpload(files[j], "__ocr__", tiles[j]);
+      showHint("正在识别截图…", 5000);
+      return;
     }
-    if (ocr) showHint("正在识别截图…", 5000);
-    else _dropNewPending = true;
+    // 普通粘贴的截图：先进输入框占位，按 Enter 才建（和拖文件同一套）
+    _upCount = (_upCount || 0) + files.length;
+    _upChatZip = false; _upCanceled = false; _upDraft = true;
+    for (var k = 0; k < tiles.length; k++) {
+      tiles[k].classList.add("catt", "uping");
+      if (draftAttsEl) { draftAttsEl.appendChild(tiles[k]); draftAttsEl.classList.add("on"); }
+    }
+    for (var m = 0; m < files.length; m++) startUpload(files[m], "__draft__", tiles[m]);
   }
   document.addEventListener("paste", pasteImages, true);
   function clearDropTargetCard() {
@@ -5528,7 +5942,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var html = "";
       if (isText) {
         // 文字/链接：不摆附件格子（那是"要传文件"的意思），用一块虚线提示
-        html = '<span class="chint">松开 · 添加到新待办</span>';
+        html = '<span class="chint">松开 · 加入输入框</span>';
       } else {
         for (var i = 0; i < cnt; i++) html += '<i class="slot"></i>';
         if (n > cnt) html += '<span class="cdrop-more">+' + (n - cnt) + '</span>';
@@ -5735,6 +6149,13 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         hit.noteEl.classList.add("drop-target");
       }
       extPlaceSlots(hit.box, hit.ref, _dragFileCount);
+      // 外部文件拖到靠下的卡片：同样把最后一格占位滚进视口，松手落点才可见。
+      if (_extSlots.length && revealAttSlot(_extSlots[_extSlots.length - 1]) && !_attRevealRaf) {
+        _attRevealRaf = requestAnimationFrame(function () {
+          _attRevealRaf = 0;
+          dropRefresh();
+        });
+      }
       return;
     }
     // 空白 / 输入框：这次松手会新建一条
@@ -6010,8 +6431,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     shelfIdle();
     _upFinished++;
     if (_upCount > 0 && _upFinished >= _upCount) {
-      var batchN = _upCount, isChat = _upChatZip, canceled = _upCanceled;
-      _upCount = 0; _upFinished = 0; _upChatZip = false; _upCanceled = false;
+      var batchN = _upCount, isChat = _upChatZip, canceled = _upCanceled, wasDraft = _upDraft;
+      _upCount = 0; _upFinished = 0; _upChatZip = false; _upCanceled = false; _upDraft = false;
       if (canceled) {
         // 整批被用户取消：别再报「已保存」，直接收卡片
         progHide(120);
@@ -6021,6 +6442,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         // 微信聊天记录包：C# 拿到文件后开始解压拆条，会在这条提示上按真实条数回报，
         // 拆完自己发 progStage(0) 收掉（见 Bridge.UpBatchStep）。这里只管先把话说明白。
         progShow("③ 正在解压并建立待办", "正在解析聊天记录…", null);
+      } else if (wasDraft) {
+        // 加进输入框的这批：文件已在草稿目录，Enter 才会建待办
+        progShow("已加入输入框", batchN > 1 ? ("共 " + batchN + " 个附件 · Enter 新建") : "附件已占位 · Enter 新建", 100);
+        progHide(700);
       } else {
         // 普通文件：传完这一步就已经落盘、挂成附件了，没有解压环节。
         // 以前这里挂「③ 正在解压并建立待办 共 N 个文件」之后就再没人收，
@@ -6124,6 +6549,16 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       }
     } catch (err) { diag("L6125", err); }
 
+    // 落在输入框里：不建待办，先摆成占位（文件、文字都等 Enter 才提交）
+    var dropInComposer = false;
+    try {
+      if (composerAreaEl) {
+        var _caR = composerAreaEl.getBoundingClientRect();
+        dropInComposer = e.clientX >= _caR.left && e.clientX <= _caR.right &&
+                         e.clientY >= _caR.top && e.clientY <= _caR.bottom;
+      }
+    } catch (eCA) { diag("L0", eCA); }
+
     var files = [];
     // 微信聊天记录这类「虚拟文件」在取 dt.files 时，系统要等来源程序把几百 MB 吐完，
     // 这一步会把主线程卡住几十秒到几分钟，期间界面毫无反应。
@@ -6144,6 +6579,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         try { send("dropempty|" + (dt.types ? Array.prototype.slice.call(dt.types).join(",") : "none")); } catch (e15) { diag("L6144", e15); }
         return;
       }
+      // 落在输入框：追加到草稿文字（和打字一样），不新建卡片
+      if (dropInComposer && !target) { draftAppendText(text); return; }
       if (target) {
         // 落在某条待办上：追加到那条的正文后面（换行分隔）
         var tn = find(target);
@@ -6162,6 +6599,12 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         _dropNewPending = true;           // 新卡回来时滚到顶部 + 闪一下
         send("add|" + encodeURIComponent(text));
       }
+      return;
+    }
+    // 落在输入框：文件进草稿占位，等 Enter 一起建
+    if (dropInComposer && !target) {
+      cleanupDropUi();
+      draftAddFiles(files);
       return;
     }
     var box = _extSlot && _extSlot.parentNode ? _extSlot.parentNode : null;
