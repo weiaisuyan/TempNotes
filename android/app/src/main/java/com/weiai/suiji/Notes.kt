@@ -1209,6 +1209,16 @@ object NotesRepo {
         }
 
     /**
+     * 置顶/取消置顶：直接写目标值，不做 toggle。
+     * 连点合并时只认「最终想要的状态」，否则每一下点击都变成一次翻转，界面和云端会来回打架。
+     */
+    fun setPinned(g: GraphClient, note: Note, pinned: Boolean, cacheDir: File? = null): Note =
+        mutate(g, note, cacheDir) { o ->
+            o.put("pinned", pinned)
+            if (pinned) o.put("sort", System.currentTimeMillis())
+        }
+
+    /**
      * 完成/撤销完成：status 1 = 已完成，0 = 未完成（桌面端以此分「待办区 / 已完成区」）。
      * 桌面端 Store.SetStatus 的规则：状态不是 0 就清掉置顶、并更新 updated —— 这里照抄。
      * 排序键同时刷新成当前时间：刚完成的排「已完成」第一条，刚撤销的排「待办」第一条，

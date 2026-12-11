@@ -1266,6 +1266,11 @@ class MainActivity : ComponentActivity() {
      */
     private val moveInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    // 置顶连点合并：desired = 用户最后想要的状态，confirmed = 云端最后确认的状态，busy = 当前正在写的卡
+    private val pinDesired = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val pinConfirmed = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val pinBusy = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     private fun markLocalEdit(n: Note, ttlMs: Long = 8_000L) {
         localEdits[n.itemId] = n to (System.currentTimeMillis() + ttlMs)
     }
@@ -1285,31 +1290,77 @@ class MainActivity : ComponentActivity() {
 
     private fun togglePin(n: Note) {
         val g = graph ?: return
-        // 乐观更新：点了就先把本地这张翻过来，界面立刻重排（跨区也是立刻滑走），
-        // 云端成功再对齐真实返回值，失败就整体回滚 + 顶部报错。
-        val before = notes
-        val optimistic = n.copy(pinned = !n.pinned, sort = if (!n.pinned) System.currentTimeMillis() else n.sort)
-        Diag.mark("置顶 本地 pinned=${optimistic.pinned} sort=${optimistic.sort}")
-        markLocalEdit(optimistic)
-        notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
-        scope.launch {
-            try {
-                val raw = withContext(Dispatchers.IO) { NotesRepo.togglePinned(g, n, noteCache()) }
-                // 云端回包只认 pinned；sort 用本地的乐观值，避免服务器时间戳差异把卡在置顶区里再挪一次
-                val saved = if (raw.pinned == optimistic.pinned) raw.copy(sort = optimistic.sort) else raw
-                Diag.mark("置顶 云端 pinned=${saved.pinned} 原sort=${raw.sort} 用sort=${saved.sort}")
-                markLocalEdit(saved)
-                notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
-                editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
-                showUndo(if (saved.pinned) "已置顶" else "已取消置顶") {
-                    restore(saved, n.status, n.pinned, sort = n.sort)
+        // 连点时第二下必须基于「当前界面上的状态」，不能用卡片组合时捕获的旧 Note：
+        // 否则两下都算成置顶，界面和云端来回打架，看起来就是卡住/延迟。
+        val live = notes.firstOrNull { it.itemId == n.itemId } ?: n
+        val want = !live.pinned
+        val optimistic = live.copy(
+            pinned = want,
+            sort = if (want) System.currentTimeMillis() else live.sort
+        )
+        Diag.mark("置顶 本地 pinned=$want sort=${optimistic.sort}")
+        // 网络可能因连点延后，本地改动别被刷新盖回去
+        markLocalEdit(optimistic, 30_000L)
+        notes = notes.map { if (it.itemId == live.itemId) optimistic else it }.sortedWith(noteOrder)
+        editor?.let { st -> if (st.note?.itemId == live.itemId) editor = st.copy(note = optimistic) }
+        // 提示立刻出，不等网络；失败时再报错并把状态还原
+        showUndo(if (want) "已置顶" else "已取消置顶") {
+            restore(optimistic, live.status, live.pinned, sort = live.sort)
+        }
+        pinDesired[live.itemId] = want
+        if (pinBusy.add(live.itemId)) {
+            scope.launch { pinWorker(g, live.itemId) }
+        }
+    }
+
+    /**
+     * 置顶的网络写合并器：同一张卡同一时间只跑一个写入。
+     * 连点时界面已经即时翻好；等手指停 200ms，再把「最终想要的值」写一次。
+     * 写在飞的过程中又点了，就等这次回包后再写一次——不会为每一下点击各排一次网络。
+     */
+    private suspend fun pinWorker(g: GraphClient, id: String) {
+        try {
+            while (true) {
+                delay(200)
+                val want = pinDesired[id] ?: return
+                val cur = notes.firstOrNull { it.itemId == id } ?: return
+                try {
+                    val saved = withContext(Dispatchers.IO) {
+                        NotesRepo.setPinned(g, cur, want, noteCache())
+                    }
+                    pinConfirmed[id] = saved.pinned
+                    if (pinDesired[id] == want) {
+                        // 期望没再变：以回包为准收口
+                        markLocalEdit(saved, 8_000L)
+                        notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                        editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+                        return
+                    }
+                    // 期望又变了：回包先不贴界面（否则会闪回旧状态），继续下一轮
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    report(t)
+                    // 回滚到最近确认过的状态；没有确认过就回到点击前
+                    val conf = pinConfirmed[id] ?: !want
+                    notes.firstOrNull { it.itemId == id }?.let { c ->
+                        val back = c.copy(pinned = conf)
+                        notes = notes.map { if (it.itemId == back.itemId) back else it }.sortedWith(noteOrder)
+                    }
+                    showTip("置顶没写进云端，已还原")
+                    pinDesired.remove(id)
+                    return
                 }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                clearLocalEdit(n.itemId)
-                notes = before
-                report(t)
-                showTip("置顶没写进云端，已还原")
+            }
+        } finally {
+            pinBusy.remove(id)
+            val want = pinDesired[id]
+            val conf = pinConfirmed[id]
+            if (want != null && want != conf && pinBusy.add(id)) {
+                // 收尾这一瞬间又点了：再起一个 worker
+                runCatching { scope.launch { pinWorker(g, id) } }
+            } else {
+                pinDesired.remove(id)
+                pinConfirmed.remove(id)
             }
         }
     }
