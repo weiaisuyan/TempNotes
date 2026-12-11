@@ -1239,8 +1239,15 @@ class MainActivity : ComponentActivity() {
      */
     private val localEdits = java.util.concurrent.ConcurrentHashMap<String, Pair<Note, Long>>()
 
-    private fun markLocalEdit(n: Note) {
-        localEdits[n.itemId] = n to (System.currentTimeMillis() + 8000)
+    /**
+     * 跨卡附件移动同一时间只允许一个：一次移动是「先写目标、再删来源」两次网络写，
+     * 同时拖两个附件时并发跑会互相覆盖——轻则被刷新盖回去退到原卡，
+     * 重则两边都不落，附件直接消失。第二个拖放在上一个完成前会提示稍等。
+     */
+    private val moveInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun markLocalEdit(n: Note, ttlMs: Long = 8_000L) {
+        localEdits[n.itemId] = n to (System.currentTimeMillis() + ttlMs)
     }
 
     private fun clearLocalEdit(id: String) {
@@ -1450,6 +1457,11 @@ class MainActivity : ComponentActivity() {
     /** 附件管理态：把一条附件拖到另一条待办（桌面端 MoveAttachment 同语义）。 */
     private fun moveAttachment(source: Note, target: Note, att: Att, index: Int = -1): Boolean {
         val g = graph ?: return false
+        // 上一笔移动还没写完：拒绝这次拖放，避免两次「先写目标、再删来源」互相覆盖。
+        if (!moveInFlight.compareAndSet(false, true)) {
+            showTip("上一个附件还在移动，稍等一下再拖")
+            return false
+        }
         // 附件的主键口径必须和界面完全一致（id 为空的老附件用 stored 兜底）：
         // 只按 id 比，遇到没有 id 的老附件会「目标判重判不到、来源过滤删不掉」，
         // 表现就是松手后旧卡还留着同一份，等网络回包（1~2 秒）才消失。
@@ -1457,10 +1469,9 @@ class MainActivity : ComponentActivity() {
         val attKey = keyOf(att)
         if (target.atts.any { keyOf(it) == attKey || it.name == att.name }) {
             showTip("目标待办已有同名附件，先改名再移")
+            moveInFlight.set(false)
             return false
         }
-        val beforeNotes = notes
-        val beforeTrash = trashNotes
         val now = System.currentTimeMillis()
         val optSource = source.copy(atts = source.atts.filterNot { keyOf(it) == attKey }, updated = now)
         val noText = optSource.text.isBlank() && optSource.display.isBlank() &&
@@ -1473,7 +1484,7 @@ class MainActivity : ComponentActivity() {
                 trashNotes = (trashNotes + optSource.copy(status = 2, pinned = false)).sortedWith(trashOrder)
             }
         } else {
-            markLocalEdit(optSource)
+            markLocalEdit(optSource, 60_000L)
             applyNote(optSource)
         }
         // 目标卡可能已含同 id 附件（UI 还没刷新到最新）：先剔除再加，避免卡片网格出现重复 key。
@@ -1484,38 +1495,47 @@ class MainActivity : ComponentActivity() {
             atts = baseAtts.toMutableList().apply { add(at, att) },
             updated = now
         )
-        markLocalEdit(optTarget)
+        markLocalEdit(optTarget, 60_000L)
         applyNote(optTarget)
         scope.launch {
             busy = true
             try {
-                val folder = deletedFolderId(g)
-                val res = withContext(Dispatchers.IO) {
-                    NotesRepo.moveAttachment(g, source, target, att, folder, noteCache(), index = index)
+                    val folder = deletedFolderId(g)
+                    val res = withContext(Dispatchers.IO) {
+                        NotesRepo.moveAttachment(g, source, target, att, folder, noteCache(), index = index)
+                    }
+                    markLocalEdit(res.target)
+                    applyNote(res.target)
+                    val src = res.source
+                    if (src == null) {
+                        notes = notes.filterNot { it.itemId == source.itemId }
+                        trashNotes = trashNotes.filterNot { it.itemId == source.itemId }
+                    } else if (src.status == 2) {
+                        notes = notes.filterNot { it.itemId == src.itemId }
+                        trashNotes = (trashNotes.filterNot { it.itemId == src.itemId } + src).sortedWith(trashOrder)
+                    } else {
+                        markLocalEdit(src)
+                        applyNote(src)
+                    }
+                    // 乐观更新已经即时反映在界面上；成功不再弹提示，只在失败时提示。
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    // 只回滚这两张卡。以前恢复整表快照，会把期间已经落地的其它移动一起抹掉，
+                    // 表现就是「刚拖过去的那条又少了」。
+                    applyNote(source)
+                    if (notes.none { it.itemId == source.itemId } &&
+                        trashNotes.none { it.itemId == source.itemId }
+                    ) {
+                        notes = (notes + source).sortedWith(noteOrder)
+                    }
+                    applyNote(target)
+                    clearLocalEdit(source.itemId)
+                    clearLocalEdit(target.itemId)
+                    report(t)
+                } finally {
+                    busy = false
+                    moveInFlight.set(false)
                 }
-                markLocalEdit(res.target)
-                applyNote(res.target)
-                val src = res.source
-                if (src == null) {
-                    notes = notes.filterNot { it.itemId == source.itemId }
-                    trashNotes = trashNotes.filterNot { it.itemId == source.itemId }
-                } else if (src.status == 2) {
-                    notes = notes.filterNot { it.itemId == src.itemId }
-                    trashNotes = (trashNotes.filterNot { it.itemId == src.itemId } + src).sortedWith(trashOrder)
-                } else {
-                    markLocalEdit(src)
-                    applyNote(src)
-                }
-                // 乐观更新已经即时反映在界面上；成功不再弹提示，只在失败时提示。
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                // 回滚到移动前，避免界面显示一个云端没落地的状态
-                notes = beforeNotes
-                trashNotes = beforeTrash
-                report(t)
-            } finally {
-                busy = false
-            }
         }
         return true
     }

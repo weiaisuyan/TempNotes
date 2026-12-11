@@ -426,7 +426,13 @@ internal data class DropFlight(
     val w: Dp,
     val h: Dp,
     /** 图片附件直接拿缓存里的缩略图飞，和格子里看到的是同一张 */
-    val thumb: ImageBitmap? = null
+    val thumb: ImageBitmap? = null,
+    /**
+     * 目标附件的 id。飞行期间每帧用它去查目标格的实时矩形：
+     * 数据层是乐观更新的，落点常在飞行这 200ms 里被上下卡片的高度变化带着走，
+     * 用松手瞬间的死坐标就会「看着目标在动、幽灵直线飞到旧位置」——偶发的折线/错位。
+     */
+    val attId: String? = null
 )
 
 internal object DropFlightBus {
@@ -438,7 +444,8 @@ internal object DropFlightBus {
         name: String,
         kind: String,
         thumb: ImageBitmap? = null,
-        h: Dp = 92.dp
+        h: Dp = 92.dp,
+        attId: String? = null
     ) {
         flight = DropFlight(
             token = System.nanoTime(),
@@ -448,7 +455,8 @@ internal object DropFlightBus {
             kindLabel = if (thumb != null) "IMG" else kind.uppercase().take(4),
             w = 72.dp,
             h = h,
-            thumb = thumb
+            thumb = thumb,
+            attId = attId
         )
     }
 }
@@ -462,6 +470,7 @@ private fun DragOverlay(
     dndState: DragAndDropState<AttDrag>,
     dndPointer: State<Offset?>,
     thumbCache: Map<String, ImageBitmap>,
+    attBounds: Map<String, Rect> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     var origin by remember { mutableStateOf(Offset.Zero) }
@@ -478,8 +487,10 @@ private fun DragOverlay(
             }
             val wPx = with(density) { f.w.toPx() }
             val hPx = with(density) { f.h.toPx() }
-            val endX = f.end.x + wPx / 2f
-            val endY = f.end.y + hPx / 2f
+            // 目标格每帧取实时矩形：列表在落位后还会让位/滑动，死坐标会让飞行轨迹和格子错开。
+            val liveEnd = f.attId?.let { attBounds[it]?.topLeft } ?: f.end
+            val endX = liveEnd.x + wPx / 2f
+            val endY = liveEnd.y + hPx / 2f
             val x = f.start.x + (endX - f.start.x) * p.value - origin.x - wPx / 2f
             val y = f.start.y + (endY - f.start.y) * p.value - origin.y - hPx / 2f
             GhostTile(f.name, f.kindLabel, f.thumb, f.w, f.h,
@@ -2407,7 +2418,10 @@ private fun HomePane(
                                 // 飞的就是附件本身：图片用缓存里的缩略图，文件用类型标签+文件名。
                                 val thumb = thumbCache[src.itemId + "|" + att.id + "|" + src.eTag]
                                     ?: thumbCache[target.itemId + "|" + att.id + "|" + target.eTag]
-                                DropFlightBus.launch(start, slot, att.name, att.kind, thumb)
+                                // 旧坐标是附件还在源卡时的位置：不清掉的话飞行第一帧会先朝旧位置飞，
+                                // 等目标格布出来再拐回来——这就是偶发的折线。
+                                attBounds.remove(att.id)
+                                DropFlightBus.launch(start, slot, att.name, att.kind, thumb, attId = att.id)
                                 Diag.mark(
                                     "落位飞行 起=(${start.x.toInt()},${start.y.toInt()}) " +
                                         "终=(${slot.x.toInt()},${slot.y.toInt()}) 下标=$idx 图片=${thumb != null}"
@@ -2814,7 +2828,7 @@ private fun HomePane(
                 }
             }
             }
-            DragOverlay(dndState, dndPointer, thumbCache, Modifier.fillMaxSize().zIndex(10f))
+            DragOverlay(dndState, dndPointer, thumbCache, attBounds, Modifier.fillMaxSize().zIndex(10f))
         }
 
             } // DragAndDropContainer
@@ -5607,7 +5621,7 @@ private fun NoteRow(
                                             hidden = draggingThis,
                                             invisible = (note.itemId + "|" + attKeyOf(a)) in dropHiddenKeys,
                                             thumbCache = thumbCache,
-                                            onAttBounds = if (attManage) {
+                                            onAttBounds = if (attManage || crossIn || DropFlightBus.flight != null) {
                                                 { r: Rect -> onAttBounds(a, r) }
                                             } else null
                                         )
@@ -6155,8 +6169,8 @@ private fun AttTile(
             .width(72.dp)
             .alpha(if (invisible) 0f else tileA)
             .then(
-                // 平时滚动不要每帧给每个附件写 tickOrigin；只有进附件管理才需要这两份坐标
-                if (manage) Modifier.onGloballyPositioned {
+                // 平时滚动不要每帧给每个附件写 tickOrigin；管理态、跨卡拖动和落位飞行期间才需要坐标。
+                if (manage || onAttBounds != null) Modifier.onGloballyPositioned {
                     tile.pos = it.positionInWindow()
                     if (onAttBounds != null) onAttBounds(it.boundsInWindow())
                 } else Modifier
