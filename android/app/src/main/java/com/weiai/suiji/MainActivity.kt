@@ -318,6 +318,26 @@ class MainActivity : ComponentActivity() {
         themeId = prefs.getInt("theme", 9)
         applyTheme(themeId)
 
+        // 附件格实测高度跨进程复用：不恢复的话冷启动会先按 96dp 估值排一遍，
+        // 量到真实高度后整张卡变矮，下面的卡片再用让位动画往上挪（「第三个卡片慢慢往上移一点」）。
+        runCatching {
+            val fs = resources.configuration.fontScale
+            TileMetricsStore.save = { key, h, scale ->
+                prefs.edit()
+                    .putFloat("${key}_tile_hpx", h)
+                    .putFloat("${key}_tile_font_scale", scale)
+                    .apply()
+            }
+            fun restoreMetric(key: String, apply: (Float) -> Unit) {
+                if (kotlin.math.abs(prefs.getFloat("${key}_tile_font_scale", 0f) - fs) < 0.01f) {
+                    val h = prefs.getFloat("${key}_tile_hpx", 0f)
+                    if (h > 0f) apply(h)
+                }
+            }
+            restoreMetric("att") { AttTileMetrics.heightPx = it }
+            restoreMetric("draft") { DraftTileMetrics.heightPx = it }
+        }
+
         // 头像：读上次从相册选的那张（没有就保持首字母占位）
         scope.launch {
             avatarBmp = withContext(Dispatchers.IO) {

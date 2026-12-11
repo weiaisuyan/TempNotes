@@ -348,6 +348,18 @@ internal object DraftTileMetrics {
     var heightPx by mutableFloatStateOf(0f)
 }
 
+/**
+ * 实测格高的持久化出口。进程重启后直接用上次量到的值：
+ * 否则冷启动会先按 96dp 估值排一遍，量到真实高度后整张卡变矮，
+ * 下面的卡片再走 620ms 让位动画往上挪——用户看到的就是「第三个卡片慢慢往上移一点」。
+ */
+internal object TileMetricsStore {
+    var save: ((String, Float, Float) -> Unit)? = null
+    fun put(key: String, h: Float, fontScale: Float) {
+        save?.invoke(key, h, fontScale)
+    }
+}
+
 /** 分享附件：宿主注入（需要 FileProvider + 系统 chooser）。Ui 只负责画那颗键。 */
 internal var ShareAttHandler: (Note, Att) -> Unit = { _, _ -> }
 
@@ -2341,7 +2353,29 @@ private fun HomePane(
             onOpen = { attManageId = null; onOpen(n) },
             onEdit = { attManageId = null; onEdit(n) },
             onPin = { attManageId = null; onPin(n) },
-            onDone = { attManageId = null; onDone(n) },
+            onDone = {
+                attManageId = null
+                // 被滑走的卡如果是当前视口第一格，LazyColumn 会按 itemId 跟着它跳到已完成区
+                // （滚动锚点认的是第一格的 key）。记下位置，等重排后用同一下标拉回来：
+                // 下一张卡正好顶上这一格，用户视线留在原处，不会突然跑到已完成区。
+                val k = state.firstVisibleItemIndex
+                val o = state.firstVisibleItemScrollOffset
+                // banner 存在时卡片整体下移一格；composer 永远占第 0 格。
+                val leading = if (banner != null) 2 else 1
+                val wasFirst = k >= leading && idleRows.getOrNull(k - leading)?.itemId == n.itemId
+                onDone(n)
+                if (wasFirst) {
+                    scope.launch {
+                        // 等两帧：第一帧跑重组/布局（锚点被带到已完成区），第二帧再校正。
+                        withFrameNanos { }
+                        withFrameNanos { }
+                        if (state.firstVisibleItemIndex != k) {
+                            val last = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                            state.scrollToItem(k.coerceIn(0, last), o)
+                        }
+                    }
+                }
+            },
             onColor = { hex -> attManageId = null; onColor(n, hex) },
             onDelete = { attManageId = null; onDeleteRequest(n) },
             onOpenMedia = { aId ->
@@ -4478,7 +4512,10 @@ private fun Composer(
                                     .onGloballyPositioned { c ->
                                         // 行高只增不减：测量值来回变会导致网格高度抖动。
                                         val h = c.size.height.toFloat()
-                                        if (h > DraftTileMetrics.heightPx) DraftTileMetrics.heightPx = h
+                                        if (h > DraftTileMetrics.heightPx) {
+                                            DraftTileMetrics.heightPx = h
+                                            TileMetricsStore.put("draft", h, px.fontScale)
+                                        }
                                         // 只在矩形真的变化时才写 state：每帧无条件写会触发
                                         // 「布局→重组→再布局」的死循环，表现为拖动时卡死/崩。
                                         val r = c.boundsInWindow()
@@ -5535,7 +5572,10 @@ private fun NoteRow(
                                                 // 下面的卡片就会「往上挪一点」。取最大值，文件名长短也不会抖。
                                                 .onGloballyPositioned { c ->
                                                     val h = c.size.height.toFloat()
-                                                    if (h > AttTileMetrics.heightPx) AttTileMetrics.heightPx = h
+                                                    if (h > AttTileMetrics.heightPx) {
+                                                        AttTileMetrics.heightPx = h
+                                                        TileMetricsStore.put("att", h, px.fontScale)
+                                                    }
                                                 }
                                                 .then(
                                                     if ((attManage || crossIn) && !batchMode && dndState != null) {
