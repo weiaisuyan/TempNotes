@@ -83,6 +83,8 @@ import com.mohamedrejeb.compose.dnd.rememberDragAndDropState
 import com.mohamedrejeb.compose.dnd.drop.dropTarget
 import com.mohamedrejeb.compose.dnd.reorder.reorderableItem
 import com.mohamedrejeb.compose.dnd.scroll.dragAutoScroll
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -1669,53 +1671,100 @@ private fun HomePane(
         if (state.isScrollInProgress) focusManager.clearFocus()
     }
 
-    // 拖动排序：排序模式下的展示顺序。进入时按当前排好的顺序灌一次，松手时才真正改这份。
+    // 卡片拖动排序：手势、浮卡、贴边自动滚、让位和落位全部交给
+    // sh.calvin.reorderable。自写手势挂在会被 LazyColumn 换位/回收的卡片节点上，
+    // 拖动中节点一移动就会被 cancel，这正是「拖着拖着松开 / 卡片消失」的根因。
     val dragList = remember { androidx.compose.runtime.mutableStateListOf<Note>() }
-    var dragKey by remember { mutableStateOf<String?>(null) }
-    /** 被拖卡片**此刻**在 dragList 里的下标。拖动中就地改顺序，它一直等于该插入的位置。 */
-    var dragFrom by remember { mutableIntStateOf(-1) }
-    /** 手指纵向走了多远（只用来判断算不算拖动过，以及浮动卡的落点）。 */
-    var dragOffset by remember { mutableFloatStateOf(0f) }
-    /** 起手时手指在卡片内的相对 y：浮动卡的 top = 手指 y - 它，卡就不会跑偏。 */
-    var grabOff by remember { mutableFloatStateOf(0f) }
-    /** 起手那一下，同区一段的首尾下标：跨区拖动不许越过去。 */
-    var zoneLo by remember { mutableIntStateOf(0) }
-    var zoneHi by remember { mutableIntStateOf(0) }
-    /** 已经拖到列表头/尾还继续往外推：1 = 顶、-1 = 底、0 = 无（对应桌面端 limit-top/limit-bottom 红边） */
-    var edgeHint by remember { mutableIntStateOf(0) }
-    /** 手指带着的卡要落到别的区去：对应桌面 .sortable-fallback.out-zone（整卡变淡 + 红圈 +「放不了这里」） */
-    var outZone by remember { mutableStateOf(false) }
-    /** 松手后浮卡正从手指处滑回自己那一格（桌面 slideToSlot）。这段不许再响应手指。 */
-    var settling by remember { mutableStateOf(false) }
-    /** 落位动画的当前 top：settling 时用它，否则直接跟手指。 */
-    val dropY = remember { Animatable(0f) }
-    /** 正常落位 540ms / cubic-bezier(.16,1,.3,1)；跨区回弹 620ms / cubic-bezier(.33,.02,.2,1)（取桌面 slideToSlot） */
-    val dropEase = remember { CubicBezierEasing(0.16f, 1f, 0.3f, 1f) }
-    val dropEaseBack = remember { CubicBezierEasing(0.33f, 0.02f, 0.2f, 1f) }
-
-    // 让位动画：与桌面端 Sortable 完全同一条（560ms / cubic-bezier(.25,.46,.45,.94)）。
-    // 以前手机压到 420ms，看起来比桌面「抢」，用户要求两端一致。
-    val reorderSpec = remember {
+    /** 正在拖的卡片 id。null = 没有拖动。 */
+    var cardDragId by remember { mutableStateOf<String?>(null) }
+    /** 起手时所在的区：置顶 / 待办 / 已完成各自独立，跨区不换位。 */
+    var cardDragZone by remember { mutableIntStateOf(-1) }
+    /** 起手那一刻的顺序快照：松手后只有真的变过才提交。 */
+    var cardOrderAtGrab by remember { mutableStateOf<List<String>>(emptyList()) }
+    /**
+     * 松手后的落位 spring 还没走完。这段时间不再接受第二次提起：
+     * 库的 previousDraggingItemOffset 从旧位置往新位置回落，
+     * 第二次长按如果插进来，就会把这段旧位置的位移当成新的拖动起点重放。
+     */
+    var cardDragEnding by remember { mutableStateOf(false) }
+    /** 卡片让位动画：200ms 追得上贴边自动滚，不会像 560ms 那样拖在后面。 */
+    val cardPlacementSpec = remember {
         tween<androidx.compose.ui.unit.IntOffset>(
-            durationMillis = 560,
+            durationMillis = 200,
             easing = CubicBezierEasing(0.25f, 0.46f, 0.45f, 0.94f)
         )
     }
-    /** 被拖卡片高度：其他卡片让位的距离就是它。 */
-    var dragH by remember { mutableFloatStateOf(0f) }
-    /** 手指在当前视口里的 y（拖动时用来判断要不要贴边自动滚）。 */
-    var fingerY by remember { mutableStateOf(0f) }
-    /** 这次长按有没有真的拖动过：没拖就当「松手收尾」，不弹任何东西。 */
-    var dragMoved by remember { mutableStateOf(false) }
-    /** 起手那一刻的顺序快照：松手后只有真的变过才提交，没变就静悄悄回原样。 */
-    var orderAtGrab by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    // 浮动卡纯按手指坐标画，不读列表布局：列表因为贴边滚动、输入框收起而整体挪动时，
-    // 卡片依旧黏在手指下面，也不会因为「占位在别处」而算错位置。
     val haptic = LocalHapticFeedback.current
 
     /** 附件管理模式开在哪张卡上：全列表只允许一张（点别的卡会把上一张的删除角标收回去） */
     var attManageId by remember { mutableStateOf<String?>(null) }
+
+    fun noteZone(n: Note): Int = when {
+        n.status == 1 -> 2
+        n.pinned -> 0
+        else -> 1
+    }
+
+    fun sameZone(a: Note, b: Note): Boolean = noteZone(a) == noteZone(b)
+
+    fun beginCardDrag(n: Note) {
+        if (cardDragId != null || cardDragEnding) return
+        attManageId = null
+        val full = sections.flatten()
+        if (dragList.map { it.itemId } != full.map { it.itemId }) {
+            dragList.clear()
+            dragList.addAll(full)
+        }
+        cardDragId = n.itemId
+        cardDragZone = noteZone(n)
+        cardOrderAtGrab = dragList.map { it.itemId }
+        if (!sortMode) localSort = true
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        Diag.mark("卡片拖动开始 ${n.itemId.take(8)} zone=$cardDragZone")
+    }
+
+    fun finishCardDrag() {
+        val id = cardDragId ?: return
+        if (cardDragEnding) return
+        cardDragEnding = true
+        cardDragId = null
+        cardDragZone = -1
+        val current = notes.associateBy { it.itemId }
+        val ordered = dragList.map { current[it.itemId] ?: it }
+        val changed = ordered.size == cardOrderAtGrab.size &&
+            ordered.map { it.itemId } != cardOrderAtGrab
+        if (changed) {
+            Diag.mark("卡片拖动落位 ${id.take(8)} 共 ${ordered.size} 条")
+            onSortDone(ordered)
+        }
+        // 先让列表数据源保持不动，等库把旧位置 -> 新位置的落位动画走完，
+        // 再退出排序态。否则立刻切回 idleRows，第二次长按会看到旧位置回放。
+        scope.launch {
+            delay(520)
+            if (!sortMode) localSort = false
+            cardDragEnding = false
+        }
+    }
+
+    val reorderState = rememberReorderableLazyListState(state) { from, to ->
+        if (cardDragId != null && !cardDragEnding) {
+            val fromId = from.key as? String
+            val toId = to.key as? String
+            if (fromId != null && toId != null) {
+                val fromIdx = dragList.indexOfFirst { it.itemId == fromId }
+                val toIdx = dragList.indexOfFirst { it.itemId == toId }
+                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                    if (sameZone(dragList[fromIdx], dragList[toIdx])) {
+                        val moved = dragList.removeAt(fromIdx)
+                        dragList.add(toIdx, moved)
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    } else {
+                        Diag.mark("卡片拖动跨区忽略 $fromId -> $toId")
+                    }
+                }
+            }
+        }
+    }
 
     /* ---------- 附件拖动：卡片内重排 / 跨待办移动（桌面端 MoveAttachment 同语义） ---------- */
     var attDragSource by remember { mutableStateOf<Note?>(null) }
@@ -2042,6 +2091,7 @@ private fun HomePane(
 
     // 排序/多选模式下按返回就是「取消」，别把 App 直接退到桌面
     BackHandler(enabled = sorting) {
+        if (cardDragId != null || cardDragEnding) return@BackHandler
         if (localSort) {
             localSort = false
             dragList.clear()
@@ -2049,206 +2099,14 @@ private fun HomePane(
     }
     BackHandler(enabled = !sorting && batchMode) { onBatchExit() }
 
-    LaunchedEffect(sorting, notes) {
+    LaunchedEffect(sorting, notes, cardDragId, cardDragEnding) {
         if (!sorting) return@LaunchedEffect
+        // 拖动中不许用刷新回来的顺序重置 dragList：一次后台刷新就能把拖到一半的顺序搬走。
+        if (cardDragId != null || cardDragEnding) return@LaunchedEffect
         val target = sections.flatten()
         if (dragList.map { it.itemId } != target.map { it.itemId }) {
             dragList.clear()
             dragList.addAll(target)
-        }
-    }
-
-    // 同一区才能互换：置顶区、待办区、已完成区各自独立（桌面端跨区拖动会回弹）
-    fun sameZone(a: Note, b: Note): Boolean {
-        if ((a.status == 1) != (b.status == 1)) return false
-        if (a.status == 1) return true
-        return a.pinned == b.pinned
-    }
-
-    /** 拖动中**就地改顺序**：先按「手指带着的卡中心」数出该插到第几位，再原地搬。
-     *  这样空档永远是被拖那张自己的格子（高度天然等于它），别人的格子各按各的高度重排，
-     *  卡高不一致也不会多出第二个洞，浮动卡也不会和空档错开。
-     *  下标一律按 itemId 换算：第 0 格那个空着的 composer 有没有算进 visibleItemsInfo 不确定。 */
-    fun recomputeTarget() {
-        if (dragKey == null || dragFrom < 0) return
-        val infos = state.layoutInfo.visibleItemsInfo
-        val center = fingerY - grabOff + dragH / 2f
-        // 只遍历可见卡片；先把 itemId → dragList 下标做一次映射，避免每帧 150×可见数 的循环。
-        val indexById = dragList.withIndex().associate { it.value.itemId to it.index }
-        // 基准必须是「视口里第一张可见笔记」的位置，不能从 0 起算：
-        // 列表滚到中间时把卡片拖到屏幕上边缘，原来的 t 会停在 0，
-        // 表现为「一拖到顶就瞬间跳到整张列表的第一位」。
-        val firstVisible = infos.asSequence()
-            .mapNotNull { info -> indexById[info.key] }
-            .minOrNull() ?: 0
-        var t = if (firstVisible > dragFrom) firstVisible - 1 else firstVisible
-        // 去掉被拖那张后的顺序里，中心在手指上方的有几张，就插在第几位
-        for (info in infos) {
-            val i = indexById[info.key] ?: continue
-            if (i == dragFrom) continue
-            val idx = if (i > dragFrom) i - 1 else i
-            if (center > info.offset + info.size / 2f) t = idx + 1
-        }
-        // 同区范围（起手时算好的那一段；去掉被拖那张后末尾少一）
-        val lo = zoneLo
-        val hi = maxOf(lo, zoneHi - 1)
-        val dest = t.coerceIn(lo, hi)
-        // 桌面端 updateOutZoneHint：指针压到别的区上就亮「放不了这里」，判据与松手判定同一套。
-        // 这里用「卡片中心数出来的目标位落在本区之外」当同一件事——落地会被 coerceIn 拦回来。
-        outZone = t < lo || t > hi
-        if (dest != dragFrom) {
-            val n = dragList.removeAt(dragFrom)
-            dragList.add(dest, n)
-            dragFrom = dest
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
-        // 边缘红提示：桌面端是「指针或卡片边顶到列表上/下沿，并且这个方向已经滚不动了」才亮。
-        // 这里同一套判据：手指在 24px 内或卡片边顶到头，且列表该方向不能再滚。
-        val vTop = state.layoutInfo.viewportStartOffset.toFloat()
-        val vBottom = state.layoutInfo.viewportEndOffset.toFloat()
-        val cardTop = fingerY - grabOff
-        val cardBottom = cardTop + dragH
-        edgeHint = when {
-            (fingerY <= vTop + 24f || cardTop <= vTop + 1f) && !state.canScrollBackward -> 1
-            (fingerY >= vBottom - 24f || cardBottom >= vBottom - 1f) && !state.canScrollForward -> -1
-            else -> 0
-        }
-    }
-
-    // 三个手势回调都过 rememberUpdatedState：pointerInput(Unit) 只建一次，
-    // 里面直接读 sortMode / sections 会永远读到首帧那份旧值。
-    // 浮卡至少留 56dp 可见（桌面 keepVisible = Math.min(h,56)）
-    val minVisiblePx = with(LocalDensity.current) { 56.dp.toPx() }
-
-    /** 浮卡纵向钳制（对齐桌面 app.js:993-1009）：
-     *  上界 = 列表顶 - 60% 卡高 —— 允许卡片本身越出列表上沿，否则第一张永远插不进去；
-     *  下界 = 列表底 - min(卡高, 56dp) —— 高卡压到最底也还留 56dp 露出来。
-     *  越出去的那部分由外层 clipToBounds 硬裁（对应桌面 clip-path inset）。 */
-    fun clampFloatTop(top: Float): Float {
-        val vTop = state.layoutInfo.viewportStartOffset.toFloat()
-        val vBottom = state.layoutInfo.viewportEndOffset.toFloat()
-        val topLimit = vTop - dragH * 0.6f
-        val bottomLimit = maxOf(topLimit, vBottom - minOf(dragH, minVisiblePx))
-        return top.coerceIn(topLimit, bottomLimit)
-    }
-
-    val beginDrag by rememberUpdatedState { id: String, pos: Offset, visualIndex: Int ->
-        // 长按/拖动任何一张卡都先退出附件管理态：不能让管理态把整张列表的长按都冻住。
-        attManageId = null
-        val full = sections.flatten()
-        if (!sortMode) {
-            if (dragList.map { it.itemId } != full.map { it.itemId }) {
-                dragList.clear()
-                dragList.addAll(full)
-            }
-            localSort = true
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
-        dragKey = id
-        dragMoved = false
-        dragFrom = dragList.indexOfFirst { it.itemId == id }.coerceAtLeast(0)
-        dragOffset = 0f
-        val infos = state.layoutInfo.visibleItemsInfo
-        val info = infos.firstOrNull { it.key == id } ?: infos.firstOrNull { it.index == visualIndex + 1 }
-        val h = (info?.size ?: 0).toFloat()
-        dragH = if (h > 0f) h else 120f
-        // 手指的绝对位置（列表视口坐标）与它落在卡片里的位置：浮动卡 = 手指 - 它
-        grabOff = pos.y
-        fingerY = (info?.offset ?: 0) + pos.y
-        // 同区那一段的首尾，拖动中不许越过
-        val me = dragList.getOrNull(dragFrom)
-        var lo = dragFrom
-        var hi = dragFrom
-        if (me != null) {
-            while (lo - 1 >= 0 && sameZone(dragList[lo - 1], me)) lo--
-            while (hi + 1 < dragList.size && sameZone(dragList[hi + 1], me)) hi++
-        }
-        zoneLo = lo
-        zoneHi = hi
-        orderAtGrab = dragList.map { it.itemId }
-    }
-    /** 手指位移 dy：只累加，不扣列表位移（浮动卡按手指画，列表怎么挪都不影响）。 */
-    val moveDrag by rememberUpdatedState { dy: Float ->
-        if (dragKey != null) {
-            dragOffset += dy
-            fingerY += dy
-            if (!dragMoved && abs(dragOffset) > 2f) dragMoved = true
-            recomputeTarget()
-        }
-    }
-    /** 拖动收尾：真的换过位置才把顺序交给上层落库（上层先本地铺好、云端后台写），
-     *  然后退出这份临时顺序，界面回到普通状态 —— 不切「调整顺序」、不留完成按钮。 */
-    fun commitDrag() {
-        val after = dragList.map { it.itemId }
-        val changed = after.isNotEmpty() && after != orderAtGrab
-        if (changed) onSortDone(dragList.toList())
-        dragKey = null
-        dragFrom = -1
-        settling = false
-        localSort = false
-    }
-    val finishDrag by rememberUpdatedState {
-        val id = dragKey
-        if (!dragMoved) {
-            // 按住没拖就抬手：什么都不做（长按交互已按用户要求取消，不再弹动作菜单）
-            edgeHint = 0
-            outZone = false
-            commitDrag()
-        } else if (id != null) {
-            // 桌面 slideToSlot：松手位置 → 真正那一格的 top 平滑滑过去，
-            // 不是「啪」一下消失再让原卡冒出来。落点就是列表里那张占位行的 top。
-            val targetTop = state.layoutInfo.visibleItemsInfo
-                .firstOrNull { it.key == id }?.offset?.toFloat()
-            val back = outZone
-            // 跨区时的红圈在松手瞬间撤掉（桌面也是 onEnd 里 remove("out-zone")），只留滑回
-            outZone = false
-            edgeHint = 0
-            dragMoved = false
-            dragOffset = 0f
-            val fromTop = clampFloatTop(fingerY - grabOff)
-            if (targetTop == null || abs(targetTop - fromTop) < 1f) {
-                commitDrag()
-            } else {
-                scope.launch {
-                    dropY.snapTo(fromTop)
-                    settling = true
-                    dropY.animateTo(
-                        targetValue = targetTop,
-                        animationSpec = tween(
-                            durationMillis = if (back) 620 else 540,
-                            easing = if (back) dropEaseBack else dropEase
-                        )
-                    )
-                    commitDrag()
-                }
-            }
-        }
-    }
-
-    // 贴边自动滚：手指停在上下 90px 里才滚；越靠近边越快（24→44px/帧），
-    // 和列表本身的惯性速度接近，不再一帧只挪 14px。
-    // 滚完重算一次目标位：手指没动但列表内容挪了，卡片就落到新的空档上。
-    LaunchedEffect(dragKey) {
-        if (dragKey == null) return@LaunchedEffect
-        while (dragKey != null && !settling) {
-            val top = state.layoutInfo.viewportStartOffset
-            val bottom = state.layoutInfo.viewportEndOffset
-            val dy = when {
-                fingerY < top + 90f -> {
-                    val k = ((top + 90f - fingerY) / 90f).coerceIn(0f, 1f)
-                    -(24f + 20f * k)
-                }
-                fingerY > bottom - 90f -> {
-                    val k = ((fingerY - (bottom - 90f)) / 90f).coerceIn(0f, 1f)
-                    24f + 20f * k
-                }
-                else -> 0f
-            }
-            if (dy != 0f) {
-                state.scrollBy(dy)
-                moveDrag(0f)
-            }
-            delay(16)
         }
     }
 
@@ -2343,8 +2201,8 @@ private fun HomePane(
             }
         }
 
-        // 一条笔记的卡片。列表里画一份（拖动时那一份藏成透明占位），叠加层里再画一份给手指拖。
-    val renderRow: @Composable (Note) -> Unit = { n ->
+    // 一条笔记的卡片。卡片排序时由 ReorderableItem 负责提起、让位和落位。
+    val renderRow: @Composable (Note, Boolean) -> Unit = { n, dragActiveNow ->
         NoteRow(
             note = n,
             query = query,
@@ -2405,7 +2263,8 @@ private fun HomePane(
             onSelect = { onSelect(n) },
             // 拖动不再改卡片外观：勾选框还是勾选框，置顶/编辑/删除照常，不做任何「排序模式」变样
             dragMode = false,
-            dragActive = dragKey == n.itemId,
+            dragActive = dragActiveNow,
+            priorityName = { hex -> labels.nameOf(hex) },
             flash = flashNoteId == n.itemId,
             onAttDeleteNow = onAttDeleteNow,
             onAttDragStart = { a, pos -> beginAttDrag(n, a, pos) },
@@ -2772,83 +2631,61 @@ private fun HomePane(
                         // 平时这份顺序只跟 sections/limit 有关，缓存住别每次重组都重铺一遍（148 条要分配一次新表）；
                         // 拖动中必须直接读 dragList，顺序是就地改的。
                         val rows: List<Note> = if (sorting) dragList else idleRows
-                        // 排序模式用 itemId 当 key：拖动中顺序就地改，靠 key 让每行连同它的
-                        // 手势节点一起被搬走（不会重建），LazyColumn 也不会跳屏。
+                        val canReorderNow = query.isBlank() && colorFilter == null && !batchMode
+                        // 库用 itemId 找被拖项和落点：顺序就地改时，靠 key 让每行连同
+                        // 手势节点一起被搬走，LazyColumn 不会跳屏。
                         itemsIndexed(
                             items = rows,
-                            // 一律用 itemId 当 key：换模式时若换成位置 key，Compose 会重建所有行，
-                            // 正在拖的手势节点随之被销毁 → 拖一下就 cancel。
                             key = { _, n -> n.itemId }
-                        ) { i, n ->
-                            val dragging = dragKey != null && dragKey == n.itemId
+                        ) { _, n ->
                             val curId by rememberUpdatedState(n.itemId)
-                            // 卡片滑出视口就删掉它的窗口矩形，避免拖动附件时命中一个已经不在屏上的旧位置
+                            // 卡片滑出视口就删掉它的窗口矩形，避免拖动附件时命中旧位置。
                             DisposableEffect(n.itemId) { onDispose { noteBounds.remove(n.itemId) } }
-                            // 被拖的那一张在列表里占着它自己要落的那一格：高度天然等于它，
-                            // 别人各按各的高度重排，不用任何位移补偿，因此不会多出空档，
-                            // 也不存在「各卡让位距离不等」的错位。
-                            // 手势常驻不随模式重建：长按一下就开始拖，模式在这个回调里切，
-                            // 这样「长按 → 直接拖」是一串连续事件，手指不会在中途被掐断。
-                            // 回调包一层 rememberUpdatedState：pointerInput(Unit) 只建一次，
-                            // 里面直接读 sortMode / sections 会永远读到首帧那份旧值。
-                            Box(
-                                Modifier
-                                    // 用户只要求取消「长按弹动作菜单」，长按拖动换位是核心手势，必须常驻。
-                                    // 这里不按 sorting 建 key：长按后由 beginDrag 自己把模式切进排序，
-                                    // 「按住 → 直接拖」始终是一串连续事件，模式切换不会把手指掐断。
-                                    .then(
-                                        // 附件管理态下把整卡长按拖动关掉，长按留给附件格子做跨待办移动
-                                        if (attManageId == null || attManageId != curId) Modifier.pointerInput(Unit) {
-                                            detectDragGesturesAfterLongPress(
-                                                onDragStart = { pos -> beginDrag(curId, pos, i) },
-                                                onDragEnd = { finishDrag() },
-                                                onDragCancel = { finishDrag() },
-                                                onDrag = { change, amount -> change.consume(); moveDrag(amount.y) }
-                                            )
-                                        } else Modifier
-                                    )
-                                    .then(
-                                        // 只有附件管理态才需要卡片矩形；平时滚动不注册回调，避免每帧白跑
-                                        if (attManageId != null) Modifier.onGloballyPositioned {
-                                            // 只在矩形真变化时写 state：每帧无条件写会触发额外的重组/布局。
-                                            val r = it.boundsInWindow()
-                                            val old = noteBounds[n.itemId]
-                                            if (old != r) noteBounds[n.itemId] = r
-                                        } else Modifier
-                                    )
-                                    // 长按提起后，占位格必须钉在被拖卡片「原来的高度」上。
-                                    // LazyColumn 的 item 高度是无界的，占位格里的卡片带 matchParentSize /
-                                    // fillMaxHeight 这类层，一旦拿到「屏幕高」的约束就会量成一整屏 ——
-                                    // 这就是「长按后卡片变得特别高」的根因。起手时记下的 dragH 直接锁死。
-                                    .then(
-                                        if (dragging && dragH > 0f)
-                                            Modifier.height(with(LocalDensity.current) { dragH.toDp() })
-                                        else Modifier
-                                    )
-                                    // 被拖那张的格子同时是「落点占位」：和桌面端 Sortable 的 .ghost 一个样 ——
-                                    // accent 9% 底 + 1.5dp 虚线框（42%），让空档看得见在哪儿，而不是一个纯黑洞。
-                                    .then(
-                                        if (dragging) Modifier.drawBehind {
-                                            val r = CornerRadius(13.dp.toPx())
-                                            drawRoundRect(Accent.copy(alpha = 0.09f), cornerRadius = r)
-                                            drawRoundRect(
-                                                color = Accent.copy(alpha = 0.42f),
-                                                cornerRadius = r,
-                                                style = Stroke(
-                                                    width = 1.5.dp.toPx(),
-                                                    pathEffect = PathEffect.dashPathEffect(
-                                                        floatArrayOf(6.dp.toPx(), 5.dp.toPx())
-                                                    )
-                                                )
-                                            )
-                                        } else Modifier
-                                    )
-                                    // 让位动画：和桌面端 Sortable 同一套参数（animation:560 +
-                                    // cubic-bezier(.25,.46,.45,.94)）。别人滑到新位置，而不是瞬移。
-                                    .animateItem(placementSpec = reorderSpec)
-                            ) {
-                                // 内容透掉，只留上面那层虚线占位；跟手的那份画在外层叠加层里
-                                Box(Modifier.alpha(if (dragging) 0f else 1f)) { renderRow(n) }
+                            val zoneNow = cardDragZone
+                            val zoneEnabled = zoneNow < 0 || noteZone(n) == zoneNow
+                            ReorderableItem(
+                                state = reorderState,
+                                key = n.itemId,
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = zoneEnabled,
+                                animateItemModifier = Modifier.animateItem(placementSpec = cardPlacementSpec)
+                            ) { isDragging ->
+                                val lift by animateFloatAsState(
+                                    targetValue = if (isDragging) 1f else 0f,
+                                    animationSpec = tween(120),
+                                    label = "cardDragLift"
+                                )
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .zIndex(if (isDragging) 2f else 0f)
+                                        // 整卡都是起手区：长按 500ms 后由库接管拖动。
+                                        // 附件管理态开着的那张卡让给附件格，避免两套手势抢长按。
+                                        .longPressDraggableHandle(
+                                            enabled = canReorderNow && !cardDragEnding &&
+                                                (attManageId == null || attManageId != curId),
+                                            onDragStarted = { beginCardDrag(n) },
+                                            onDragStopped = { finishCardDrag() }
+                                        )
+                                        .graphicsLayer {
+                                            val s = 1f + 0.015f * lift
+                                            scaleX = s
+                                            scaleY = s
+                                            shadowElevation = 20.dp.toPx() * lift
+                                            shape = RoundedCornerShape(13.dp)
+                                            clip = false
+                                        }
+                                        .then(
+                                            // 只有附件管理态才需要卡片矩形；平时滚动不注册回调。
+                                            if (attManageId != null) Modifier.onGloballyPositioned {
+                                                val r = it.boundsInWindow()
+                                                val old = noteBounds[n.itemId]
+                                                if (old != r) noteBounds[n.itemId] = r
+                                            } else Modifier
+                                        )
+                                ) {
+                                    renderRow(n, isDragging)
+                                }
                             }
                         }
                         if (!sorting && filtered.size > limit) {
@@ -2866,120 +2703,6 @@ private fun HomePane(
         }
 
             } // DragAndDropContainer
-            // 跟着手指走的那一份：画在列表之上，不受 LazyColumn 视口裁切。
-            // 位置只由「手指在哪」决定（手指 y - 起手时手指在卡内的偏移），不读列表布局，
-            // 所以列表贴边滚动、输入框收起、别人重排都不会让它漂。整卡实底 + 阴影，
-            // 跨在两张卡中间就是一张浮起来的卡，不存在「压出半条边」。
-            val floatNote = dragKey?.let { k -> dragList.firstOrNull { it.itemId == k } }
-            val floatLift by animateFloatAsState(
-                // 落位（settling）时把「浮起」收回去：缩放和阴影归零，滑到格子上正好和真卡对齐，
-                // 交接那一下不会看到突然变小/阴影消失。
-                targetValue = if (floatNote != null && !settling) 1f else 0f,
-                animationSpec = tween(durationMillis = 140),
-                label = "floatLift"
-            )
-            if (floatNote != null) {
-                // 桌面 .sortable-fallback.out-zone 的过渡：opacity .18s
-                val outFade by animateFloatAsState(
-                    targetValue = if (outZone) 0.42f else 1f,
-                    animationSpec = tween(durationMillis = 180),
-                    label = "outZoneFade"
-                )
-                Box(
-                    Modifier
-                        // 手指位置在 layout 阶段读：拖动时只重排浮卡，不重组整张卡片内容
-                        .offset {
-                            val top = clampFloatTop(if (settling) dropY.value else fingerY - grabOff)
-                            androidx.compose.ui.unit.IntOffset(0, top.roundToInt())
-                        }
-                        .fillMaxWidth()
-                        .zIndex(2f)
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .graphicsLayer {
-                                val s = 1f + 0.015f * floatLift
-                                scaleX = s
-                                scaleY = s
-                                shadowElevation = 22.dp.toPx() * floatLift
-                                shape = RoundedCornerShape(13.dp)
-                                clip = false
-                                alpha = outFade
-                            }
-                            // 卡片底色只有 11% 白，底下那张卡的正文会透上来；压一层等效实底 #111
-                            .background(Color(0xFF111111), RoundedCornerShape(13.dp))
-                    ) {
-                        renderRow(floatNote)
-                    }
-                    // 跨区：外圈 1.5dp 红细线（桌面 box-shadow 0 0 0 1.5px rgb(214,96,96) .9）
-                    // + 正中一颗「放不了这里」红胶囊（rgba(198,74,74,.94)、12sp、圆角 9、内距 5×13）。
-                    // 圈和字都放在变淡那层之外，否则会跟着掉到 42% 看不清。
-                    if (outZone) {
-                        Box(
-                            Modifier
-                                .matchParentSize()
-                                .border(1.5.dp, Color(0xE6D66060), RoundedCornerShape(13.dp))
-                        )
-                        Box(
-                            Modifier
-                                .align(Alignment.Center)
-                                .shadow(6.dp, RoundedCornerShape(9.dp))
-                                .background(Color(0xF0C64A4A), RoundedCornerShape(9.dp))
-                                .padding(horizontal = 13.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                "放不了这里",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                letterSpacing = 0.5.sp
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 边缘红提示（对应桌面端 limit-top / limit-bottom + .edge-glow）：
-            // 已到头还继续往外推时，贴列表上/下沿画一条 96dp 高的暖红渐变 + 2dp 亮线，
-            // 明暗 1↔0.6 呼吸（桌面 edgePulse 1.6s），提示「这个方向没有更多了」。
-            if (edgeHint != 0) {
-                val pulse by rememberInfiniteTransition(label = "edgeHint").animateFloat(
-                    initialValue = 1f,
-                    targetValue = 0.6f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(800, easing = FastOutSlowInEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "edgeHintAlpha"
-                )
-                val atTop = edgeHint > 0
-                val stops = listOf(0.46f, 0.28f, 0.13f, 0.045f, 0f).map { EdgeWarn.copy(alpha = it) }
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(96.dp)
-                        .align(if (atTop) Alignment.TopCenter else Alignment.BottomCenter)
-                        .zIndex(3f)
-                        .alpha(pulse)
-                ) {
-                    Box(
-                        Modifier
-                            .matchParentSize()
-                            .background(
-                                Brush.verticalGradient(if (atTop) stops else stops.reversed())
-                            )
-                    )
-                    // 顶到的那条边压一根 2dp 实线，比纯渐变「有棱」
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(2.dp)
-                            .align(if (atTop) Alignment.TopCenter else Alignment.BottomCenter)
-                            .background(EdgeWarn.copy(alpha = 0.95f))
-                    )
-                }
-            }
-
             // 桌面端那两颗玻璃圆钮：回到顶部 / 跳到已完成（滚动后出现）
             // 手机上放大到 56dp、右边距 44dp、两颗之间 12dp：更靠中间、更靠上，也不再贴屏幕角。
             // 出现/消失都走渐变 + 轻微缩放：直接 if 开关会「啪」地冒出来或消失。
@@ -3237,17 +2960,21 @@ private fun LabelStrip(
                             )
                         }
                     }
+                    if (hasNone) {
+                        item(key = "__none__") {
+                            FilterChip(
+                                label = "未设",
+                                count = notes.count { it.color.isBlank() },
+                                dot = null,
+                                on = colorFilter == "__none__",
+                                accent = Accent,
+                                onClick = {
+                                    onPick(if (colorFilter == "__none__") null else "__none__")
+                                }
+                            )
+                        }
+                    }
                 }
-            }
-            if (hasNone) {
-                FilterChip(
-                    label = "未设",
-                    count = notes.count { it.color.isBlank() },
-                    dot = null,
-                    on = colorFilter == "__none__",
-                    accent = Accent,
-                    onClick = { onPick(if (colorFilter == "__none__") null else "__none__") }
-                )
             }
         }
     }
@@ -4882,12 +4609,16 @@ private fun NoteRow(
     attFlipFrom: Map<String, Offset> = emptyMap(),
     dragMode: Boolean = false,
     dragActive: Boolean = false,
+    priorityName: (String) -> String = { "" },
     /** 分享/新建后的落点提示：卡片刻度闪一下 */
     flash: Boolean = false,
     onSort: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val done = note.status == 1
+    val tagHex = note.color.trim()
+    val tagName = if (tagHex.isNotBlank()) priorityName(tagHex).trim() else ""
+    val tagColor = if (tagName.isNotBlank()) colorOf(tagHex) ?: Color(0xFF8FA3AE) else Color.Transparent
     LaunchedEffect(note.itemId, note.updated, note.atts) {
         Diag.mark("卡片 ${note.itemId.take(8)} updated=${note.updated} atts=${note.atts.map { it.id.take(4) }}")
     }
@@ -4952,6 +4683,9 @@ private fun NoteRow(
         // pointerInput 里直接捕获 onDone 会一直记住切换前那份 Note(status=0)，在已完成区再滑
         // 仍然执行「标记完成」，写回 status=1，看起来就是切不动。这里始终读最新回调。
         val onDoneNow by rememberUpdatedState(onDone)
+        // 长按拖动开始后，同一张卡上的左右滑必须立刻让位：
+        // 它比长按手势更深，横向分量一大就会 consume，把拖动取消（「拖着拖着松开」）。
+        val dragActiveNow by rememberUpdatedState(dragActive)
         var leaving by remember(note.itemId) { mutableStateOf(false) }
         var leaveDir by remember(note.itemId) { mutableIntStateOf(0) }
         val leaveX by animateFloatAsState(
@@ -4966,12 +4700,13 @@ private fun NoteRow(
             label = "leaveA"
         )
 
-        Box(
-            Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(13.dp))
-                .onSizeChanged { rowW = it.width }
-                .pointerInput(note.itemId, batchMode, dragMode, SwipeToDone) {
+        Box(Modifier.weight(1f)) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(13.dp))
+                    .onSizeChanged { rowW = it.width }
+                    .pointerInput(note.itemId, batchMode, dragMode, SwipeToDone) {
                     if (batchMode || dragMode || !SwipeToDone) return@pointerInput
                     // 不再用 detectHorizontalDragGestures：它只看横向分量，手指明明是往上滚列表，
                     // 只要带一点横向抖动也会被它抢走。这里先同时累计横向/纵向位移，方向定了再决定：
@@ -4983,8 +4718,11 @@ private fun NoteRow(
                         var totalX = 0f
                         var totalY = 0f
                         var started = false
-                        gestureStartMs = System.currentTimeMillis()
+                        val downAt = System.currentTimeMillis()
+                        gestureStartMs = downAt
                         while (true) {
+                            // 已经在拖动这张卡：这一手的归属是拖动，不是左右滑
+                            if (dragActiveNow) break
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             val dx = change.positionChange().x
@@ -4996,7 +4734,10 @@ private fun NoteRow(
                                 val ay = kotlin.math.abs(totalY)
                                 // 先判纵向：往上/往下滚的意图一旦明确，就绝不抢成横滑。
                                 if (ay > slop && ay > ax * 1.35f) break
-                                if (ax > slop * 1.5f && ax > ay * 1.5f) {
+                                // 按住超过 350ms 还没横滑，说明是在等长按拖动，不能再被横滑抢走。
+                                if (ax > slop * 1.5f && ax > ay * 1.5f &&
+                                    System.currentTimeMillis() - downAt < 350L
+                                ) {
                                     started = true
                                     swiping = true
                                     // totalX 已包含当前这一小段 dx，先减掉，下面统一再加一次
@@ -5796,6 +5537,38 @@ private fun NoteRow(
                     }
                 }
             }
+            }
+        }
+            if (tagName.isNotBlank()) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = 15.dp, y = (-6).dp)
+                        .graphicsLayer {
+                            translationX = translateX + leaveX
+                            alpha = leaveAlpha * if (done) 0.5f else 1f
+                        }
+                        .zIndex(3f)
+                        .heightIn(min = 15.dp)
+                        .widthIn(max = 130.dp)
+                        .shadow(2.dp, RoundedCornerShape(4.dp))
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(tagColor)
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        tagName,
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.2.sp,
+                        color = Color(0xFF181410),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

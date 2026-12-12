@@ -2,9 +2,12 @@ package com.weiai.suiji
 
 import android.text.Html
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.charset.Charset
 
 /**
  * 链接解析：和桌面端 LinkResolver 对齐的轻量版。
@@ -20,6 +23,15 @@ object LinkPreview {
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    private const val UA_MOBILE =
+        "Mozilla/5.0 (Linux; Android 13; 2211133C Build/TKQ1.221114.001; wv) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 " +
+            "Mobile Safari/537.36 MicroMessenger/8.0.49.2600(0x28003133) WeChat/arm64 Weixin NetType/WIFI Language/zh_CN"
+    private const val UA_IPHONE =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 " +
+            "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+    private const val MAX_HTML_BYTES = 1024 * 1024
+    private const val MAX_WECHAT_BYTES = 512 * 1024
 
     private val urlRx = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
 
@@ -30,6 +42,7 @@ object LinkPreview {
             h == "b23.tv" || h.endsWith("bilibili.com") ||
             h == "v.douyin.com" || h.endsWith("douyin.com") || h.endsWith("iesdouyin.com") ||
             h.endsWith("weibo.com") || h.endsWith("weibo.cn") ||
+            h == "mp.weixin.qq.com" || h == "t.cn" ||
             h.endsWith("youtube.com") || h == "youtu.be"
     }.getOrDefault(false)
 
@@ -79,6 +92,7 @@ object LinkPreview {
                 host == "b23.tv" || host.endsWith("bilibili.com") -> resolveBilibili(url)
                 host.endsWith("youtube.com") || host == "youtu.be" -> resolveYouTube(url)
                 host.endsWith("weibo.com") || host.endsWith("weibo.cn") -> resolveWeibo(url)
+                host == "mp.weixin.qq.com" -> resolveWechat(url)
                 else -> Resolved(title = fetchGenericTitle(url))
             }
         }.getOrDefault(Resolved())
@@ -137,34 +151,132 @@ object LinkPreview {
     }
 
     private fun resolveWeibo(url: String): Resolved {
-        val id = Regex("""/(\d{10,})""").find(url)?.groupValues?.get(1) ?: return Resolved()
-        val json = httpGet("https://m.weibo.cn/statuses/show?id=$id", 5000) ?: return Resolved()
-        val o = JSONObject(json)
-        val data = o.optJSONObject("data") ?: return Resolved()
+        val id = weiboStatusId(url) ?: return Resolved(title = fetchGenericTitle(url))
+        val json = httpGet(
+            "https://m.weibo.cn/statuses/show?id=$id",
+            5000,
+            headers = mapOf(
+                "User-Agent" to UA_IPHONE,
+                "Accept" to "application/json, text/plain, */*",
+                "Referer" to "https://m.weibo.cn/",
+                "X-Requested-With" to "XMLHttpRequest",
+                "MWeibo-Pwa" to "1"
+            )
+        ) ?: return Resolved(title = fetchGenericTitle(url))
+        val o = runCatching { JSONObject(json) }.getOrNull()
+        if (o == null || o.optInt("ok", 0) != 1) return Resolved(title = fetchGenericTitle(url))
+        val data = o.optJSONObject("data") ?: return Resolved(title = fetchGenericTitle(url))
         val text = oneLine(htmlToText(data.optString("text")))
         val user = data.optJSONObject("user")?.optString("screen_name").orEmpty()
+        if (text.isBlank()) return Resolved(author = prefixAt(user))
         return Resolved(
             title = if (text.length > 110) text.take(110) + "…" else text,
             author = prefixAt(user)
         )
     }
 
-    private fun fetchGenericTitle(url: String): String {
-        val html = httpGet(url, 4500) ?: return ""
-        val patterns = listOf(
-            Regex("""<meta[^>]+(?:property|name)\s*=\s*["']og:title["'][^>]+content\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
-            Regex("""<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["']og:title["']""", RegexOption.IGNORE_CASE),
-            Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        )
-        for (p in patterns) {
-            val m = p.find(html) ?: continue
-            val t = cleanTitle(htmlToText(m.groupValues[1]))
-            if (t.isNotBlank()) return if (t.length > 140) t.take(140) + "…" else t
+    /** 微博 URL 里有两段长数字：用户 ID 和正文 ID。只认最后一段数字，别拿用户 ID 查正文。 */
+    private fun weiboStatusId(url: String): String? {
+        val segs = runCatching { android.net.Uri.parse(url).pathSegments }.getOrNull() ?: return null
+        for (i in segs.indices) {
+            val s = segs[i]
+            if ((s == "status" || s == "detail") && i + 1 < segs.size) {
+                val id = segs[i + 1].trim()
+                if (id.matches(Regex("[0-9A-Za-z]+"))) return id
+            }
         }
-        return ""
+        val last = segs.lastOrNull()?.trim().orEmpty()
+        if (segs.size >= 2 && last.length >= 10 && last.all(Char::isDigit)) return last
+        return null
     }
 
-    private fun httpGet(url: String, timeoutMs: Int): String? {
+    /** 微信公众号：页面约 4MB，但标题在开头 20KB 左右，只读前 512KB 就够。 */
+    private fun resolveWechat(url: String): Resolved {
+        val html = httpGet(
+            url,
+            7000,
+            headers = mapOf(
+                "User-Agent" to UA_MOBILE,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Referer" to "https://mp.weixin.qq.com/"
+            ),
+            maxBytes = MAX_WECHAT_BYTES
+        ) ?: return Resolved()
+        if (looksBlocked(html)) return Resolved()
+        val title = firstNonBlank(
+            metaContent(html, "og:title"),
+            metaContent(html, "twitter:title"),
+            jsVar(html, "msg_title"),
+            htmlTitle(html)
+        )
+        val author = firstNonBlank(
+            metaContent(html, "author"),
+            attrValue(html, "data-nickname"),
+            jsVar(html, "nickname")
+        )
+        if (title.isBlank()) return Resolved(title = fetchGenericTitle(url))
+        return Resolved(
+            title = truncate(cleanTitle(title), 140),
+            author = cleanTitle(author)
+        )
+    }
+
+    private fun fetchGenericTitle(url: String): String {
+        val html = httpGet(url, 4500) ?: return ""
+        val title = firstNonBlank(
+            metaContent(html, "og:title"),
+            metaContent(html, "twitter:title"),
+            htmlTitle(html),
+            metaContent(html, "og:description")
+        )
+        return truncate(cleanTitle(title), 140)
+    }
+
+    private fun metaContent(html: String, key: String): String {
+        val k = Regex.escape(key)
+        val a = Regex(
+            """<meta[^>]+(?:property|name)\s*=\s*["']$k["'][^>]+content\s*=\s*["']([^"']*)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.get(1)
+        if (!a.isNullOrBlank()) return a
+        return Regex(
+            """<meta[^>]+content\s*=\s*["']([^"']*)["'][^>]+(?:property|name)\s*=\s*["']$k["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.get(1).orEmpty()
+    }
+
+    private fun jsVar(html: String, name: String): String =
+        Regex(
+            """(?:var\s+|window\.)?${Regex.escape(name)}\s*=\s*['"]([^'"]*)['"]""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.get(1).orEmpty()
+
+    private fun attrValue(html: String, name: String): String =
+        Regex(
+            """\b${Regex.escape(name)}\s*=\s*["']([^"']*)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.get(1).orEmpty()
+
+    private fun htmlTitle(html: String): String =
+        Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.get(1).orEmpty()
+
+    private fun firstNonBlank(vararg values: String): String = values.firstOrNull { it.isNotBlank() } ?: ""
+
+    private fun truncate(s: String, max: Int): String =
+        if (s.length > max) s.take(max) + "…" else s
+
+    private fun looksBlocked(html: String): Boolean =
+        listOf("环境异常", "访问过于频繁", "请输入验证码").any {
+            html.contains(it, ignoreCase = true)
+        }
+
+    private fun httpGet(
+        url: String,
+        timeoutMs: Int,
+        headers: Map<String, String> = emptyMap(),
+        maxBytes: Int = MAX_HTML_BYTES
+    ): String? {
         var conn: HttpURLConnection? = null
         return runCatching {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -173,12 +285,42 @@ object LinkPreview {
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", UA)
+                setRequestProperty("Accept", "text/html,application/json;q=0.9,*/*;q=0.8")
                 setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             val code = conn!!.responseCode
             if (code !in 200..299) return null
-            conn!!.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val bytes = conn!!.inputStream.use { readAtMost(it, maxBytes) }
+            decodeBody(bytes, conn!!.contentType)
         }.getOrNull().also { runCatching { conn?.disconnect() } }
+    }
+
+    private fun readAtMost(input: InputStream, maxBytes: Int): ByteArray {
+        val limit = maxBytes.coerceAtLeast(4096)
+        val out = ByteArrayOutputStream(minOf(limit, 64 * 1024))
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (total < limit) {
+            val n = input.read(buf, 0, minOf(buf.size, limit - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    /** 页面声明的 charset 优先；微信文章实测 UTF-8 字段在开头，读前 512KB 即可。 */
+    private fun decodeBody(bytes: ByteArray, contentType: String?): String {
+        val head = bytes.copyOfRange(0, minOf(bytes.size, 2048)).toString(Charsets.ISO_8859_1)
+        val charsetName =
+            Regex("""charset\s*=\s*["']?([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE)
+                .find(contentType.orEmpty())?.groupValues?.get(1)
+                ?: Regex("""<meta[^>]+charset\s*=\s*["']?([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE)
+                    .find(head)?.groupValues?.get(1)
+        val charset = runCatching { Charset.forName(charsetName ?: "UTF-8") }
+            .getOrDefault(Charsets.UTF_8)
+        return bytes.toString(charset)
     }
 
     private fun htmlToText(s: String): String =

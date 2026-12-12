@@ -12,8 +12,8 @@ android {
         applicationId = "com.weiai.suiji"
         minSdk = 26
         targetSdk = 36
-        versionCode = 142
-        versionName = "0.9.118"
+        versionCode = 156
+        versionName = "0.9.132"
     }
 
     buildFeatures {
@@ -60,6 +60,8 @@ dependencies {
     // 拖拽排序标准库（Apache-2.0）：LazyGrid + animateItem，长按拖动/自动滚动由库处理
     // 跨列表拖拽：DragAndDropContainer + draggable/dropTarget/reorderableItem
     implementation(files("libs/compose-dnd-android-1.0.0-alpha01.aar"))
+    // 卡片长按排序：专门处理 LazyColumn 拖动、让位和贴边自动滚（Apache-2.0）
+    implementation(files("libs/reorderable-android-3.1.0.aar"))
 }
 
 

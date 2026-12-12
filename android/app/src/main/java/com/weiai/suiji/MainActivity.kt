@@ -223,6 +223,8 @@ class MainActivity : ComponentActivity() {
     private var lastNetRetryAt = 0L
     /** 设置里的「剪贴板链接提醒」开关，默认开。 */
     private var clipboardLinkPrompt by mutableStateOf(true)
+    /** 剪贴板链接正在后台建卡：挡住后台刷新，别把本地临时卡按服务器 id 剪掉。 */
+    private var pendingLinkCreateId: String? = null
 
     /** 分享进来的纯文字：塞进输入框让用户先看一眼再保存。 */
     private var composerPrefill by mutableStateOf("")
@@ -709,10 +711,39 @@ class MainActivity : ComponentActivity() {
         clipboardLinkToken++
     }
 
-    /** 底部提示条点「存成待办」：直接建一条链接卡片，不打开编辑页。 */
+    /** 底部提示条点「存成待办」：先本地乐观插卡，再后台建云端；解析只补标题，不挡卡片。 */
     private fun createLinkFromClipboard(url: String) {
         clipboardLink = null
         val clean = LinkPreview.cleanUrl(url)
+        val now = System.currentTimeMillis()
+        val localId = "local-$now"
+        val local = Note(
+            id = localId,
+            itemId = localId,
+            name = "",
+            text = "",
+            display = "",
+            status = 0,
+            pinned = false,
+            created = now,
+            updated = now,
+            sort = now,
+            color = "",
+            eTag = "",
+            rawJson = "",
+            link = LinkInfo(url = clean)
+        )
+        // 乐观更新：卡片先出现在待办区，并主动滚到可见位置。
+        // 云端 createLink 的 1~4 秒网络往返只影响「换真身」，不影响用户先看到卡。
+        pendingLinkCreateId = localId
+        // 正在跑的后台刷新会按服务器 id 剪掉本地临时卡，先掐掉；
+        // 等真身回来，下一次正常刷新再和云端收敛。
+        loadJob?.cancel()
+        loadJob = null
+        refreshing = false
+        notes = (notes + local).sortedWith(noteOrder)
+        newNoteSignal = localId to System.nanoTime()
+
         scope.launch {
             try {
                 // 冷启动时可能缓存列表已经铺好、但 graph/folderId 还没建；这里补上，
@@ -731,16 +762,20 @@ class MainActivity : ComponentActivity() {
                 val saved = withContext(Dispatchers.IO) {
                     NotesRepo.createLink(g, fid, "", LinkInfo(url = clean), noteCache())
                 }
-                notes = (notes.filterNot { it.itemId == saved.itemId } + saved).sortedWith(noteOrder)
+                notes = (notes.filterNot { it.itemId == localId || it.itemId == saved.itemId } + saved)
+                    .sortedWith(noteOrder)
                 trashOpen = false
                 viewer = null
                 showUndo("已存进待办") { trash(saved) }
                 resolveLinkAsync(saved)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                notes = notes.filterNot { it.itemId == localId }
                 composerPrefill = url
                 composerPrefillToken = System.nanoTime()
                 showTip("这条链接没存上，已放进输入框")
+            } finally {
+                if (pendingLinkCreateId == localId) pendingLinkCreateId = null
             }
         }
     }
@@ -806,6 +841,7 @@ class MainActivity : ComponentActivity() {
      * 否则下拉、顶部按钮、onResume 三路并发，谁后到谁覆盖。
      */
     private fun refresh(clearBanner: Boolean = true, feedback: Boolean = false, silent: Boolean = false) {
+        if (pendingLinkCreateId != null) return
         if (loadJob?.isActive == true) {
             // 上一次还没回来：下拉手势已经收了，静默复用这一轮，不再补 toast。
             return
@@ -879,6 +915,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun autoRefresh() {
         if (phase != Phase.READY) return
+        if (pendingLinkCreateId != null) return
         if (loadJob?.isActive == true) return
         if (editor != null || settingsOpen || trashOpen || viewer != null || batchMode || sortMode) return
         if (uploading || busy) return
@@ -1002,6 +1039,7 @@ class MainActivity : ComponentActivity() {
         }
         notes = applyLocalEdits(result.notes.filter { it.status < 2 })
         trashNotes = result.notes.filter { it.status >= 2 }.sortedWith(trashOrder)
+        backfillLinkTitles()
         // 记下这次服务器真实返回的 id 集合：下次冷启动只铺这些缓存，
         // 服务器上已经删掉、但缓存文件还在的旧笔记不会再闪出来。
         getSharedPreferences("suiji_ids", MODE_PRIVATE).edit()
@@ -1216,6 +1254,23 @@ class MainActivity : ComponentActivity() {
                 if (editor == null) refreshAfterEditor()
             }
         }
+    }
+
+    /**
+     * 旧链接卡补标题：只补 title 为空的链接，每次刷新最多 3 条。
+     * 0.9.130 以前已建好但没解析成功的微信/微博卡，升级后会在这里自动补上。
+     */
+    private val linkResolveAttempted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun backfillLinkTitles() {
+        notes.asSequence()
+            .filter { n ->
+                n.link != null && n.link.title.isBlank() && !n.itemId.startsWith("local-")
+            }
+            .take(3)
+            .forEach { n ->
+                if (linkResolveAttempted.add(n.itemId)) resolveLinkAsync(n)
+            }
     }
 
     /** 后台补标题/作者；只回填 link，不碰正文。失败就保留 URL 兜底。 */
@@ -2016,7 +2071,14 @@ class MainActivity : ComponentActivity() {
                     chunk.map { (itemId, v) ->
                         async(Dispatchers.IO) {
                             val n = notes.firstOrNull { it.itemId == itemId } ?: return@async false
-                            runCatching { NotesRepo.setSort(g, n, v, noteCache()) }.isSuccess
+                            if (runCatching { NotesRepo.setSort(g, n, v, noteCache()) }.isSuccess) {
+                                true
+                            } else {
+                                // 一次网络抖动/412 不该让整次排序报「1 条失败」：等半秒再来一次
+                                delay(500)
+                                val n2 = notes.firstOrNull { it.itemId == itemId } ?: return@async false
+                                runCatching { NotesRepo.setSort(g, n2, v, noteCache()) }.isSuccess
+                            }
                         }
                     }.awaitAll().forEach { if (it) ok++ else fail++ }
                 }
@@ -2478,17 +2540,24 @@ class MainActivity : ComponentActivity() {
         val cur = notes.firstOrNull { it.itemId == n.itemId } ?: n
         val at = cur.atts.indexOfFirst { attKey(it) == attKey(a) }
         val optimistic = at >= 0
+        var optimisticNote: Note? = null
         if (optimistic) {
             val kept = cur.atts.filterIndexed { i, _ -> i != at }
             if (kept.isEmpty() && cur.text.isBlank()) {
                 // 只剩附件、删完就空了：整张卡先收掉，等回包再进回收站
                 notes = notes.filterNot { it.itemId == cur.itemId }
             } else {
-                applyNote(cur.copy(
+                optimisticNote = cur.copy(
                     atts = kept,
                     attSummary = NotesRepo.summaryOf(kept),
                     imageAtt = kept.firstOrNull { it.isImage }?.name
-                ))
+                )
+                // 删除是本地先落地、网络后回包的两步动作。回包前若正好有一次刷新
+                // （回前台、下拉、网络恢复），云端旧版本会把这一格重新铺出来，
+                // 用户看到的就是「删掉 → 又出现 → 再消失」。和置顶/完成一样，
+                // 用本地改动压住这段时间内的刷新结果。
+                markLocalEdit(optimisticNote, 60_000L)
+                applyNote(optimisticNote)
             }
         }
 
@@ -2505,6 +2574,7 @@ class MainActivity : ComponentActivity() {
                         // 空壳不留：跟着进回收站，附件和宿主一起能恢复
                         trash(saved)
                     } else {
+                        markLocalEdit(saved, 15_000L)
                         showTip("已把附件 ${a.name} 放进回收站")
                     }
                 } catch (t: Throwable) {
@@ -2513,15 +2583,23 @@ class MainActivity : ComponentActivity() {
                     if (optimistic) {
                         val now = notes.firstOrNull { it.itemId == cur.itemId }
                         if (now == null) {
-                            notes = (notes + cur).sortedWith(noteOrder)
+                            markLocalEdit(cur, 15_000L)
+                            notes = (notes.filterNot { it.itemId == cur.itemId } + cur).sortedWith(noteOrder)
                         } else if (now.atts.none { attKey(it) == attKey(a) }) {
                             val list = now.atts.toMutableList()
                             list.add(at.coerceIn(0, list.size), a)
-                            applyNote(now.copy(
+                            val restored = now.copy(
                                 atts = list,
                                 attSummary = NotesRepo.summaryOf(list),
                                 imageAtt = list.firstOrNull { it.isImage }?.name
-                            ))
+                            )
+                            // 乐观改动还挂在 localEdits 里；失败后必须用“带附件”的版本覆盖它，
+                            // 否则下一次刷新仍会按删除后的状态把附件压掉。
+                            markLocalEdit(restored, 15_000L)
+                            applyNote(restored)
+                        } else {
+                            // 这期间已有别的路径把附件放回来了：只把本地保护也换成现状。
+                            markLocalEdit(now, 15_000L)
                         }
                     }
                     report(t)

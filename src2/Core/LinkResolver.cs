@@ -182,6 +182,12 @@ namespace TempNotes
                     r.Title = FetchXTweet(url, out author);
                     r.Author = author;
                 }
+                else if (host == "mp.weixin.qq.com")
+                {
+                    string author = "";
+                    r.Title = FetchWechat(url, out author);
+                    r.Author = author;
+                }
                 else if (host.EndsWith("weibo.com") || host.EndsWith("weibo.cn"))
                 {
                     string author = "";
@@ -334,6 +340,78 @@ namespace TempNotes
             if (string.IsNullOrEmpty(text)) return "";
             author = string.IsNullOrEmpty(user) ? "" : "@" + user.Trim();
             return text;
+        }
+
+        /// <summary>
+        /// 微信公众号文章。整页约 4MB，但标题/作者在页面开头几十 KB；
+        /// 只读前 512KB，避免被两 MB 上限直接丢掉整页。
+        /// </summary>
+        private static string FetchWechat(string url, out string author)
+        {
+            author = "";
+            string html = HttpGet(url, UA_MOBILE, 6000, 512 * 1024);
+            if (string.IsNullOrEmpty(html)) return "";
+            if (html.Contains("环境异常") || html.Contains("访问过于频繁") ||
+                html.Contains("请输入验证码"))
+                return "";
+
+            string title = MetaContent(html, "og:title");
+            if (string.IsNullOrEmpty(title)) title = MetaContent(html, "twitter:title");
+            if (string.IsNullOrEmpty(title)) title = JsVar(html, "msg_title");
+            if (string.IsNullOrEmpty(title))
+            {
+                Match tm = HeadTitleRx.Match(html);
+                if (tm.Success) title = tm.Groups[1].Value;
+            }
+
+            author = MetaContent(html, "author");
+            if (string.IsNullOrEmpty(author)) author = AttrValue(html, "data-nickname");
+            if (string.IsNullOrEmpty(author)) author = JsVar(html, "nickname");
+
+            if (string.IsNullOrEmpty(title)) return FetchGenericTitle(url);
+            title = CleanTitle(title);
+            if (title.Length > 140) title = title.Substring(0, 140) + "…";
+            author = CleanTitle(author);
+            return title;
+        }
+
+        private static string MetaContent(string html, string key)
+        {
+            if (string.IsNullOrEmpty(html) || string.IsNullOrEmpty(key)) return "";
+            string k = Regex.Escape(key);
+            Match m = Regex.Match(
+                html,
+                "<meta[^>]+(?:property|name)\\s*=\\s*[\"']" + k +
+                "[\"'][^>]+content\\s*=\\s*[\"']([^\"']*)[\"']",
+                RegexOptions.IgnoreCase);
+            if (!m.Success)
+                m = Regex.Match(
+                    html,
+                    "<meta[^>]+content\\s*=\\s*[\"']([^\"']*)[\"'][^>]+(?:property|name)\\s*=\\s*[\"']" +
+                    k + "[\"']",
+                    RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
+        private static string JsVar(string html, string name)
+        {
+            if (string.IsNullOrEmpty(html) || string.IsNullOrEmpty(name)) return "";
+            Match m = Regex.Match(
+                html,
+                "(?:var\\s+|window\\.)?" + Regex.Escape(name) +
+                "\\s*=\\s*['\"]([^'\"]*)['\"]",
+                RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
+        private static string AttrValue(string html, string name)
+        {
+            if (string.IsNullOrEmpty(html) || string.IsNullOrEmpty(name)) return "";
+            Match m = Regex.Match(
+                html,
+                "\\b" + Regex.Escape(name) + "\\s*=\\s*[\"']([^\"']*)[\"']",
+                RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value : "";
         }
 
         private static string FetchYouTubeOembed(string url, out string author)
@@ -548,9 +626,10 @@ namespace TempNotes
             return true;
         }
 
-        private static string HttpGet(string url, string ua, int timeoutMs)
+        private static string HttpGet(string url, string ua, int timeoutMs, int maxBytes = MaxFetchBytes)
         {
             if (!IsFetchableUrl(url)) return "";
+            if (maxBytes <= 0) maxBytes = MaxFetchBytes;
 
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = string.IsNullOrEmpty(ua) ? UA_DESKTOP : ua;
@@ -568,7 +647,6 @@ namespace TempNotes
                            || ct.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) >= 0
                            || ct.IndexOf("text/plain", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (!okType) return "";
-                if (resp.ContentLength > MaxFetchBytes) return "";
 
                 using (var stream = resp.GetResponseStream())
                 using (var ms = new MemoryStream())
@@ -577,9 +655,12 @@ namespace TempNotes
                     int total = 0, n;
                     while ((n = stream.Read(buf, 0, buf.Length)) > 0)
                     {
-                        total += n;
-                        if (total > MaxFetchBytes) return "";
-                        ms.Write(buf, 0, n);
+                        int room = maxBytes - total;
+                        if (room <= 0) break;
+                        int take = Math.Min(n, room);
+                        ms.Write(buf, 0, take);
+                        total += take;
+                        if (total >= maxBytes) break;
                     }
                     return Encoding.UTF8.GetString(ms.ToArray());
                 }
