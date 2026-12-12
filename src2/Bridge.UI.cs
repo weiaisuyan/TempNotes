@@ -24,6 +24,16 @@ namespace TempNotes2
         /// </summary>
         private bool HandleUiCommand(string cmd, string[] p, string raw)
         {
+            if (cmd == "paste")
+            {
+                // paste —— 输入框右键菜单的「粘贴」。
+                // 页面读不到剪贴板的 HTML（拿不到链接标题），也读不到系统剪贴板，
+                // 所以由这里读完整格式（CF_UNICODETEXT + CF_HTML）再回传页面，
+                // 页面据此走和 Ctrl+V 完全同一套判定（裸链接转 Markdown）。
+                PushClipboardToComposer();
+                return true;
+            }
+
             if (cmd == "draggrip")
             {
                 int g0 = 0, h0 = 80, lt0 = 0, lb0 = 660;

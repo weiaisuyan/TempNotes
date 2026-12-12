@@ -26,6 +26,8 @@ namespace TempNotes2
         {
             if (cmd == "ready")
             {
+                    // v2852：上次「批量清理」如果写到一半被杀，这里先补完，再推数据
+                    ResumeCleanIfNeeded();
                     PushAll();
                     // 启动时把上次没提交的草稿（文字 + 占位附件）还给页面
                     PushDraft(true);

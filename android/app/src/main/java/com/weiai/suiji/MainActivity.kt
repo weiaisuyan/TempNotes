@@ -40,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -49,6 +50,17 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var oauth: OAuthManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** 批量清理的持久队列（v2852）：先落盘再改界面，杀进程后可续跑。 */
+    private val cleanQueue by lazy { CleanQueue(this) }
+    private var cleanJob: Job? = null
+    /** 撤销时挡掉后台：进了这个集合的 id 不再写云端、也不回填回收站。 */
+    private val cleanCancelled = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** 已经确认写进云端的 id：撤销只需要把这些改回去。 */
+    private val cleanWritten = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** 队列里的条目在列表里被藏起来之前的原样：后台续跑要拿它当写入底稿。 */
+    private val cleanPendingNotes = HashMap<String, Note>()
+    private var cleanResumeNotified = false
 
     private var phase by mutableStateOf(Phase.BOOT)
     private var email by mutableStateOf("")
@@ -619,6 +631,10 @@ class MainActivity : ComponentActivity() {
             maybeCheckClipboard()
         }
         maybeAutoRefresh()
+        // 清理队列只要还非空就继续补（断网时这里失败也无所谓，队列还在）
+        if (phase == Phase.READY && lastSyncAt > 0L) {
+            graph?.let { if (cleanQueue.ids().isNotEmpty()) kickCleanWorker(it) }
+        }
         maybeApplyShare()
     }
 
@@ -819,8 +835,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        cached.filter { it.status < 2 }.takeIf { it.isNotEmpty() }?.let { notes = it }
-        trashNotes = cached.filter { it.status >= 2 }.sortedWith(trashOrder)
+        cached.filter { it.status < 2 }.takeIf { it.isNotEmpty() }?.let { notes = hidePendingClean(it) }
+        trashNotes = withPendingTrash(cached.filter { it.status >= 2 }.sortedWith(trashOrder))
         phase = Phase.READY
         refresh(clearBanner = false)
         // 残片清理不挡首屏；0 字节的 .part 没有续传价值，有内容的保留
@@ -1031,14 +1047,14 @@ class MainActivity : ComponentActivity() {
         val result = NotesRepo.load(g, fid, noteCache(), notes + trashNotes) { partial, loaded, total ->
             if (live) {
                 // 首屏/收件箱首次加载才边到边显示
-                notes = applyLocalEdits(partial.filter { it.status < 2 })
-                trashNotes = partial.filter { it.status >= 2 }.sortedWith(trashOrder)
+                notes = hidePendingClean(applyLocalEdits(partial.filter { it.status < 2 }))
+                trashNotes = withPendingTrash(partial.filter { it.status >= 2 }.sortedWith(trashOrder))
                 syncLoaded = loaded
                 syncTotal = total
             }
         }
-        notes = applyLocalEdits(result.notes.filter { it.status < 2 })
-        trashNotes = result.notes.filter { it.status >= 2 }.sortedWith(trashOrder)
+        notes = hidePendingClean(applyLocalEdits(result.notes.filter { it.status < 2 }))
+        trashNotes = withPendingTrash(result.notes.filter { it.status >= 2 }.sortedWith(trashOrder))
         backfillLinkTitles()
         // 记下这次服务器真实返回的 id 集合：下次冷启动只铺这些缓存，
         // 服务器上已经删掉、但缓存文件还在的旧笔记不会再闪出来。
@@ -1068,6 +1084,16 @@ class MainActivity : ComponentActivity() {
                 email = label
                 withContext(Dispatchers.IO) { oauth.saveEmail(label) }
             }
+        }
+
+        // 上次「清理已完成」没走完：界面已经按队列藏好，这里接着清（幂等，成功的会自己出队）
+        val pendingClean = cleanQueue.ids().size
+        if (pendingClean > 0) {
+            if (!cleanResumeNotified) {
+                cleanResumeNotified = true
+                showTip("上次清理还没走完，正在补完 $pendingClean 条")
+            }
+            kickCleanWorker(g)
         }
     }
 
@@ -1950,44 +1976,188 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 批量「清理」：把「已完成」里的全部移进回收站。
-     * 跟桌面端 Bridge.BatchOp("clean") 完全一致 —— 不用先勾选，也不是物理删除，
-     * 回收站里还能一条条恢复。手机上是误触更高的触屏，所以多一层确认。
+     * 批量「清理」：把「已完成」里的全部移进回收站（v2852 乐观化）。
+     *
+     * 以前是串行一条一条 PUT、成功一条才从列表摘一条 —— 90 条要 20~40 秒，
+     * 看起来就是「一条一条清」，中途退出还会停在半路，而且没有任何记录。
+     * 现在：
+     *   ① 先把这批 id 落盘（CleanQueue，commit 同步写），落盘成功才动界面；
+     *   ② 界面立刻按「已清理」翻好（主列表移除、回收站先铺乐观条目）；
+     *   ③ 后台 6 路并发补写云端，成功一条删一条；
+     *   ④ 进程被杀：下次启动按队列把这几条先藏起来、再接着清（幂等）。
      */
     private fun cleanDone() {
         cleanConfirm = false
-        val g = graph ?: return
         val targets = notes.filter { it.status == 1 }
         if (targets.isEmpty()) {
             exitBatch()
             showTip("已完成里没有可清理的")
             return
         }
+        val g = graph
+        if (g == null) {
+            exitBatch()
+            showTip("还在连接，稍等一下再试")
+            return
+        }
+        val now = System.currentTimeMillis()
+        cleanCancelled.clear()
+        cleanWritten.clear()
+        // ① 先落盘再改界面：这一步返回后，进程随时被杀都不会「清了一半没记录」
+        cleanQueue.add(targets.map { it.itemId }, now)
+        targets.forEach { cleanPendingNotes[it.itemId] = it }
+        // ② 界面立刻翻好
+        val ids = targets.mapTo(HashSet()) { it.itemId }
+        notes = notes.filter { it.itemId !in ids }
+        trashNotes = (trashNotes + targets.map { it.copy(status = 2, pinned = false, updated = now) })
+            .sortedWith(trashOrder)
+        exitBatch()
+        // ③ 5 秒内可撤销；后台同时开始补写
+        showUndo("已清理 ${targets.size} 条") { undoClean(targets) }
+        kickCleanWorker(g, showResult = true)
+    }
+
+    /** 撤销清理：未写云的从队列撤掉，已写云的改回原状态。 */
+    private fun undoClean(targets: List<Note>) {
+        val g = graph ?: return
+        val ids = targets.mapTo(HashSet()) { it.itemId }
+        // 先从队列撤掉：后台还没写的那几条就不会再写了
+        cleanCancelled.addAll(ids)
+        ids.forEach { cleanQueue.remove(it) }
+        // 界面先还原，别等网络
+        notes = (notes + targets).sortedWith(noteOrder)
+        trashNotes = trashNotes.filter { it.itemId !in ids }
+        showTip("正在撤销…")
         scope.launch {
-            busy = true
+            // 等后台手头那几条收口，避免「撤销完又被写回回收站」
+            cleanJob?.join()
+            val toRestore = targets.filter { it.itemId in cleanWritten }
+            val fails = if (toRestore.isEmpty()) 0 else coroutineScope {
+                toRestore.map { t ->
+                    async(Dispatchers.IO) {
+                        runCatching {
+                            NotesRepo.restore(g, t, t.status, t.pinned, t.sort, noteCache())
+                        }.isFailure
+                    }
+                }.awaitAll().count { it }
+            }
+            cleanCancelled.removeAll(ids)
+            if (fails > 0) banner = "有 $fails 条撤销没写回云端，下拉刷新可重试"
+            else showTip(if (toRestore.isEmpty()) "已撤销" else "已撤销并写回云端")
+            refresh()
+        }
+    }
+
+    /** 后台执行清理队列：6 路并发；失败留在队列，下次启动/回前台接着来。 */
+    private fun kickCleanWorker(g: GraphClient, showResult: Boolean = false) {
+        if (cleanJob?.isActive == true) return
+        if (cleanQueue.all().isEmpty()) return
+        cleanJob = scope.launch {
             var ok = 0
-            var fail = 0
+            var fatal = false
             try {
-                for (n in targets) {
-                    try {
-                        val saved = withContext(Dispatchers.IO) {
-                            NotesRepo.moveToTrash(g, n, noteCache())
+                for (round in 0 until 40) {
+                    val batch = cleanQueue.all()
+                        .filter { it.id !in cleanCancelled }
+                        .take(6)
+                    if (batch.isEmpty()) break
+                    val jobs = ArrayList<Pair<CleanQueue.Item, Note>>(batch.size)
+                    batch.forEach { item ->
+                        val n = cleanPendingNotes[item.id] ?: notes.firstOrNull { it.itemId == item.id }
+                        if (n == null) {
+                            // 服务器已经不返回这条：要么早清掉了、要么在别处删了 —— 队列里不用再留
+                            cleanQueue.remove(item.id)
+                            cleanPendingNotes.remove(item.id)
+                        } else {
+                            jobs.add(item to n)
                         }
-                        notes = notes.filter { it.itemId != n.itemId }
-                        trashNotes = (trashNotes + saved).sortedWith(trashOrder)
-                        ok++
-                    } catch (t: Throwable) {
-                        if (t is CancellationException) throw t
-                        fail++
+                    }
+                    if (jobs.isEmpty()) continue
+                    val results = coroutineScope {
+                        jobs.map { (item, n) ->
+                            async(Dispatchers.IO) { processClean(g, item.id, n) }
+                        }.awaitAll()
+                    }
+                    var progressed = false
+                    results.forEach { r ->
+                        if (r.fatal) fatal = true
+                        when {
+                            r.ok -> {
+                                cleanQueue.remove(r.id)
+                                cleanPendingNotes.remove(r.id)
+                                cleanWritten.add(r.id)
+                                // 先摘掉乐观占位：云端可能已经不存在这条（404 当成功），
+                                // 那种情况没有 saved，不摘的话回收站里会留一张永远点不开的卡。
+                                if (r.id !in cleanCancelled) {
+                                    trashNotes = trashNotes.filter { it.itemId != r.id }
+                                    r.saved?.let { s ->
+                                        trashNotes = (trashNotes + s).sortedWith(trashOrder)
+                                    }
+                                }
+                                ok++
+                                progressed = true
+                            }
+                            r.fatal -> Unit
+                            else -> cleanQueue.bump(r.id)
+                        }
+                    }
+                    if (fatal) break
+                    if (!progressed) {
+                        // 这一轮一条都没成（断网/服务端抖动）：别在后台空转，留队列等下次
+                        break
                     }
                 }
-                exitBatch()
-                if (fail == 0) showTip("已清理 $ok 条到回收站")
-                else banner = "已清理 $ok 条，$fail 条失败，可重试"
             } finally {
-                busy = false
+                cleanJob = null
+                val left = cleanQueue.ids().size
+                // 撤销条还挂着的时候别用 showTip 顶掉它：那会顺手清掉 pendingUndo，
+                // 用户就再也点不到「撤销」了。结果放进 banner，不和 snackbar 抢。
+                if (showResult && pendingUndo == null) {
+                    if (left == 0 && ok > 0) showTip("已清理 $ok 条到回收站")
+                    else if (left > 0) banner = "已清理 $ok 条，$left 条待同步，稍后会自动重试"
+                } else if (left > 0) {
+                    banner = "还有 $left 条清理没同步，稍后会自动重试"
+                }
             }
         }
+    }
+
+    private data class CleanRes(val id: String, val ok: Boolean, val fatal: Boolean = false, val saved: Note? = null)
+
+    private suspend fun processClean(g: GraphClient, id: String, n: Note): CleanRes =
+        try {
+            val saved = withContext(Dispatchers.IO) { NotesRepo.moveToTrash(g, n, noteCache()) }
+            CleanRes(id, true, false, saved)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            when {
+                // 云端已经不存在这条：目的达成，当成功（幂等）
+                t is ApiException && t.code == 404 -> CleanRes(id, true)
+                t is AuthExpiredException -> { report(t, toBanner = true); CleanRes(id, false, true) }
+                else -> CleanRes(id, false)
+            }
+        }
+
+    /** 队列里的条目还没真正写进云端，列表里先别显示（否则下拉刷新会「复活」）。 */
+    private fun hidePendingClean(list: List<Note>): List<Note> {
+        val ids = cleanQueue.ids()
+        if (ids.isEmpty()) return list
+        val out = ArrayList<Note>(list.size)
+        list.forEach { n ->
+            if (n.itemId in ids) cleanPendingNotes[n.itemId] = n else out.add(n)
+        }
+        return out
+    }
+
+    /** 回收站同理：还没写完的那几条先按乐观数据挂着，刷新时不至于从回收站消失一下。 */
+    private fun withPendingTrash(list: List<Note>): List<Note> {
+        val ids = cleanQueue.ids()
+        if (ids.isEmpty()) return list
+        val extra = cleanPendingNotes.entries
+            .filter { it.key in ids }
+            .map { it.value.copy(status = 2, pinned = false) }
+        if (extra.isEmpty()) return list
+        return (list + extra).distinctBy { it.itemId }.sortedWith(trashOrder)
     }
 
     /* ------------------------------ 拖动排序 ------------------------------ */

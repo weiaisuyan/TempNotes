@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-12-2851.25";
+var APPJS_VER = "2026-12-12-2852";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -4005,7 +4005,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       (trashPanel && trashPanel.classList.contains("on")) ||
       (ad && ad.classList.contains("on")) ||
       (colorPop && colorPop.classList.contains("on")) ||
-      (priPop && priPop.classList.contains("on"));
+      (priPop && priPop.classList.contains("on")) ||
+      (ctxEl && ctxEl.classList.contains("on"));
     try { send("hotzones|" + (off ? 1 : 0)); } catch (e) { diag("L3971", e); }
   }
 
@@ -5911,6 +5912,175 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     for (var m = 0; m < files.length; m++) startUpload(files[m], "__draft__", tiles[m]);
   }
   document.addEventListener("paste", pasteImages, true);
+
+  /* ---------- 输入框右键菜单（v2852） ----------
+     桌面端把 WebView2 原生菜单整个关了（MainWindow.xaml.cs:1338），所以输入框右键
+     以前什么都不弹，连粘贴/撤销都没有。这里只给 #composer 补一套自绘菜单：
+       · 卡片右键=勾选完成、附件右键=复制文件，两套既有交互一行不动；
+       · 粘贴不在页面里自己读剪贴板（浏览器禁止脚本读，且拿不到 HTML 标题），
+         统一发 paste 给 C#，由它读完整格式再回传到 composerPaste —— 这样右键粘贴
+         和 Ctrl+V 是同一套判定（裸链接转 Markdown、图片走附件/OCR）。
+     图片暂不做右键粘贴：整张图 base64 走一次 Eval 是几 MB 的脚本调用，容易卡桥，
+     所以只提示用 Ctrl+V（那条路本来就是通的）。 */
+  var ctxEl = document.getElementById("ctxmenu");
+  var _ctxOpen = false;
+
+  function closeCtx() {
+    if (!_ctxOpen) return;
+    _ctxOpen = false;
+    if (ctxEl) { ctxEl.classList.remove("on"); ctxEl.innerHTML = ""; }
+    syncHotzones();
+  }
+
+  function fireInput(el) {
+    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) { diag("L5499", e); }
+  }
+
+  function openComposerCtx(x, y) {
+    if (!ctxEl || !inputEl) return;
+    var v = inputEl.value || "";
+    var hasSel = (inputEl.selectionEnd || 0) !== (inputEl.selectionStart || 0);
+    var rows = [
+      { k: "undo", t: "撤销", acc: "Ctrl+Z" },
+      { sep: 1 },
+      { k: "cut", t: "剪切", acc: "Ctrl+X", dis: !hasSel },
+      { k: "copy", t: "复制", acc: "Ctrl+C", dis: !hasSel },
+      { k: "paste", t: "粘贴", acc: "Ctrl+V" },
+      { sep: 1 },
+      { k: "all", t: "全选", acc: "Ctrl+A", dis: !v.length }
+    ];
+    ctxEl.innerHTML = "";
+    rows.forEach(function (it) {
+      if (it.sep) {
+        var sp = document.createElement("div");
+        sp.className = "ctx-sep";
+        ctxEl.appendChild(sp);
+        return;
+      }
+      var row = document.createElement("div");
+      row.className = "ctx-it" + (it.dis ? " dis" : "");
+      var lab = document.createElement("span");
+      lab.textContent = it.t;
+      var acc = document.createElement("em");
+      acc.textContent = it.acc;
+      row.appendChild(lab);
+      row.appendChild(acc);
+      if (!it.dis) row.addEventListener("click", function () { ctxRun(it.k); });
+      ctxEl.appendChild(row);
+    });
+    // 先贴到鼠标位置量真实尺寸，再夹进窗口（和色板同一套夹边口径，别被下沿切掉）
+    ctxEl.style.left = "0px";
+    ctxEl.style.top = "0px";
+    ctxEl.classList.add("on");
+    var w = ctxEl.offsetWidth, h = ctxEl.offsetHeight;
+    ctxEl.style.left = Math.max(8, Math.min(x, window.innerWidth - w - 8)) + "px";
+    ctxEl.style.top = Math.max(8, Math.min(y, window.innerHeight - h - 8)) + "px";
+    _ctxOpen = true;
+    // 附件热区是原生 Topmost 小窗，会浮在菜单上面 —— 打开菜单时整批撤掉
+    syncHotzones();
+  }
+
+  function ctxRun(k) {
+    var c = inputEl;
+    if (!c) return;
+    closeCtx();
+    try { c.focus(); } catch (e0) { diag("L5548", e0); }
+    if (k === "paste") { send("paste"); return; }
+    if (k === "all") { try { c.select(); } catch (e1) { diag("L5551", e1); } return; }
+    if (k === "undo") {
+      var okU = false;
+      try { okU = document.execCommand("undo"); } catch (e2) { okU = false; }
+      if (!okU) showHint("没有可撤销的操作");
+      return;
+    }
+    // 剪切/复制优先交给浏览器（自带的光标与撤销栈行为最正），失败再走 C# 剪贴板
+    var ok = false;
+    try { ok = document.execCommand(k); } catch (e3) { ok = false; }
+    if (ok) return;
+    var s = c.selectionStart, en = c.selectionEnd, vv = c.value || "";
+    var sel = vv.slice(s, en);
+    if (!sel) return;
+    send("copy|" + sel);
+    if (k === "cut") {
+      c.value = vv.slice(0, s) + vv.slice(en);
+      c.selectionStart = c.selectionEnd = s;
+      fireInput(c);
+    }
+  }
+
+  // 和 Ctrl+V 同一条「整段就是一条链接」判定，只是数据源换成宿主读到的 text/html
+  function bareLinkMarkdown(plain, html) {
+    plain = plain || "";
+    var link = html ? htmlLinkOf(html) : null;
+    var url = (link && link.url) || firstUrlIn(plain) || "";
+    if (!url) return "";
+    if (plain.length > 600) return "";
+    var rest = plain.split(url).join(" ").replace(/\s+/g, " ").trim();
+    if (rest.length > 120) return "";
+    var title = (link && link.title) || (rest && rest !== url ? rest : "");
+    if (!title) return "";
+    return "[" + title + "](" + url + ")";
+  }
+
+  // 插到光标处：execCommand 会自己触发 input（输入框的自动长高、草稿落盘都靠它），
+  // 失败才退回手工拼接 + 手动补一个 input。
+  function insertAtCaret(el, str) {
+    var ok = false;
+    try { ok = document.execCommand("insertText", false, str); } catch (e) { ok = false; }
+    if (ok) return;
+    var v = el.value || "", s = el.selectionStart, e2 = el.selectionEnd;
+    el.value = v.slice(0, s) + str + v.slice(e2);
+    el.selectionStart = el.selectionEnd = s + str.length;
+    fireInput(el);
+  }
+
+  // C# 读完剪贴板回传（text / CF_HTML 片段 / 有没有图片）
+  window.api.composerPaste = function (text, html, hasImage) {
+    text = text || "";
+    html = html || "";
+    closeCtx();
+    if (!text) {
+      if (hasImage) showHint("剪贴板里是图片：按 Ctrl+V 粘贴（会落成附件；截图识别模式下会去识别）");
+      else showHint("剪贴板里没有可粘贴的文字");
+      return;
+    }
+    var md = "";
+    try { md = bareLinkMarkdown(text, html); } catch (e) { md = ""; }
+    try { inputEl.focus(); } catch (e0) { diag("L5601", e0); }
+    insertAtCaret(inputEl, md || text);
+    if (md) showHint("已粘贴为链接");
+  };
+
+  if (inputEl) {
+    inputEl.addEventListener("contextmenu", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      openComposerCtx(e.clientX, e.clientY);
+    });
+    // 打字、滚动、点走都收起，别让菜单悬在列表上
+    inputEl.addEventListener("input", closeCtx);
+    inputEl.addEventListener("keydown", closeCtx);
+  }
+  if (ctxEl) {
+    // 关键：按菜单不能把输入框的焦点抢走，否则光标和选区都没了，粘贴插到哪儿就说不准
+    ctxEl.addEventListener("mousedown", function (e) { e.preventDefault(); });
+    ctxEl.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  }
+  document.addEventListener("mousedown", function (e) {
+    if (!_ctxOpen) return;
+    if (e.target && e.target.closest && e.target.closest("#ctxmenu")) return;
+    closeCtx();
+  }, true);
+  document.addEventListener("keydown", function (e) {
+    if (!_ctxOpen || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();   // 否则输入框自己的 Esc 会把刚打的字清掉
+    closeCtx();
+  }, true);
+  document.addEventListener("scroll", closeCtx, true);
+  window.addEventListener("blur", closeCtx);
+  window.addEventListener("resize", closeCtx);
+
   function clearDropTargetCard() {
     if (_dropTargetEl) { try { _dropTargetEl.classList.remove("drop-target"); } catch (e) { diag("L5495", e); } _dropTargetEl = null; }
   }

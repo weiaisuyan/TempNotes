@@ -692,14 +692,28 @@ namespace TempNotes2
             // 清理：把「已完成」里的全部移进回收站（不是永久删除，回收站里能单条恢复）
             if (op == "clean")
             {
-                int cleaned = 0;
+                var cleanIds = new List<string>();
                 foreach (var x in _store.Db.Notes)
                 {
                     if (x == null || x.Status != 1) continue;
-                    _store.SetStatusQuiet(x, 2);
-                    cleaned++;
+                    cleanIds.Add(x.Id);
                 }
-                if (cleaned > 0) _store.Save();
+                int cleaned = 0;
+                if (cleanIds.Count > 0)
+                {
+                    // v2852：先落一个「续跑标记」，再动数据。桌面是一次 Save 批量写，
+                    // 但写盘途中被杀会留下「清了一半」——下次启动按标记把剩下的补完。
+                    WriteCleanMarker(cleanIds);
+                    foreach (var cid in cleanIds)
+                    {
+                        var cur = Find(cid);
+                        if (cur == null || cur.Status != 1) continue;
+                        _store.SetStatusQuiet(cur, 2);
+                        cleaned++;
+                    }
+                    if (cleaned > 0) _store.Save();
+                    ClearCleanMarker();
+                }
                 PushAll();
                 PushTrash();
                 Hint(cleaned > 0 ? ("已清理 " + cleaned + " 条到回收站") : "已完成里没有可清理的");
@@ -741,6 +755,88 @@ namespace TempNotes2
             PushAll();
             // 批量删除进回收站：回收站列表也要立刻更新，否则面板还是删之前的样子
             if (target == 2) PushTrash();
+        }
+
+        // ---------------- 批量清理的续跑标记 ----------------
+        // 桌面端「清理已完成」是一次 Save（原子写每个文件），但整批写到一半被杀，
+        // 就会留下「清了一半」：一些已在回收站、一些还在已完成。没有记录的话，
+        // 下次启动只能看到半截结果，也说不清是不是还有没清完的。
+        // 所以开始清之前先写 cleaning.json（这一批的 id），整批 Save 完成后删掉；
+        // 启动时若还留着，说明上次没走完 —— 按 id 把仍是「已完成」的补进回收站。
+
+        [DataContract]
+        private class CleanMarker
+        {
+            [DataMember(Name = "ids")] public string[] Ids;
+            [DataMember(Name = "at")] public string At;
+        }
+
+        private string CleanMarkerPath
+        {
+            get { return Path.Combine(_store.Root, "cleaning.json"); }
+        }
+
+        private void WriteCleanMarker(List<string> ids)
+        {
+            try
+            {
+                var m = new CleanMarker
+                {
+                    Ids = ids.ToArray(),
+                    At = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                };
+                var ser = new DataContractJsonSerializer(typeof(CleanMarker));
+                using (var ms = new MemoryStream())
+                {
+                    ser.WriteObject(ms, m);
+                    File.WriteAllText(CleanMarkerPath, Encoding.UTF8.GetString(ms.ToArray()), new UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex) { _log("清理标记写入失败: " + ex.Message); }
+        }
+
+        private void ClearCleanMarker()
+        {
+            try { if (File.Exists(CleanMarkerPath)) File.Delete(CleanMarkerPath); }
+            catch (Exception ex) { _log("清理标记删除失败: " + ex.Message); }
+        }
+
+        /// <summary>启动时补完上次没走完的批量清理。只动仍是「已完成」的那些，别的一概不碰。</summary>
+        private void ResumeCleanIfNeeded()
+        {
+            try
+            {
+                if (!File.Exists(CleanMarkerPath)) return;
+                CleanMarker m = null;
+                try
+                {
+                    var ser = new DataContractJsonSerializer(typeof(CleanMarker));
+                    using (var fs = File.OpenRead(CleanMarkerPath))
+                        m = (CleanMarker)ser.ReadObject(fs);
+                }
+                catch (Exception ex) { _log("清理标记损坏，丢弃: " + ex.Message); }
+
+                int done = 0;
+                if (m != null && m.Ids != null)
+                {
+                    foreach (var id in m.Ids)
+                    {
+                        var n = Find(id);
+                        if (n == null || n.Status != 1) continue;
+                        _store.SetStatusQuiet(n, 2);
+                        done++;
+                    }
+                    if (done > 0) _store.Save();
+                }
+                ClearCleanMarker();
+                if (done > 0)
+                {
+                    _log("续跑上次未完成的清理 n=" + done);
+                    Hint("上次清理没走完，已补完 " + done + " 条");
+                    PushTrash();
+                }
+            }
+            catch (Exception ex) { _log("清理续跑失败: " + ex.Message); }
         }
 
         /// <summary>
@@ -2383,6 +2479,13 @@ namespace TempNotes2
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern uint DragQueryFileW(IntPtr hDrop, uint iFile, System.Text.StringBuilder lpszFile, uint cch);
 
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool IsClipboardFormatAvailable(uint format);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string lpszFormat);
+        [DllImport("kernel32.dll")] private static extern UIntPtr GlobalSize(IntPtr hMem);
+
+        private const uint CF_TEXT = 1;
+        private const uint CF_BITMAP = 2;
+        private const uint CF_DIB = 8;
         private const uint CF_UNICODETEXT = 13;
         private const uint CF_HDROP = 15;
         private const uint GMEM_MOVEABLE = 0x0002;
@@ -2571,6 +2674,135 @@ namespace TempNotes2
                 _log("已复制文件到剪贴板: " + one);
                 return "已复制文件";
             });
+        }
+
+        /// <summary>读剪贴板纯文本：CF_UNICODETEXT 优先，退一步 CF_TEXT（老程序只给 ANSI）。</summary>
+        private static string ClipReadText()
+        {
+            if (IsClipboardFormatAvailable(CF_UNICODETEXT))
+            {
+                if (!OpenClipboard(IntPtr.Zero)) throw new InvalidOperationException("OpenClipboard 失败");
+                try
+                {
+                    IntPtr g = GetClipboardData(CF_UNICODETEXT);
+                    if (g == IntPtr.Zero) return "";
+                    IntPtr q = GlobalLock(g);
+                    if (q == IntPtr.Zero) return "";
+                    try { return Marshal.PtrToStringUni(q) ?? ""; }
+                    finally { GlobalUnlock(g); }
+                }
+                finally { CloseClipboard(); }
+            }
+            if (IsClipboardFormatAvailable(CF_TEXT))
+            {
+                if (!OpenClipboard(IntPtr.Zero)) throw new InvalidOperationException("OpenClipboard 失败");
+                try
+                {
+                    IntPtr g = GetClipboardData(CF_TEXT);
+                    if (g == IntPtr.Zero) return "";
+                    IntPtr q = GlobalLock(g);
+                    if (q == IntPtr.Zero) return "";
+                    try { return Marshal.PtrToStringAnsi(q) ?? ""; }
+                    finally { GlobalUnlock(g); }
+                }
+                finally { CloseClipboard(); }
+            }
+            return "";
+        }
+
+        /// <summary>读剪贴板里的 HTML 片段（CF_HTML 是 UTF-8，头部带字节偏移，这里按标记取正文）。</summary>
+        private static string ClipReadHtml()
+        {
+            uint fmt = RegisterClipboardFormat("HTML Format");
+            if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) return "";
+            if (!OpenClipboard(IntPtr.Zero)) throw new InvalidOperationException("OpenClipboard 失败");
+            try
+            {
+                IntPtr g = GetClipboardData(fmt);
+                if (g == IntPtr.Zero) return "";
+                IntPtr q = GlobalLock(g);
+                if (q == IntPtr.Zero) return "";
+                byte[] buf;
+                try
+                {
+                    int n = (int)GlobalSize(g).ToUInt32();
+                    if (n <= 0) return "";
+                    buf = new byte[n];
+                    Marshal.Copy(q, buf, 0, n);
+                }
+                finally { GlobalUnlock(g); }
+                int z = Array.IndexOf(buf, (byte)0);
+                string raw = Encoding.UTF8.GetString(buf, 0, z >= 0 ? z : buf.Length);
+                return HtmlBody(raw);
+            }
+            finally { CloseClipboard(); }
+        }
+
+        /// <summary>从 CF_HTML 里取 <!--StartFragment-->…<!--EndFragment--> 之间的正文。</summary>
+        private static string HtmlBody(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            const string a1 = "<!--StartFragment-->";
+            const string a2 = "<!--EndFragment-->";
+            int a = raw.IndexOf(a1, StringComparison.OrdinalIgnoreCase);
+            int b = raw.IndexOf(a2, StringComparison.OrdinalIgnoreCase);
+            if (a >= 0 && b > a) return raw.Substring(a + a1.Length, b - a - a1.Length);
+            int h = raw.IndexOf("<html", StringComparison.OrdinalIgnoreCase);
+            return h >= 0 ? raw.Substring(h) : raw;
+        }
+
+        /// <summary>把字符串塞进 JS 字符串字面量（多转义 U+2028/2029：JS 里它们算换行）。</summary>
+        private static string JsQuote(string s)
+        {
+            if (s == null) return "\"\"";
+            var sb = new StringBuilder("\"");
+            foreach (char c in s)
+            {
+                if (c == '\\') sb.Append("\\\\");
+                else if (c == '"') sb.Append("\\\"");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c == '\u2028') sb.Append("\\u2028");
+                else if (c == '\u2029') sb.Append("\\u2029");
+                else if (c < ' ') sb.Append(' ');
+                else sb.Append(c);
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 输入框右键菜单的「粘贴」：读剪贴板 → 回传页面。
+        /// 只回文本和 HTML；剪贴板里是图片时只回一个标记，页面提示用 Ctrl+V
+        /// （整图 base64 走一次 Eval 是几 MB 的脚本调用，会把桥卡住）。
+        /// </summary>
+        private void PushClipboardToComposer()
+        {
+            string text = "", html = "";
+            bool hasImage = false;
+            for (int i = 0; i < 4; i++)
+            {
+                try
+                {
+                    text = ClipReadText();
+                    html = ClipReadHtml();
+                    hasImage = IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_BITMAP);
+                    break;
+                }
+                catch (Exception)
+                {
+                    // 别的程序可能正占着剪贴板（CLIPBRD_E_CANT_OPEN）：等 40ms 再试
+                    if (i == 3) { text = ""; html = ""; hasImage = false; }
+                    else Thread.Sleep(40);
+                }
+            }
+            try
+            {
+                _eval("window.api.composerPaste&&window.api.composerPaste(" +
+                      JsQuote(text) + "," + JsQuote(html) + "," + (hasImage ? "1" : "0") + ");");
+            }
+            catch (Exception ex) { _log("粘贴回传失败: " + ex.Message); }
         }
 
         /// <summary>

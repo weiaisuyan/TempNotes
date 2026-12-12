@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>随记</title>
-<link rel="stylesheet" href="style.css?v=2851.19">
+<link rel="stylesheet" href="style.css?v=2852">
 </head>
 <body>
 
@@ -74,6 +74,9 @@
   <div class="colorpop" id="colorpop"></div>
   <!-- 批量设优先级的菜单（和单条改色同一个外观，位置跟着「优先级」按钮走） -->
   <div class="colorpop" id="pripop"></div>
+  <!-- 输入框右键菜单：只服务 #composer。
+       桌面端全局关了 WebView2 原生菜单，输入框原来右键完全没反应（粘贴/撤销都没有）。 -->
+  <div class="ctxmenu" id="ctxmenu"></div>
 
   <!-- 确认弹窗：和设置/回收站同一套面板外观（原来是系统 confirm()，
        在 WebView2 里会飘到页面顶部、还是浅色系统样式，跟整页不搭） -->
@@ -188,7 +191,7 @@
   </div>
 
   <script src="Sortable.min.js?v=2846"></script>
-  <script src="app.js?v=2851.20"></script>
+  <script src="app.js?v=2852"></script>
 </body>
 </html>
 
