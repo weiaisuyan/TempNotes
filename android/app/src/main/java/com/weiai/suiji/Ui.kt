@@ -2717,7 +2717,11 @@ private fun HomePane(
 
             } // DragAndDropContainer
             // 桌面端那两颗玻璃圆钮：回到顶部 / 跳到已完成（滚动后出现）
-            // 手机上放大到 56dp、右边距 44dp、两颗之间 12dp：更靠中间、更靠上，也不再贴屏幕角。
+            // 手机上 56dp、右边距 30dp、两颗之间 12dp：整体再靠右、靠上一点（2026-12-12）。
+            // 位置统一用下面三个值，免得两颗钮各写一套 padding 走偏。
+            val fabEndPad = 30.dp
+            val fabBottomPad = 52.dp
+            val fabStack = 68.dp // 56dp 按钮 + 12dp 间距
             // 出现/消失都走渐变 + 轻微缩放：直接 if 开关会「啪」地冒出来或消失。
             androidx.compose.animation.AnimatedVisibility(
                 visible = showDoneJump && !batchMode && !sorting,
@@ -2737,7 +2741,7 @@ private fun HomePane(
                 ),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 44.dp, bottom = 94.dp)
+                    .padding(end = fabEndPad, bottom = fabBottomPad + fabStack)
             ) {
                 GlassRoundButton("跳到已完成", done = false) {
                     attManageId = null
@@ -2763,7 +2767,7 @@ private fun HomePane(
                 ),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 44.dp, bottom = 26.dp)
+                    .padding(end = fabEndPad, bottom = fabBottomPad)
             ) {
                 GlassRoundButton("回到顶部", up = true) {
                     attManageId = null
