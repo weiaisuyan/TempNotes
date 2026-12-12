@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-12-2851.24";
+var APPJS_VER = "2026-12-12-2851.25";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -2126,6 +2126,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   function animateScrollTo(target, done, durMs) {
     if (!wrapEl) return;
     cancelTopScroll();
+    // 热区转发的滚轮补间也在写 scrollTop：不先停掉它，按钮动画会跟它互相拉扯，
+    // 表现就是「滚到半路被拽住」。全页任何时刻只允许一条滚动动画。
+    if (_wheelRaf) { cancelAnimationFrame(_wheelRaf); _wheelRaf = 0; }
+    _wheelAnim = false;
     var start = wrapEl.scrollTop;
     var dist = target - start;
     if (Math.abs(dist) < 1) {
@@ -5032,6 +5036,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         if (!wrapEl) return;
         var d = -(parseFloat(delta) || 0) * 0.9;
         if (!d) return;
+        // 按钮的回顶/到已完成动画可能还在跑：先取消，否则两条 rAF 同时写 scrollTop。
+        cancelTopScroll();
         beginScrollBurst();
         _lastScrollAt = Date.now();
         _wheelAt = Date.now();

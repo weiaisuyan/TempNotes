@@ -250,7 +250,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -813,6 +815,9 @@ private suspend fun scrollToItemSmooth(state: LazyListState, index: Int) {
     var last = withFrameNanos { it }
     var frames = 0
     while (frames++ < 900) {
+        // 连点两颗圆钮时，上一段滚动会被新一段 cancel 掉；这里每帧确认一次，
+        // 否则取消要等到下一次 scrollBy 才生效，中间还会多走一帧。
+        currentCoroutineContext().ensureActive()
         val now = withFrameNanos { it }
         val dt = ((now - last) / 1e9f).coerceIn(0f, 0.05f)
         last = now
@@ -1662,6 +1667,14 @@ private fun HomePane(
         }
     }
     val scope = rememberCoroutineScope()
+    // 两颗圆钮共用一条滚动协程：连点时先取消上一段。以前每次点击都新起一个
+    // scrollToItemSmooth，两个方向相反的协程同时 scrollBy 会互相抵消，表现就是
+    // 点几次之后滚到半路停住（用户 2026-12-12 手机实测）。
+    val scrollJob = remember { arrayOfNulls<Job>(1) }
+    fun jumpTo(index: Int) {
+        scrollJob[0]?.cancel()
+        scrollJob[0] = scope.launch { scrollToItemSmooth(state, index) }
+    }
 
     // 列表一开始滚就收键盘：输入框是 LazyColumn 的第一格，带着焦点被移出组合时，
     // Compose 的焦点矩形回调会去读已脱附的 LayoutCoordinates，抛
@@ -2729,7 +2742,7 @@ private fun HomePane(
                 GlassRoundButton("跳到已完成", done = false) {
                     attManageId = null
                     focusManager.clearFocus()
-                    scope.launch { scrollToItemSmooth(state, doneStart) }
+                    jumpTo(doneStart)
                 }
             }
             androidx.compose.animation.AnimatedVisibility(
@@ -2755,7 +2768,7 @@ private fun HomePane(
                 GlassRoundButton("回到顶部", up = true) {
                     attManageId = null
                     // 一条连续运动：加速 → 巡航 → 按剩余距离自动减速，不分段、不瞬移。
-                    scope.launch { scrollToItemSmooth(state, 0) }
+                    jumpTo(0)
                 }
             }
 
