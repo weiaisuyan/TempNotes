@@ -12,8 +12,8 @@ android {
         applicationId = "com.weiai.suiji"
         minSdk = 26
         targetSdk = 36
-        versionCode = 161
-        versionName = "0.9.137"
+        versionCode = 162
+        versionName = "0.9.138"
     }
 
     buildFeatures {
@@ -63,6 +63,7 @@ dependencies {
     // 卡片长按排序：专门处理 LazyColumn 拖动、让位和贴边自动滚（Apache-2.0）
     implementation(files("libs/reorderable-android-3.1.0.aar"))
 }
+
 
 
 

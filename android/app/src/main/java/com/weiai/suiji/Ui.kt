@@ -1148,6 +1148,7 @@ internal fun SuijiApp(
                                     onPin = onPin,
                                     onDone = onDone,
                                     onColor = onColor,
+                                    priorityName = { hex -> labels.nameOf(hex) },
                                     onStageRemove = onStageAttRemove,
                                     onRemovePending = onRemovePending,
                                     uploading = uploading,
@@ -1340,6 +1341,7 @@ internal fun SuijiApp(
         if (batchColorOpen) {
             ColorPickerDialog(
                 current = "",
+                nameOf = { hex -> labels.nameOf(hex) },
                 onDismiss = { batchColorOpen = false },
                 onPick = { hex -> batchColorOpen = false; onBatchColorPick(hex) }
             )
@@ -5489,6 +5491,7 @@ private fun NoteRow(
             if (colorOpen) {
                 ColorPickerDialog(
                     current = note.color,
+                    nameOf = priorityName,
                     onDismiss = { colorOpen = false },
                     onPick = { hex -> colorOpen = false; onColor(hex) }
                 )
@@ -6562,6 +6565,8 @@ private fun EditorPage(
     onPin: (Note) -> Unit,
     onDone: (Note) -> Unit,
     onColor: (Note, String) -> Unit,
+    /** 优先级名字（labels.json）：编辑页的优先级面板也要显示「色块 + 名字」 */
+    priorityName: (String) -> String = { "" },
     /** 编辑态里标记移除旧附件：只改本地草稿，点保存才写云端。 */
     onStageRemove: (Att) -> Unit,
     /** 编辑态里移除还没上传的新附件：只从草稿里拿掉。 */
@@ -6924,6 +6929,7 @@ private fun EditorPage(
         if (colorOpen) {
             ColorPickerDialog(
                 current = n.color,
+                nameOf = priorityName,
                 onDismiss = { colorOpen = false },
                 onPick = { hex -> colorOpen = false; onColor(n, hex) }
             )
@@ -7557,9 +7563,19 @@ private fun ConfirmCleanDialog(count: Int, onCancel: () -> Unit, onConfirm: () -
 
 /* ------------------------------ 颜色 ------------------------------ */
 
-/** 点色条弹出的色板：跟桌面端同一套 10 色 + 「不用颜色」。 */
+/**
+ * 点色条弹出的优先级面板：跟桌面端同一套 10 色。
+ * v0.9.138：改成「色块 + 名字」两列清单，和桌面端 openColorPop 的形态一致 ——
+ * 只有颜色没有名字时，用户记不住哪个色是「重要」，也分不清「工作/开发」。
+ * 名字来自 labels.json（设置 → 分类名称，两端共用）；没起名的色位显示「—」。
+ */
 @Composable
-private fun ColorPickerDialog(current: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+private fun ColorPickerDialog(
+    current: String,
+    nameOf: (String) -> String = { "" },
+    onDismiss: () -> Unit,
+    onPick: (String) -> Unit
+) {
     val cur = current.trim().uppercase()
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -7567,55 +7583,47 @@ private fun ColorPickerDialog(current: String, onDismiss: () -> Unit, onPick: (S
             shape = RoundedCornerShape(16.dp),
             border = androidx.compose.foundation.BorderStroke(1.dp, LineSoft)
         ) {
-            Column(Modifier.width(300.dp).padding(horizontal = 18.dp, vertical = 16.dp)) {
-                Text("优先级颜色", fontSize = 13.sp, color = Fg, fontWeight = FontWeight.Medium)
+            Column(Modifier.width(320.dp).padding(horizontal = 18.dp, vertical = 16.dp)) {
+                Text("优先级", fontSize = 13.sp, color = Fg, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    "名字在桌面端「设置 → 优先级」里改，手机上只换颜色。",
+                    "点一下设成这条的优先级；名字在「设置 → 分类名称」里改。",
                     fontSize = 10.5.sp, color = Faint, lineHeight = 15.sp
                 )
                 Spacer(Modifier.height(14.dp))
 
-                NOTE_COLORS.chunked(5).forEach { rowColors ->
+                NOTE_COLORS.chunked(2).forEachIndexed { rowIdx, rowColors ->
                     Row(
                         Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         rowColors.forEach { hex ->
-                            val c = colorOf(hex) ?: Faint
-                            val sel = cur == hex
-                            Box(
-                                Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(if (sel) c.copy(alpha = 0.26f) else Color.Transparent)
-                                    .border(
-                                        if (sel) 1.5.dp else 1.dp,
-                                        if (sel) c else LineSoft,
-                                        RoundedCornerShape(9.dp)
-                                    )
-                                    .combinedClickable(onClick = { onPick(hex) }),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(Modifier.size(18.dp).background(c, RoundedCornerShape(4.dp)))
-                            }
+                            PriorityOption(
+                                hex = hex,
+                                name = nameOf(hex).trim(),
+                                selected = cur == hex,
+                                onClick = { onPick(hex) },
+                                modifier = Modifier.weight(1f)
+                            )
                         }
+                        // 10 色是偶数，这里只为极端情况兜底（将来色位数变了也不会把格子拉满）
+                        if (rowColors.size == 1) Spacer(Modifier.weight(1f))
                     }
-                    Spacer(Modifier.height(10.dp))
+                    if (rowIdx < 4) Spacer(Modifier.height(8.dp))
                 }
 
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    Modifier.fillMaxWidth().padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "不用颜色",
+                        "清除优先级",
                         fontSize = 12.sp,
-                        color = if (cur.isBlank()) Accent else Sub,
+                        color = if (cur.isBlank()) Faint else Sub,
                         modifier = Modifier
                             .weight(1f)
-                            .combinedClickable(onClick = { onPick("") })
-                            .padding(vertical = 8.dp)
+                            .combinedClickable { if (cur.isNotBlank()) onPick("") }
+                            .padding(vertical = 9.dp)
                     )
                     Text(
                         "取消",
@@ -7628,6 +7636,42 @@ private fun ColorPickerDialog(current: String, onDismiss: () -> Unit, onPick: (S
                 }
             }
         }
+    }
+}
+
+/** 优先级面板里的一格：色块 + 名字（没名字显示「—」），选中时整格描边。 */
+@Composable
+private fun PriorityOption(
+    hex: String,
+    name: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = colorOf(hex) ?: Faint
+    Row(
+        modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) c.copy(alpha = 0.16f) else Color(0x0AFFFFFF))
+            .border(
+                if (selected) 1.5.dp else 1.dp,
+                if (selected) c else LineSoft,
+                RoundedCornerShape(10.dp)
+            )
+            .combinedClickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(14.dp).background(c, RoundedCornerShape(4.dp)))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (name.isNotBlank()) name else "—",
+            fontSize = 12.sp,
+            color = if (name.isNotBlank()) (if (selected) Fg else Sub) else Faint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
