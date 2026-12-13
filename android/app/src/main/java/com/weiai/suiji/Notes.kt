@@ -1170,6 +1170,7 @@ object NotesRepo {
         var base = note.rawJson
         var eTag: String? = if (force) null else note.eTag
         var attempt = 0
+        var netTries = 0
         var saved: Note? = null
         while (saved == null) {
             val o = JSONObject(base)
@@ -1186,6 +1187,18 @@ object NotesRepo {
                 attempt++
                 base = runCatching { g.downloadText(note.itemId) }.getOrDefault(base)
                 eTag = runCatching { g.eTagOf(note.itemId) }.getOrNull()?.ifBlank { null }
+            } catch (e: ApiException) {
+                // 限流/5xx 是临时的：短退避重试，别让一次抖动把用户刚点的完成/置顶回滚。
+                val retryable = e.code == 429 || e.code in 500..599
+                if (!retryable || netTries >= 2) throw e
+                netTries++
+                Thread.sleep(250L * netTries)
+            } catch (e: java.io.IOException) {
+                // 真正的网络抖动（超时/断连）重试；授权失效、本地限制、冲突照常抛。
+                if (e is AuthExpiredException || e is GraphException || e is ConflictException) throw e
+                if (netTries >= 2) throw e
+                netTries++
+                Thread.sleep(250L * netTries)
             }
         }
         saved!!

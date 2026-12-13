@@ -223,6 +223,15 @@ class MainActivity : ComponentActivity() {
     /** 进入 App 时剪贴板里的链接；非空时底部显示一条弱提示。 */
     private var clipboardLink by mutableStateOf<String?>(null)
     private var clipboardLinkToken by mutableLongStateOf(0L)
+    /** 分享文案里拆出来的标题/作者，点「存成待办」时直接带进链接卡。 */
+    private var clipboardLinkTitle = ""
+    private var clipboardLinkAuthor = ""
+    private var clipboardLinkHash = ""
+    /**
+     * 本次运行里用户点过「先不用」或 5 秒自动收起的链接。
+     * 不写进 prefs：下次启动还应该提醒；只有真正建了卡 / 已在待办里才永久记住。
+     */
+    private val clipboardDismissed = mutableSetOf<String>()
     /** 每次回到前台只检查一次剪贴板，避免窗口焦点来回切时反复读、反复弹系统提示。 */
     private var clipboardCheckedThisForeground = false
     private var lastStopAt = 0L
@@ -304,7 +313,8 @@ class MainActivity : ComponentActivity() {
 
         // 上次闪退的现场：只弹一条可截图的文字，不打断使用。
         // 手机没连电脑时，这是唯一能拿到异常类型的入口。
-        runCatching { Diag.lastCrash(this) }.getOrNull()?.let { txt ->
+        // 只认当前版本：升级后旧版本残留的栈已不可复现，继续弹会误导（归档到 crash/last-old.txt）。
+        runCatching { Diag.lastCrashForCurrentVersion(this) }.getOrNull()?.let { txt ->
             val line = txt.lineSequence().firstOrNull {
                 it.contains("Exception") || it.startsWith("java.") || it.startsWith("kotlin.")
             } ?: "堆栈已存 files/crash/last.txt"
@@ -406,7 +416,11 @@ class MainActivity : ComponentActivity() {
                         clipboardLink = clipboardLink,
                         clipboardLinkToken = clipboardLinkToken,
                         onClipboardLinkAdd = { url -> createLinkFromClipboard(url) },
-                        onClipboardLinkDismiss = { clipboardLink = null },
+                        onClipboardLinkDismiss = {
+                            if (clipboardLinkHash.isNotBlank()) clipboardDismissed.add(clipboardLinkHash)
+                            clipboardLinkHash = ""
+                            clipboardLink = null
+                        },
                         editor = editor,
                         deleteTarget = deleteTarget,
                         viewer = viewer,
@@ -424,12 +438,21 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onCreate = { text -> quickCreate(text) },
-                        onOpen = { n -> hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = false) },
-                        onEdit = { n -> hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = true) },
+                        onOpen = { n ->
+                            if (isLocalNote(n)) showTip("这条还在保存，稍等一下再打开")
+                            else { hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = false) }
+                        },
+                        onEdit = { n ->
+                            if (isLocalNote(n)) showTip("这条还在保存，稍等一下再编辑")
+                            else { hideIme(); editor = EditorState(n, n.text, System.nanoTime(), editMode = true) }
+                        },
                         onPin = { n -> togglePin(n) },
                         onDone = { n -> toggleDone(n) },
                         onColor = { n, hex -> setColor(n, hex) },
-                        onDeleteRequest = { n -> editor = null; deleteTarget = n },
+                        onDeleteRequest = { n ->
+                            if (isLocalNote(n)) showTip("这条还在保存，稍等一下再删除")
+                            else { editor = null; deleteTarget = n }
+                        },
                         onDeleteConfirm = { deleteTarget?.let { trash(it) } },
                         onDeleteCancel = { deleteTarget = null },
                         onOpenTrash = { trashOpen = true },
@@ -566,7 +589,11 @@ class MainActivity : ComponentActivity() {
                             onClipboardLinkPrompt = {
                                 clipboardLinkPrompt = it
                                 prefs.edit().putBoolean(ClipboardLink.PREF_ENABLED, it).apply()
-                                if (!it) clipboardLink = null
+                                if (!it) {
+                                    if (clipboardLinkHash.isNotBlank()) clipboardDismissed.add(clipboardLinkHash)
+                                    clipboardLinkHash = ""
+                                    clipboardLink = null
+                                }
                             },
                             labels = labels,
                             onSaveLabels = { names -> saveLabels(names) },
@@ -712,17 +739,22 @@ class MainActivity : ComponentActivity() {
             (0 until clip.itemCount)
                 .joinToString("\n") { clip.getItemAt(it).coerceToText(this)?.toString().orEmpty() }
         }.getOrDefault("")
-        val url = ClipboardLink.extract(raw) ?: return
+        val hit = ClipboardLink.detect(raw) ?: return
+        val url = hit.url
         val hash = ClipboardLink.hash(url)
 
-        // 已经提示过 / 已经在待办里：直接记住，不再弹。
+        // 已经建过卡 / 已经在待办里：永久记住，不再弹。
         if (prefs.getString(ClipboardLink.PREF_LAST_HASH, "").orEmpty() == hash) return
+        // 本次运行里已经提示过又被忽略的：先不重复打扰，下次启动还能再提醒。
+        if (hash in clipboardDismissed) return
         if (notes.any { n -> n.link?.url == url || n.text.contains(url) }) {
             prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, hash).apply()
             return
         }
 
-        prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, hash).apply()
+        clipboardLinkHash = hash
+        clipboardLinkTitle = hit.title
+        clipboardLinkAuthor = hit.author
         clipboardLink = url
         clipboardLinkToken++
     }
@@ -730,7 +762,17 @@ class MainActivity : ComponentActivity() {
     /** 底部提示条点「存成待办」：先本地乐观插卡，再后台建云端；解析只补标题，不挡卡片。 */
     private fun createLinkFromClipboard(url: String) {
         clipboardLink = null
+        // 用户真正点了「存成待办」：这条链接以后不再提醒（失败也放回输入框了）。
+        if (clipboardLinkHash.isNotBlank()) {
+            prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, clipboardLinkHash).apply()
+        }
+        clipboardLinkHash = ""
         val clean = LinkPreview.cleanUrl(url)
+        // 分享文案里已经拆出来的标题/作者：先带上，别等网络解析（抖音接口拿不到）。
+        val title = clipboardLinkTitle
+        val author = clipboardLinkAuthor
+        clipboardLinkTitle = ""
+        clipboardLinkAuthor = ""
         val now = System.currentTimeMillis()
         val localId = "local-$now"
         val local = Note(
@@ -747,7 +789,7 @@ class MainActivity : ComponentActivity() {
             color = "",
             eTag = "",
             rawJson = "",
-            link = LinkInfo(url = clean)
+            link = LinkInfo(url = clean, title = title, author = author)
         )
         // 乐观更新：卡片先出现在待办区，并主动滚到可见位置。
         // 云端 createLink 的 1~4 秒网络往返只影响「换真身」，不影响用户先看到卡。
@@ -776,16 +818,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }.also { folderId = it }
                 val saved = withContext(Dispatchers.IO) {
-                    NotesRepo.createLink(g, fid, "", LinkInfo(url = clean), noteCache())
+                    NotesRepo.createLink(g, fid, "", LinkInfo(url = clean, title = title, author = author), noteCache())
                 }
                 notes = (notes.filterNot { it.itemId == localId || it.itemId == saved.itemId } + saved)
                     .sortedWith(noteOrder)
                 trashOpen = false
                 viewer = null
                 showUndo("已存进待办") { trash(saved) }
+                applyPendingStatus(localId, saved)
                 resolveLinkAsync(saved)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                pendingStatus.remove(localId)
                 notes = notes.filterNot { it.itemId == localId }
                 composerPrefill = url
                 composerPrefillToken = System.nanoTime()
@@ -1110,13 +1154,34 @@ class MainActivity : ComponentActivity() {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
+        // 输入框里粘的是「分享文案 + 链接」时，和桌面端一样当场拆成链接卡：
+        // 标题/作者从分享文案里取，正文不保留平台导购文案；普通文字里夹链接则保留用户正文。
+        val parts = LinkPreview.split(trimmed, fromShare = true)
+        val url = parts.url.trim()
+        val isLink = url.startsWith("http://", ignoreCase = true) ||
+            url.startsWith("https://", ignoreCase = true)
+        val hit = if (isLink) ClipboardLink.detect(trimmed) else null
+        val isShare = hit != null && (hit.title.isNotBlank() || hit.author.isNotBlank())
+        val body = when {
+            !isLink -> trimmed
+            isShare -> ""
+            else -> parts.body.trim()
+        }
+        val link = if (isLink) {
+            LinkInfo(
+                url = LinkPreview.cleanUrl(url),
+                title = if (isShare) hit?.title.orEmpty() else "",
+                author = if (isShare) hit?.author.orEmpty() else ""
+            )
+        } else null
+
         val now = System.currentTimeMillis()
         val localId = "local-" + now
         val local = Note(
             id = localId,
             itemId = localId,
             name = "",
-            text = trimmed,
+            text = body,
             display = "",
             status = 0,
             pinned = false,
@@ -1125,7 +1190,8 @@ class MainActivity : ComponentActivity() {
             sort = now,
             color = "",
             eTag = "",
-            rawJson = ""
+            rawJson = "",
+            link = link
         )
         notes = (notes + local).sortedWith(noteOrder)
         draftText = ""
@@ -1133,12 +1199,18 @@ class MainActivity : ComponentActivity() {
 
         scope.launch {
             try {
-                val saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, trimmed, noteCache()) }
+                val saved = withContext(Dispatchers.IO) {
+                    if (link != null) NotesRepo.createLink(g, fid, body, link, noteCache())
+                    else NotesRepo.create(g, fid, trimmed, noteCache())
+                }
                 notes = notes.filterNot { it.itemId == localId } + saved
                 notes = notes.sortedWith(noteOrder)
-                showUndo("已新建笔记") { trash(saved) }
+                showUndo(if (link != null) "已存进待办" else "已新建笔记") { trash(saved) }
+                applyPendingStatus(localId, saved)
+                if (link != null) resolveLinkAsync(saved)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                pendingStatus.remove(localId)
                 notes = notes.filterNot { it.itemId == localId }
                 // 失败：把文字退回输入框，别让用户白打一遍
                 composerPrefill = trimmed
@@ -1374,6 +1446,7 @@ class MainActivity : ComponentActivity() {
         // 连点时第二下必须基于「当前界面上的状态」，不能用卡片组合时捕获的旧 Note：
         // 否则两下都算成置顶，界面和云端来回打架，看起来就是卡住/延迟。
         val live = notes.firstOrNull { it.itemId == n.itemId } ?: n
+        if (isLocalNote(live)) { showTip("这条还在保存，稍等一下再置顶"); return }
         val want = !live.pinned
         val optimistic = live.copy(
             pinned = want,
@@ -1446,20 +1519,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 临时卡（`local-…`）还没换成云端 id 时用户就点了完成：
+     * 先记下想要的状态并本地翻好，等创建回包后用真身 id 补写。
+     * 不直接写云端 —— `local-` 不是有效 itemId，PUT 必失败，catch 会把卡片放回原处（「滑完又回来」）。
+     */
+    private val pendingStatus = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun isLocalNote(n: Note) = n.itemId.startsWith("local-")
+
+    /** 新建请求回来后，把临时卡期间用户做的状态改动补写到云端。 */
+    private fun applyPendingStatus(localId: String, saved: Note) {
+        val want = pendingStatus.remove(localId) ?: return
+        if (want != saved.status) toggleDone(saved)
+    }
+
     private fun toggleDone(n: Note) {
+        val next = if (n.status >= 1) 0 else 1
+        val now = System.currentTimeMillis()
+        if (isLocalNote(n)) {
+            pendingStatus[n.itemId] = next
+            val optimistic = n.copy(status = next, pinned = false, sort = now, updated = now)
+            notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
+            Diag.mark("toggleDone 临时卡 ${n.itemId.take(12)} -> $next 待补写")
+            return
+        }
         val g = graph ?: return
+        Diag.mark("toggleDone ${n.itemId.take(8)} -> $next")
         // 乐观更新：勾上就先本地改 status（非 0 顺手清置顶，跟 NotesRepo.toggleDone 一致），
         // 列表马上按新分区重排滑过去，不等网络。失败回滚并报错。
         val before = notes
-        val next = if (n.status >= 1) 0 else 1
         val optimistic = n.copy(
             status = next,
             // 和 NotesRepo.toggleDone 保持一致：不管完成还是撤销完成，都清掉陈旧置顶；
             // 否则旧数据里 completed+pinned 的卡会先跳到置顶区，等云端回包再掉回待办区。
             pinned = false,
             // 排序键一起改：乐观更新这一帧就要把它排到目标区第一条，不等云端回包
-            sort = System.currentTimeMillis(),
-            updated = System.currentTimeMillis()
+            sort = now,
+            updated = now
         )
         notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
         markLocalEdit(optimistic)
@@ -1469,11 +1566,13 @@ class MainActivity : ComponentActivity() {
                 markLocalEdit(saved)
                 notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
                 editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+                Diag.mark("toggleDone 成功 ${saved.itemId.take(8)} status=${saved.status}")
                 showUndo(if (saved.status >= 1) "已标记完成" else "已回到待办") {
                     restore(saved, n.status, n.pinned, sort = n.sort)
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                Diag.log("toggleDone 失败 ${n.itemId.take(8)}", t)
                 if (t is ConflictException) {
                     // 412 时 report 已经会拉一次云端；不要先 notes = before 再刷新，
                     // 否则卡片先掉回完成区、刷新后又回待办区，看起来就是「下去又上来」。
@@ -1489,6 +1588,7 @@ class MainActivity : ComponentActivity() {
 
     /** 确认后：移入回收站（status 2），本地列表立刻撤掉这条。 */
     private fun trash(n: Note) {
+        if (isLocalNote(n)) { showTip("这条还在保存，稍等一下再删除"); return }
         val g = graph ?: return
         deleteTarget = null
         scope.launch {
@@ -1525,6 +1625,7 @@ class MainActivity : ComponentActivity() {
 
     /** 改优先级颜色（#RRGGBB，空串=不用颜色）。桌面端读同一字段。 */
     private fun setColor(n: Note, hex: String, silent: Boolean = false) {
+        if (isLocalNote(n)) { showTip("这条还在保存，稍等一下再改颜色"); return }
         val g = graph ?: return
         scope.launch {
             try {

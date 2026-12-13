@@ -64,6 +64,28 @@ object Diag {
         if (f.exists()) f.readText() else null
     }.getOrNull()
 
+    /**
+     * 只返回**当前版本**的崩溃现场。
+     *
+     * 升级后旧版本留下的栈已经不可复现，再每次启动都弹「上次运行异常」只会误导；
+     * 把它归档成 last-old.txt 保留现场，主提示不再出现。
+     */
+    fun lastCrashForCurrentVersion(ctx: Context): String? = runCatching {
+        val f = File(File(ctx.filesDir, "crash"), "last.txt")
+        if (!f.exists()) return@runCatching null
+        val txt = f.readText()
+        val code = Regex("""版本：.*\((\d+)\)""").find(txt)
+            ?.groupValues?.get(1)?.toIntOrNull()
+        if (code != null && code != BuildConfig.VERSION_CODE) {
+            runCatching {
+                File(f.parentFile, "last-old.txt").writeText(txt)
+                f.delete()
+            }
+            return@runCatching null
+        }
+        txt
+    }.getOrNull()
+
     fun clearLastCrash(ctx: Context) {
         runCatching { File(File(ctx.filesDir, "crash"), "last.txt").delete() }
     }

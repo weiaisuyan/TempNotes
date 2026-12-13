@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-12-2852";
+var APPJS_VER = "2026-12-13-2852.1";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */

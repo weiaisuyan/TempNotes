@@ -93,6 +93,8 @@ object LinkPreview {
                 host.endsWith("youtube.com") || host == "youtu.be" -> resolveYouTube(url)
                 host.endsWith("weibo.com") || host.endsWith("weibo.cn") -> resolveWeibo(url)
                 host == "mp.weixin.qq.com" -> resolveWechat(url)
+                host == "v.douyin.com" || host.endsWith("douyin.com") ||
+                    host.endsWith("iesdouyin.com") -> resolveDouyin(url)
                 else -> Resolved(title = fetchGenericTitle(url))
             }
         }.getOrDefault(Resolved())
@@ -191,6 +193,16 @@ object LinkPreview {
     }
 
     /** 微信公众号：页面约 4MB，但标题在开头 20KB 左右，只读前 512KB 就够。 */
+    /**
+     * 抖音没有可匿名访问的标题接口：
+     *  - 短链跳到 iesdouyin 分享页，SSR 的 `_ROUTER_DATA` 里没有 desc/nickname；
+     *  - 再跳到 www.douyin.com 是 404；
+     *  - aweme detail 接口被 ArgusSecurityPlugin 挡住（403 Uifid Not Found）。
+     * 所以这里不做无意义的网络请求，标题/作者由分享文案在 ClipboardLink 里带进来，
+     * 作为 fallback 写进链接卡；纯链接没有文案时卡片就只显示 URL。
+     */
+    private fun resolveDouyin(url: String): Resolved = Resolved()
+
     private fun resolveWechat(url: String): Resolved {
         val html = httpGet(
             url,
