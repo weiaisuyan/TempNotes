@@ -111,6 +111,12 @@ namespace TempNotes2
         /// 现在改成手停下来 320ms 后一次性恢复；期间又开始拖就直接取消，热区保持隐藏。
         /// </summary>
         private bool _settlePending;
+
+        /// <summary>
+        /// 主窗口正在移动/缩放，或刚松手、热区还没恢复。数据层据此「现在不许整表重绘」，
+        /// 等这窗口期过去再补 —— 否则 200 条卡片的重建会正好插在拖动中间。
+        /// </summary>
+        public bool IsOwnerMoving { get { return _ownerMoving || _settlePending; } }
         /// <summary>
         /// 外部文件正被拖进本程序（OLE 拖拽进行中）。
         /// 期间必须把热区全部收起来：它们是 Topmost 的分层窗，会抢掉 OLE 的命中和落点，

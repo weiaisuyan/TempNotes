@@ -20,7 +20,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $proj = Join-Path $root 'src2\TempNotes2.csproj'
 $refs = Join-Path $root '_refs\build\'
+# 安装目录两端不一样（台式机在 LOCALAPPDATA，笔记本在 D:\程序），
+# 按「哪个目录里已经躺着随记.exe」自动选，别再写死一个只对一台机器成立的路径。
 $dist = Join-Path $env:LOCALAPPDATA 'Programs\TempNotes'
+foreach ($c in @($dist, 'D:\程序\TempNotes', 'E:\程序\TempNotes')) {
+    if (Test-Path -LiteralPath (Join-Path $c '随记.exe')) { $dist = $c; break }
+}
 
 # ---- 1) 找 MSBuild ----
 $msb = $null

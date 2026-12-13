@@ -1081,6 +1081,19 @@ namespace TempNotes2
         private System.Windows.Threading.DispatcherTimer _dbFlushTimer;   // 忙态解除后的延迟补刷（等 reorder 先落盘）
         private int _dbPollTick;                             // 轮询计数（窗口不可见时降频）
 
+        // ---- 数据目录「后台探针」（2026-12-13）----
+        // 以前每秒一次的全量扫盘跑在 UI 线程：213 个笔记 + 355 个墓碑，实测 200~250ms/轮，
+        // 用消息探针量到界面每 1.2 秒固定冻一次 —— 拖窗口撞上就甩出去几百像素。
+        // 现在后台线程只算「文件数 + 最新 mtime」的指纹，UI 线程只在指纹真变了时合并一次；
+        // 拖窗口/拖卡片期间一律推迟到松手后，绝不插在拖动中间重建列表。
+        private string _diskStamp;                            // null = 还没建立基线
+        private bool _diskProbeBusy;
+        private bool _diskProbeQueued;
+        private bool _dbReloadPending;                        // 拖动期间探到变化，等松手补
+        private bool _dbPendingTomb;                          // 待补的那次要不要读墓碑
+        private System.Windows.Threading.DispatcherTimer _dbReloadTimer;
+        private DateTime _lastProbeUtc = DateTime.MinValue;
+
         // 只认 notes\ 与 deleted\ 下的 json，根目录其它文件（settings.json、backup\ 里的）不算数据变化。
         private static bool IsDbPath(string path)
         {
@@ -1093,9 +1106,13 @@ namespace TempNotes2
         {
             try
             {
+                // 先给磁盘指纹建个基线：启动时数据刚 Load 完，此刻的磁盘就是内存的现状。
+                // 之后只要指纹没变，一次扫盘都不做。
+                try { _diskStamp = _store.ProbeDiskStamp(); } catch { }
+
                 // 第一个事件立刻刷（体感 0 延迟），随后的连续事件在 200ms 里合并成一次。
                 _dbTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-                _dbTimer.Tick += (s, e2) => { _dbTimer.Stop(); _dbLastFire = DateTime.UtcNow; ReloadFromDisk(log); };
+                _dbTimer.Tick += (s, e2) => { _dbTimer.Stop(); _dbLastFire = DateTime.UtcNow; RequestDiskProbe(); };
 
                 // 兜底轮询：OneDrive 同步时有时会整个替换 notes\ 目录，FileSystemWatcher 挂在旧目录上
                 // 就会悄悄失聪（2026-11-10 用户报「笔记本记的待办台式机一直不出现」就是这种）。
@@ -1111,7 +1128,8 @@ namespace TempNotes2
                         bool visible = false;
                         try { visible = IsVisible && WindowState != WindowState.Minimized; } catch { }
                         if (!visible && (_dbPollTick % 5) != 0) return;
-                        ReloadFromDisk(log);
+                        // 只把「去后台看一眼」排出去；扫盘和解码都不在 UI 线程上发生。
+                        RequestDiskProbe();
                     }
                     catch { }
                 };
@@ -1156,6 +1174,9 @@ namespace TempNotes2
             if (_dbTimer != null) { try { _dbTimer.Stop(); } catch { } _dbTimer = null; }
             if (_dbFlushTimer != null) { try { _dbFlushTimer.Stop(); } catch { } _dbFlushTimer = null; }
             if (_dbPollTimer != null) { try { _dbPollTimer.Stop(); } catch { } _dbPollTimer = null; }
+            if (_dbReloadTimer != null) { try { _dbReloadTimer.Stop(); } catch { } _dbReloadTimer = null; }
+            _dbReloadPending = false;
+            _dbPendingTomb = false;
         }
 
         private void BumpDbTimer()
@@ -1171,7 +1192,7 @@ namespace TempNotes2
                     {
                         _dbTimer.Stop();
                         _dbLastFire = DateTime.UtcNow;
-                        ReloadFromDisk(LogMsg);
+                        RequestDiskProbe();
                     }
                     else
                     {
@@ -1183,23 +1204,134 @@ namespace TempNotes2
             catch { }
         }
 
-        private void ReloadFromDisk(Action<string> log)
+        /// <summary>
+        /// 真正合并磁盘。必须跑在 UI 线程（会改内存里的 Db、再推给页面），
+        /// 所以只在「指纹确认变了」且「用户没在拖/没在编辑」时才调用。
+        /// </summary>
+        private void ReloadFromDisk(Action<string> log, bool includeTombstones = true)
         {
             try
             {
                 if (_store == null || _bridge == null) return;
-                // 用户正在打字 / 拖卡片 / 输入法组词时先别重绘，等松手或失焦后再补一次，
+                // 用户正在打字 / 拖卡片 / 拖窗口时先别重绘，等松手或失焦后再补一次，
                 // 否则光标会被挤走、拖动会被打断。
-                if (_dbBusy) { _dbDeferred = true; return; }
-                if (_store.PullFromDisk())
+                if (_dbBusy || _mvOn)
+                {
+                    _dbDeferred = true;
+                    _dbReloadPending = true;
+                    _dbPendingTomb |= includeTombstones;
+                    return;
+                }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                bool changed = _store.PullFromDisk(includeTombstones);
+                long ms = sw.ElapsedMilliseconds;
+                _dbReloadPending = false;
+                _dbPendingTomb = false;
+                if (changed)
                 {
                     _bridge.PushAll();
                     _bridge.PushState();
                     _bridge.PushTrash();
-                    log("检测到数据目录变化：已合并并重绘（" + _store.Db.Notes.Count + " 条）");
+                    log("检测到数据目录变化：已合并并重绘（" + _store.Db.Notes.Count + " 条）耗时=" + ms + "ms");
+                }
+                else if (ms > 120)
+                {
+                    // 指纹变了但内存没实质变化（mtime 抖动 / 冲突副本被归一）：不重绘，只记一笔。
+                    log("数据目录有抖动但无实质变化（耗时=" + ms + "ms）");
                 }
             }
             catch (Exception ex) { log("合并磁盘失败 " + ex.Message); }
+        }
+
+        /// <summary>
+        /// 让后台线程算一次磁盘指纹。每秒的轮询、文件监听的合并窗口、窗口激活都走这里，
+        /// UI 线程上只做一次 Directory.GetFiles + 取 mtime（几十毫秒），不解 JSON。
+        /// </summary>
+        private void RequestDiskProbe(bool force = false)
+        {
+            if (_store == null) return;
+            // 页面和监听常常同时抖一串事件，150ms 内只放一次，别把线程池排满。
+            if (!force && (DateTime.UtcNow - _lastProbeUtc).TotalMilliseconds < 150) return;
+            if (_diskProbeBusy) { _diskProbeQueued = true; return; }
+            _diskProbeBusy = true;
+            _lastProbeUtc = DateTime.UtcNow;
+            var store = _store;
+            Task.Run(() =>
+            {
+                string stamp = null;
+                try { stamp = store.ProbeDiskStamp(); } catch { }
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _diskProbeBusy = false;
+                        ApplyDiskStamp(stamp);
+                        if (_diskProbeQueued) { _diskProbeQueued = false; RequestDiskProbe(true); }
+                    }));
+                }
+                catch { _diskProbeBusy = false; }
+            });
+        }
+
+        /// <summary>
+        /// 比对指纹。只有真变了才去合并；deleted\ 段没变就不重读那一堆墓碑文件。
+        /// </summary>
+        private void ApplyDiskStamp(string stamp)
+        {
+            if (stamp == null) return;
+            string old = _diskStamp;
+            if (string.Equals(stamp, old, StringComparison.Ordinal)) return;
+            _diskStamp = stamp;
+            // 启动后第一条只是基线：数据刚 Load 过，不必再整表合一次。
+            if (old == null) return;
+            bool tombChanged = false;
+            try
+            {
+                int a = old.IndexOf('|'), b = stamp.IndexOf('|');
+                if (a >= 0 && b >= 0) tombChanged = !string.Equals(old.Substring(a + 1), stamp.Substring(b + 1), StringComparison.Ordinal);
+            }
+            catch { }
+            RequestDbReload(tombChanged);
+        }
+
+        /// <summary>
+        /// 想合并磁盘，但先看用户在不在拖：拖窗口 / 拖卡片 / 热区恢复期一律记成待办，
+        /// 等 WM_EXITSIZEMOVE 之后 350ms 再补。补的时候会再判一次，期间又开始拖就继续等。
+        /// </summary>
+        private void RequestDbReload(bool includeTombstones = true)
+        {
+            if (_store == null || _bridge == null) return;
+            bool moving = _mvOn || (_attDragHost != null && _attDragHost.IsOwnerMoving);
+            if (_dbBusy || moving)
+            {
+                if (!_dbReloadPending) LogMsg("数据目录有变化：正在拖动/编辑，推迟到松手后重绘");
+                _dbReloadPending = true;
+                _dbPendingTomb |= includeTombstones;
+                // 编辑结束没有系统事件，靠 SetUiBusy 里那条 _dbDeferred 补刷；
+                // 拖卡片/热区恢复期也没有事件，靠这个节拍器每 350ms 重试一次。
+                if (_dbBusy) _dbDeferred = true;
+                EnsureDbReloadTimer();
+                try { _dbReloadTimer.Stop(); _dbReloadTimer.Start(); } catch { }
+                return;
+            }
+            ReloadFromDisk(LogMsg, includeTombstones);
+        }
+
+        /// <summary>松手后的「补刷」节拍器：350ms 让 AttDragHost 的 320ms 热区恢复先跑完。</summary>
+        private void EnsureDbReloadTimer()
+        {
+            if (_dbReloadTimer != null) return;
+            _dbReloadTimer = new System.Windows.Threading.DispatcherTimer
+            { Interval = TimeSpan.FromMilliseconds(350) };
+            _dbReloadTimer.Tick += (s, e) =>
+            {
+                try { _dbReloadTimer.Stop(); } catch { }
+                if (!_dbReloadPending) return;
+                // 不清待办标记：真合并成功后由 ReloadFromDisk 清。期间还在拖就继续等，
+                // 也不会每 350ms 重复写一条「推迟」日志。
+                bool tomb = _dbPendingTomb;
+                RequestDbReload(tomb);
+            };
         }
 
         // 网页端 busy 状态变化：放开时把攒下的那次刷新补上。
@@ -1223,7 +1355,8 @@ namespace TempNotes2
                         _dbFlushTimer.Tick += (s2, e2) =>
                         {
                             try { _dbFlushTimer.Stop(); } catch { }
-                            ReloadFromDisk(LogMsg);
+                            // 走统一入口：如果这时又开始拖窗口，会再往后推，不会插进拖动里。
+                            RequestDbReload(_dbPendingTomb);
                         };
                     }
                     _dbFlushTimer.Start();
@@ -1388,20 +1521,11 @@ namespace TempNotes2
                 // v2810：数据是「一条笔记一个文件」，改成实时监听目录，不再只等窗口激活。
                 StartDbWatcher(log);
 
-                // 两机共用一个 OneDrive 目录时：切回本窗口就拉一次磁盘，别一直用启动时那份旧数据。
-                // 只合并、不强制覆盖（同 id 取 UpdatedAt 新的），删除不同步（本期已知取舍）。
+                // 两机共用一个 OneDrive 目录时：切回本窗口就探一次磁盘指纹（后台线程扫），
+                // 真有变化才合并。以前这里每次都同步全量 PullFromDisk()，切窗口就卡一下。
                 Activated += (s5, e5) =>
                 {
-                    try
-                    {
-                        if (_store.PullFromDisk())
-                        {
-                            _bridge.PushAll();
-                            _bridge.PushState();
-                            _bridge.PushTrash();
-                            log("磁盘数据有更新：已按 id 合并并重绘");
-                        }
-                    }
+                    try { RequestDiskProbe(true); }
                     catch (Exception ex5) { log("合并磁盘失败 " + ex5.Message); }
                 };
 
@@ -1937,6 +2061,12 @@ namespace TempNotes2
                     long avg = _mvFrames > 1 ? _mvGapSum / (_mvFrames - 1) : 0;
                     LogMsg("拖窗 " + dur + "ms 移动帧=" + _mvFrames + " 平均=" + avg +
                            "ms 最大=" + _mvMaxGap + "ms 最大滞后=" + _mvMaxLag + "px");
+                }
+                // 拖动期间探到的数据变化，等热区恢复（320ms）之后再合并，绝不插在拖动里。
+                if (_dbReloadPending)
+                {
+                    EnsureDbReloadTimer();
+                    try { _dbReloadTimer.Stop(); _dbReloadTimer.Start(); } catch { }
                 }
             }
             else if (msg == WM_POWERBROADCAST &&

@@ -1098,14 +1098,19 @@ namespace TempNotes
             return PullFromDiskCore(false, force);
         }
 
-        private bool PullFromDiskCore(bool writeBack, bool force = false)
+        private bool PullFromDiskCore(bool writeBack, bool force = false, bool includeTombstones = true)
         {
             bool changed = false;
             try
             {
-                // 1) 墓碑：另一台永久删除的，本机也要消失（这是旧版做不到的）
-                var diskTomb = ReadTombstoneFiles();
+                // 1) 墓碑：另一台永久删除的，本机也要消失（这是旧版做不到的）。
+                //    deleted\ 没变时（includeTombstones=false）不重开那几百个墓碑文件，
+                //    直接用内存里已应用的墓碑做「已删不复活」的判断。
+                var diskTomb = includeTombstones ? ReadTombstoneFiles() : new List<Tombstone>();
                 var tombIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!includeTombstones && Db.Deleted != null)
+                    foreach (var t in Db.Deleted)
+                        if (t != null && !string.IsNullOrEmpty(t.Id)) tombIds.Add(t.Id);
                 foreach (var t in diskTomb)
                     if (t != null && !string.IsNullOrEmpty(t.Id)) tombIds.Add(t.Id);
                 if (diskTomb.Count > 0)
@@ -1205,15 +1210,43 @@ namespace TempNotes
         }
 
         /// <summary>外面（窗口激活 / 文件监听）用：磁盘有新东西就并进内存并落盘，返回是否有变化。</summary>
-        public bool PullFromDisk()
+        public bool PullFromDisk(bool includeTombstones = true)
         {
             bool changed;
             // v2845：运行期也清冲突副本。以前只在 Store 构造时扫一次，运行中同步下来的
             // <id>-<机器名>.json 要等到下次启动才处理 —— 中间这段时间两份同 id 并存。
             // 归一出来的新版会被紧随其后的 PullFromDiskCore 在同一轮里读进内存。
             try { SweepConflictCopies(); } catch { }
-            try { changed = PullFromDiskCore(true); } catch { return false; }
+            try { changed = PullFromDiskCore(true, false, includeTombstones); } catch { return false; }
             return changed;
+        }
+
+        /// <summary>
+        /// 只读文件系统的轻量指纹：文件数 + 最新 mtime，不解 JSON、不碰任何内存状态。
+        /// 专供后台线程每秒调一次 —— 以前这一步（连同几百个墓碑全量反序列化）跑在 UI 线程上，
+        /// 实测每 1.2 秒把界面冻 200~250ms，拖窗口正好撞上就掉队。
+        /// 返回 "笔记数:最新mtime|墓碑数:最新mtime"；出错返回 "err"，下一次探测自愈。
+        /// </summary>
+        public string ProbeDiskStamp()
+        {
+            return StampOfDir(NotesDir) + "|" + StampOfDir(DeletedDir);
+        }
+
+        private static string StampOfDir(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return "0:0";
+                var files = Directory.GetFiles(dir, "*.json");
+                long max = 0;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    long t = File.GetLastWriteTimeUtc(files[i]).Ticks;
+                    if (t > max) max = t;
+                }
+                return files.Length + ":" + max;
+            }
+            catch { return "err"; }
         }
 
         public void SaveSettings()
