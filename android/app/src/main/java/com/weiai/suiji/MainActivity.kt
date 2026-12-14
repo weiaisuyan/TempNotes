@@ -45,6 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
 
@@ -54,6 +55,13 @@ class MainActivity : ComponentActivity() {
     /** 批量清理的持久队列（v2852）：先落盘再改界面，杀进程后可续跑。 */
     private val cleanQueue by lazy { CleanQueue(this) }
     private var cleanJob: Job? = null
+
+    /**
+     * 拖动排序的持久队列（0.9.139）。排序是唯一「本地改了、云端没写上、刷新就丢」的乐观改动，
+     * 落盘后由 [kickSortWorker] 在松手 / 刷新回包 / 回前台时补写。
+     */
+    private val sortQueue by lazy { SortQueue(this) }
+    private var sortJob: Job? = null
     /** 撤销时挡掉后台：进了这个集合的 id 不再写云端、也不回填回收站。 */
     private val cleanCancelled = java.util.Collections.synchronizedSet(HashSet<String>())
     /** 已经确认写进云端的 id：撤销只需要把这些改回去。 */
@@ -660,7 +668,10 @@ class MainActivity : ComponentActivity() {
         maybeAutoRefresh()
         // 清理队列只要还非空就继续补（断网时这里失败也无所谓，队列还在）
         if (phase == Phase.READY && lastSyncAt > 0L) {
-            graph?.let { if (cleanQueue.ids().isNotEmpty()) kickCleanWorker(it) }
+            graph?.let { g ->
+                if (cleanQueue.ids().isNotEmpty()) kickCleanWorker(g)
+                if (sortQueue.size() > 0) kickSortWorker(g, showResult = false)
+            }
         }
         maybeApplyShare()
     }
@@ -1091,13 +1102,13 @@ class MainActivity : ComponentActivity() {
         val result = NotesRepo.load(g, fid, noteCache(), notes + trashNotes) { partial, loaded, total ->
             if (live) {
                 // 首屏/收件箱首次加载才边到边显示
-                notes = hidePendingClean(applyLocalEdits(partial.filter { it.status < 2 }))
+                notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(partial.filter { it.status < 2 })))
                 trashNotes = withPendingTrash(partial.filter { it.status >= 2 }.sortedWith(trashOrder))
                 syncLoaded = loaded
                 syncTotal = total
             }
         }
-        notes = hidePendingClean(applyLocalEdits(result.notes.filter { it.status < 2 }))
+        notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(result.notes.filter { it.status < 2 })))
         trashNotes = withPendingTrash(result.notes.filter { it.status >= 2 }.sortedWith(trashOrder))
         backfillLinkTitles()
         // 记下这次服务器真实返回的 id 集合：下次冷启动只铺这些缓存，
@@ -1129,6 +1140,9 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.IO) { oauth.saveEmail(label) }
             }
         }
+
+        // 上次没写完的排序：列表回来了就能补（静默跑，成功了不打扰）
+        if (sortQueue.size() > 0) kickSortWorker(g, showResult = false)
 
         // 上次「清理已完成」没走完：界面已经按队列藏好，这里接着清（幂等，成功的会自己出队）
         val pendingClean = cleanQueue.ids().size
@@ -1422,6 +1436,8 @@ class MainActivity : ComponentActivity() {
     // 置顶连点合并：desired = 用户最后想要的状态，confirmed = 云端最后确认的状态，busy = 当前正在写的卡
     private val pinDesired = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val pinConfirmed = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** 点击前的 sort：写失败回滚要连排序键一起还原。 */
+    private val pinSortBefore = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val pinBusy = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private fun markLocalEdit(n: Note, ttlMs: Long = 8_000L) {
@@ -1462,6 +1478,8 @@ class MainActivity : ComponentActivity() {
             restore(optimistic, live.status, live.pinned, sort = live.sort)
         }
         pinDesired[live.itemId] = want
+        // 记下点击前的 sort：写失败回滚时要连排序键一起还原，否则卡片虽然取消置顶却还停在区首
+        pinSortBefore.putIfAbsent(live.itemId, live.sort)
         if (pinBusy.add(live.itemId)) {
             scope.launch { pinWorker(g, live.itemId) }
         }
@@ -1493,14 +1511,19 @@ class MainActivity : ComponentActivity() {
                     // 期望又变了：回包先不贴界面（否则会闪回旧状态），继续下一轮
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    report(t)
+                    val fatal = writeFailed("置顶", t, id)
+                    // 乐观改动挂在 localEdits 里 30 秒：不清掉，接下来几秒的刷新会把它又盖回来，
+                    // 看起来「置顶成功」，云端其实没写
+                    clearLocalEdit(id)
                     // 回滚到最近确认过的状态；没有确认过就回到点击前
                     val conf = pinConfirmed[id] ?: !want
+                    val sortBefore = pinSortBefore[id]
                     notes.firstOrNull { it.itemId == id }?.let { c ->
-                        val back = c.copy(pinned = conf)
+                        val back = c.copy(pinned = conf, sort = sortBefore ?: c.sort)
                         notes = notes.map { if (it.itemId == back.itemId) back else it }.sortedWith(noteOrder)
+                        editor?.let { st -> if (st.note?.itemId == back.itemId) editor = st.copy(note = back) }
                     }
-                    showTip("置顶没写进云端，已还原")
+                    if (!fatal) showTip("置顶没写进云端，已还原")
                     pinDesired.remove(id)
                     return
                 }
@@ -1515,6 +1538,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 pinDesired.remove(id)
                 pinConfirmed.remove(id)
+                pinSortBefore.remove(id)
             }
         }
     }
@@ -1548,7 +1572,6 @@ class MainActivity : ComponentActivity() {
         Diag.mark("toggleDone ${n.itemId.take(8)} -> $next")
         // 乐观更新：勾上就先本地改 status（非 0 顺手清置顶，跟 NotesRepo.toggleDone 一致），
         // 列表马上按新分区重排滑过去，不等网络。失败回滚并报错。
-        val before = notes
         val optimistic = n.copy(
             status = next,
             // 和 NotesRepo.toggleDone 保持一致：不管完成还是撤销完成，都清掉陈旧置顶；
@@ -1572,15 +1595,24 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                Diag.log("toggleDone 失败 ${n.itemId.take(8)}", t)
+                val fatal = writeFailed("完成/撤销", t, n.itemId)
+                // 乐观改动还挂在 localEdits 里（8 秒）：不清掉的话，这几秒内任何一次刷新
+                // 都会把「没写成功」的状态又盖回界面，看起来像成功了。
+                clearLocalEdit(n.itemId)
                 if (t is ConflictException) {
-                    // 412 时 report 已经会拉一次云端；不要先 notes = before 再刷新，
-                    // 否则卡片先掉回完成区、刷新后又回待办区，看起来就是「下去又上来」。
+                    // 412 时 report 已经会拉一次云端；不要先改本地再刷新，否则卡片先掉回完成区、
+                    // 刷新后又回待办区，看起来就是「下去又上来」。
                     report(t)
                 } else {
-                    notes = before
-                    report(t)
-                    showTip("状态没写进云端，已还原")
+                    // 只回滚这一条：以前恢复整表快照，会把失败期间已经落地的其它改动一起抹掉
+                    notes = notes.map { cur ->
+                        if (cur.itemId != n.itemId) cur
+                        else cur.copy(status = n.status, pinned = n.pinned, sort = n.sort, updated = n.updated)
+                    }.sortedWith(noteOrder)
+                    if (!fatal) {
+                        report(t)
+                        showTip("状态没写进云端，已还原")
+                    }
                 }
             }
         }
@@ -1904,6 +1936,15 @@ class MainActivity : ComponentActivity() {
             busy = true
             var ok = 0
             var fail = 0
+            var authGone = false
+            val reasons = HashMap<String, Int>()
+            fun markFail(x: Throwable, id: String): Boolean {
+                fail++
+                val r = why(x)
+                reasons[r] = (reasons[r] ?: 0) + 1
+                if (writeFailed("清空回收站", x, id)) authGone = true
+                return authGone
+            }
             try {
                 val folder = deletedFolderId(g)
                 val b = withContext(Dispatchers.IO) { blobsFolder(g) }
@@ -1914,12 +1955,12 @@ class MainActivity : ComponentActivity() {
                         ok++
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        fail++
+                        if (markFail(t, n.itemId)) break
                     }
                 }
                 // 附件逐条走：一条失败不影响后面的，最后统一报数
                 val gone = HashSet<String>()
-                for (t in attTargets) {
+                if (!authGone) for (t in attTargets) {
                     val key = "${t.note.itemId}/${t.att.name}"
                     if (!gone.add(key)) continue
                     try {
@@ -1931,13 +1972,14 @@ class MainActivity : ComponentActivity() {
                         ok++
                     } catch (x: Throwable) {
                         if (x is CancellationException) throw x
-                        fail++
+                        if (markFail(x, t.note.itemId)) break
                     }
                 }
-                when {
+                if (!authGone) when {
                     fail == 0 -> showTip("回收站已清空（$ok 项）")
-                    ok == 0 -> banner = "清空失败：" + (targets.size + attTargets.size) + " 项都没删掉，检查网络后重试"
-                    else -> banner = "已清 $ok 项，$fail 项没删掉，可重试"
+                    ok == 0 -> banner = "清空失败：" + (targets.size + attTargets.size) +
+                        " 项都没删掉（${topReason(reasons)}），检查网络后重试"
+                    else -> banner = "已清 $ok 项，$fail 项没删掉（${topReason(reasons)}），可重试"
                 }
             } finally {
                 busy = false
@@ -1970,12 +2012,15 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             busy = true
             var ok = 0
-            var fail = 0
+            var authGone = false
+            val reasons = HashMap<String, Int>()
+            val failedIds = HashSet<String>()
             try {
                 // 批量完成也按「目标区最上面」排：给每条一个递减的排序键，
                 // 处理到的那条就压在前一条上面，整批整齐地落在区首，不会散回创建时间里
                 val base = System.currentTimeMillis() + targets.size
                 for ((idx, n) in targets.withIndex()) {
+                    if (authGone) break
                     try {
                         val saved = withContext(Dispatchers.IO) {
                             NotesRepo.setStatus(g, n, status, noteCache(), sort = base - idx)
@@ -1984,13 +2029,22 @@ class MainActivity : ComponentActivity() {
                         ok++
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        fail++
+                        failedIds.add(n.itemId)
+                        val r = why(t)
+                        reasons[r] = (reasons[r] ?: 0) + 1
+                        if (writeFailed("批量改状态", t, n.itemId)) authGone = true
                     }
                 }
                 notes = notes.sortedWith(noteOrder)
+                // 不管停没停都退出多选：停在多选态里又跳去登录页，回来会看到一个空的选中态
                 exitBatch()
-                if (fail == 0) showTip("$op（$ok 条）")
-                else banner = "$op $ok 条，$fail 条失败，可重试"
+                if (!authGone) {
+                    when {
+                        failedIds.isEmpty() -> showTip("$op（$ok 条）")
+                        ok == 0 -> banner = "${op}没成功（${topReason(reasons)}），检查网络后重试"
+                        else -> banner = "$op $ok 条，${failedIds.size} 条失败（${topReason(reasons)}），可重试"
+                    }
+                }
             } finally {
                 busy = false
             }
@@ -2005,9 +2059,12 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             busy = true
             var ok = 0
-            var fail = 0
+            var authGone = false
+            val reasons = HashMap<String, Int>()
+            val failedIds = HashSet<String>()
             try {
                 for (n in targets) {
+                    if (authGone) break
                     try {
                         val saved = withContext(Dispatchers.IO) {
                             NotesRepo.setColor(g, n, hex, noteCache())
@@ -2016,13 +2073,22 @@ class MainActivity : ComponentActivity() {
                         ok++
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        fail++
+                        failedIds.add(n.itemId)
+                        val r = why(t)
+                        reasons[r] = (reasons[r] ?: 0) + 1
+                        if (writeFailed("批量改颜色", t, n.itemId)) authGone = true
                     }
                 }
+                // 不管停没停都退出多选：停在多选态里又跳去登录页，回来会看到一个空的选中态
                 exitBatch()
-                val what = if (hex.isBlank()) "已取消颜色" else "已设置颜色"
-                if (fail == 0) showTip("$what（$ok 条）")
-                else banner = "$what $ok 条，$fail 条失败，可重试"
+                if (!authGone) {
+                    val what = if (hex.isBlank()) "已取消颜色" else "已设置颜色"
+                    when {
+                        failedIds.isEmpty() -> showTip("$what（$ok 条）")
+                        ok == 0 -> banner = "${what}没成功（${topReason(reasons)}），检查网络后重试"
+                        else -> banner = "$what $ok 条，${failedIds.size} 条失败（${topReason(reasons)}），可重试"
+                    }
+                }
             } finally {
                 busy = false
             }
@@ -2037,11 +2103,14 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             busy = true
             var ok = 0
-            var fail = 0
+            var authGone = false
+            val reasons = HashMap<String, Int>()
+            val failedIds = HashSet<String>()
             // 记住每条原来的 status / pinned：撤销要回原样，不能一律当待办
             val moved = ArrayList<Triple<Note, Int, Boolean>>()
             try {
                 for (n in targets) {
+                    if (authGone) break
                     try {
                         val saved = withContext(Dispatchers.IO) {
                             NotesRepo.moveToTrash(g, n, noteCache())
@@ -2052,22 +2121,35 @@ class MainActivity : ComponentActivity() {
                         ok++
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        fail++
+                        failedIds.add(n.itemId)
+                        val r = why(t)
+                        reasons[r] = (reasons[r] ?: 0) + 1
+                        if (writeFailed("批量移入回收站", t, n.itemId)) authGone = true
                     }
                 }
+                // 不管停没停都退出多选：停在多选态里又跳去登录页，回来会看到一个空的选中态
                 exitBatch()
-                if (fail > 0) banner = "已移入回收站 $ok 条，$fail 条失败，可重试"
-                else showUndo("已移入回收站（$ok 条）") {
-                    // 撤销：把这一批都改回原状态并放回列表
-                    scope.launch {
-                        moved.forEach { (m, st, pin) ->
-                            runCatching {
-                                withContext(Dispatchers.IO) {
-                                    NotesRepo.restore(g, m, st, pin, cacheDir = noteCache())
+                if (!authGone) {
+                    if (failedIds.isNotEmpty()) {
+                        banner = if (ok == 0) "移入回收站没成功（${topReason(reasons)}），检查网络后重试"
+                        else "已移入回收站 $ok 条，${failedIds.size} 条失败（${topReason(reasons)}），可重试"
+                    } else showUndo("已移入回收站（$ok 条）") {
+                        // 撤销：把这一批都改回原状态并放回列表
+                        scope.launch {
+                            var lost = 0
+                            moved.forEach { (m, st, pin) ->
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        NotesRepo.restore(g, m, st, pin, cacheDir = noteCache())
+                                    }
+                                }.onFailure {
+                                    lost++
+                                    WriteLog.note(this@MainActivity, "撤销移入回收站", m.itemId, it)
                                 }
                             }
+                            if (phase == Phase.READY) refresh()
+                            if (lost > 0) banner = "撤销有 $lost 条没写回云端，刷新后按云端显示"
                         }
-                        refresh()
                     }
                 }
             } finally {
@@ -2332,34 +2414,126 @@ class MainActivity : ComponentActivity() {
         }
         notes = touched.sortedWith(noteOrder)
 
-        scope.launch {
-            busy = true
+        // 先落盘再写：排序没有回滚，写不上就刷新跳回去，只有队列能把这次拖动的结果留住
+        sortQueue.put(changes, now)
+        kickSortWorker(g, showResult = true)
+    }
+
+    /**
+     * 把排序队列写回云端：6 路并发，成功的出队、失败的留队列等下次。
+     *
+     * showResult 只在用户松手那一刻传 true：失败要当场说清「没写进云端、已排队」；
+     * 回前台 / 刷新回包触发的补写静默跑 —— 成了不用说，没成也不用在打开 App 时糊一条红条。
+     */
+    private fun kickSortWorker(g: GraphClient, showResult: Boolean = false) {
+        if (sortJob?.isActive == true) return
+        if (sortQueue.size() == 0) return
+        sortJob = scope.launch {
             var ok = 0
-            var fail = 0
+            var stop = false
+            val reasons = HashMap<String, Int>()
+            val failed = HashSet<String>()
             try {
-                val items = changes.entries.toList()
-                items.chunked(6).forEach { chunk ->
-                    chunk.map { (itemId, v) ->
-                        async(Dispatchers.IO) {
-                            val n = notes.firstOrNull { it.itemId == itemId } ?: return@async false
-                            if (runCatching { NotesRepo.setSort(g, n, v, noteCache()) }.isSuccess) {
-                                true
+                val dropped = sortQueue.prune()
+                if (dropped > 0) Diag.mark("排序队列丢弃过期 $dropped 条")
+                // 最多两轮：第二轮是给网络抖动的一次机会（底层 writeEdit 自己还会对 429/5xx 退避重试）
+                for (round in 0 until 2) {
+                    val items = sortQueue.all()
+                    if (items.isEmpty() || stop) break
+                    if (round > 0) delay(600)
+                    for (chunk in items.chunked(6)) {
+                        if (stop) break
+                        val results = coroutineScope {
+                            chunk.map { item ->
+                                async(Dispatchers.IO) {
+                                    val n = notes.firstOrNull { it.itemId == item.id }
+                                        ?: return@async SortWrite(item, null, null)
+                                    try {
+                                        SortWrite(item, NotesRepo.setSort(g, n, item.sort, noteCache()), null)
+                                    } catch (t: Throwable) {
+                                        if (t is CancellationException) throw t
+                                        SortWrite(item, null, t)
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        for (r in results) {
+                            val err = r.err
+                            // 列表里暂时没有这条（被删/在回收站）：不算失败，留着等下次刷新再认
+                            if (err == null && r.saved == null) continue
+                            if (err == null) {
+                                // 期间用户又拖了这条：队列里已是新值，removeIfSame 不会误删
+                                if (!sortQueue.removeIfSame(r.item.id, r.item.sort)) continue
+                                ok++
+                                failed.remove(r.item.id)
+                                val saved = r.saved!!
+                                notes = notes.map { cur ->
+                                    when {
+                                        cur.itemId != r.item.id -> cur
+                                        cur.sort == r.item.sort -> saved
+                                        // 又拖过了：只同步 eTag，本地新顺序和它的队列条目都留着
+                                        else -> cur.copy(eTag = saved.eTag)
+                                    }
+                                }.sortedWith(noteOrder)
                             } else {
-                                // 一次网络抖动/412 不该让整次排序报「1 条失败」：等半秒再来一次
-                                delay(500)
-                                val n2 = notes.firstOrNull { it.itemId == itemId } ?: return@async false
-                                runCatching { NotesRepo.setSort(g, n2, v, noteCache()) }.isSuccess
+                                failed.add(r.item.id)
+                                val reason = why(err)
+                                reasons[reason] = (reasons[reason] ?: 0) + 1
+                                if (writeFailed("拖动排序", err, r.item.id)) {
+                                    stop = true
+                                } else if (err is ApiException && err.code == 404) {
+                                    // 云端已经没有这条：再排队也写不上，出队
+                                    sortQueue.removeIfSame(r.item.id, r.item.sort)
+                                    failed.remove(r.item.id)
+                                } else {
+                                    sortQueue.bump(r.item.id, r.item.sort)
+                                }
                             }
                         }
-                    }.awaitAll().forEach { if (it) ok++ else fail++ }
+                    }
                 }
-                // 松手自动保存是「顺手做完」，不弹提示条；只有失败才报
-                if (fail > 0) banner = "顺序已保存 $ok 条，$fail 条失败，下拉刷新会显示云端真实顺序"
             } finally {
-                busy = false
+                sortJob = null
+            }
+            val fail = failed.size
+            if (fail > 0 && showResult && !stop) {
+                val tail = if (sortQueue.size() > 0) "，已排队，联网后自动补写" else ""
+                banner = "顺序已保存 $ok 条，$fail 条没写进云端（${topReason(reasons)}）$tail"
             }
         }
     }
+
+    private data class SortWrite(val item: SortQueue.Item, val saved: Note?, val err: Throwable?)
+
+    /**
+     * 刷新回来的云端顺序先让位给还没写成功的本地排序。
+     *
+     * 不做这一步，队列虽然会补写，但每次刷新都会先把卡片弹回云端旧位置、写成功后再跳回来，
+     * 用户看到的就是「保存了又没保存」。rawJson 一起改：否则接下来改颜色这类写操作
+     * 会把旧 sort 又带回去。
+     */
+    private fun applyQueuedSorts(list: List<Note>): List<Note> {
+        if (sortQueue.size() == 0) return list
+        val now = System.currentTimeMillis()
+        val live = sortQueue.all()
+            .filter { now - it.at <= SortQueue.MAX_AGE }
+            .associate { it.id to it.sort }
+        if (live.isEmpty()) return list
+        var hit = 0
+        val out = list.map { n ->
+            val v = live[n.itemId] ?: return@map n
+            if (v == n.sort) return@map n
+            hit++
+            n.copy(sort = v, rawJson = withSort(n.rawJson, v))
+        }
+        if (hit == 0) return out
+        Diag.mark("排序队列覆盖本地 $hit 条")
+        return out.sortedWith(noteOrder)
+    }
+
+    /** 把 rawJson 里的 sort 改成 v；解析失败就原样返回，不因为补一条顺序把整条笔记弄坏。 */
+    private fun withSort(raw: String, v: Long): String =
+        runCatching { JSONObject(raw).put("sort", v).toString() }.getOrDefault(raw)
 
     /* ------------------------------ 系统分享进来 ------------------------------ */
 
@@ -3039,16 +3213,16 @@ class MainActivity : ComponentActivity() {
         val g = graph ?: return
         val fid = folderId
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    NotesRepo.saveLabels(g, fid, NotesRepo.Labels(names, labels.order))
-                }.getOrDefault(false)
+            val r = withContext(Dispatchers.IO) {
+                runCatching { NotesRepo.saveLabels(g, fid, NotesRepo.Labels(names, labels.order)) }
             }
-            if (ok) {
+            r.exceptionOrNull()?.let { if (writeFailed("保存分类名", it)) return@launch }
+            if (r.getOrDefault(false)) {
                 labels = labels.copy(names = names)
                 showTip("分类名字已保存，桌面端会同步")
             } else {
-                showTip("保存失败，检查网络后再试")
+                val reason = r.exceptionOrNull()?.let { why(it) } ?: "云端没接受这份分类名"
+                showTip("保存失败（$reason），检查网络后再试")
             }
         }
     }
@@ -3059,12 +3233,12 @@ class MainActivity : ComponentActivity() {
         val fid = folderId
         val names = labels.names
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
+            val r = withContext(Dispatchers.IO) {
                 runCatching { NotesRepo.saveLabels(g, fid, NotesRepo.Labels(names, order)) }
-                    .getOrDefault(false)
             }
-            if (ok) labels = labels.copy(order = order)
-            else showTip("排序没存上，检查网络后再试")
+            r.exceptionOrNull()?.let { if (writeFailed("保存分类排序", it)) return@launch }
+            if (r.getOrDefault(false)) labels = labels.copy(order = order)
+            else showTip("排序没存上（${r.exceptionOrNull()?.let { why(it) } ?: "云端没接受"}），检查网络后再试")
         }
     }
 
@@ -3552,6 +3726,44 @@ class MainActivity : ComponentActivity() {
             phase = Phase.LOGIN
         }
     }
+
+    /**
+     * 逐条写云端时的统一失败收口：留一条可查记录（logcat + files/log/write-fail.log），
+     * 登录失效立刻回登录页并让整批停下 —— 以前这些循环只把异常吞成「N 条失败」，
+     * 用户看到失败却不知道是限流、断网还是要重新登录，事后也无从查证。
+     *
+     * @return true = 这条失败是「别再继续」的级别（登录已失效）
+     */
+    private fun writeFailed(where: String, t: Throwable, id: String = ""): Boolean {
+        if (t is CancellationException) throw t
+        WriteLog.note(this, where, id, t)
+        Diag.log("$where 失败", t)
+        val authGone = t is AuthExpiredException || (t is ApiException && t.code == 401)
+        if (authGone) report(t)
+        return authGone
+    }
+
+    /** 失败原因的一句话：给横幅用，比 friendly() 短，不带处置建议。 */
+    private fun why(t: Throwable): String = when {
+        t is ApiException -> when (t.code) {
+            401 -> "登录过期"
+            403 -> "授权不足"
+            404 -> "云端已找不到这条"
+            429 -> "微软在限流"
+            in 500..599 -> "微软服务器 ${t.code}"
+            else -> "HTTP ${t.code}"
+        }
+        t is AuthExpiredException -> "登录过期"
+        t is ConflictException -> "云端版本已变"
+        t is java.net.SocketTimeoutException -> "网络超时"
+        isDnsFailure(t) -> "域名解析失败"
+        isTransientNet(t) -> "网络断开或超时"
+        else -> (t.message ?: t.javaClass.simpleName).replace('\n', ' ').take(40)
+    }
+
+    /** 一批失败里出现最多的那个原因（一条记录都没有时给个兜底）。 */
+    private fun topReason(reasons: Map<String, Int>): String =
+        reasons.maxByOrNull { it.value }?.key ?: "原因不明"
 
     /** 统一错误出口：冲突（412）时顺手刷新一遍，让列表回到云端最新状态。 */
     private fun report(t: Throwable, toBanner: Boolean = true) {
