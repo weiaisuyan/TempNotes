@@ -1084,7 +1084,7 @@ namespace TempNotes2
         // ---- 数据目录「后台探针」（2026-12-13）----
         // 以前每秒一次的全量扫盘跑在 UI 线程：213 个笔记 + 355 个墓碑，实测 200~250ms/轮，
         // 用消息探针量到界面每 1.2 秒固定冻一次 —— 拖窗口撞上就甩出去几百像素。
-        // 现在后台线程只算「文件数 + 最新 mtime」的指纹，UI 线程只在指纹真变了时合并一次；
+        // 现在后台线程只算「文件数 + 文件名/mtime 摘要」的指纹，UI 线程只在指纹真变了时合并一次；
         // 拖窗口/拖卡片期间一律推迟到松手后，绝不插在拖动中间重建列表。
         private string _diskStamp;                            // null = 还没建立基线
         private bool _diskProbeBusy;
@@ -1092,6 +1092,9 @@ namespace TempNotes2
         private bool _dbReloadPending;                        // 拖动期间探到变化，等松手补
         private bool _dbPendingTomb;                          // 待补的那次要不要读墓碑
         private System.Windows.Threading.DispatcherTimer _dbReloadTimer;
+        private System.Windows.Threading.DispatcherTimer _cloudRetryTimer;   // 云端占位文件落地后的补合并
+        private int _cloudRetryAttempt;
+        private bool _cloudRetryExhausted;
         private DateTime _lastProbeUtc = DateTime.MinValue;
 
         // 只认 notes\ 与 deleted\ 下的 json，根目录其它文件（settings.json、backup\ 里的）不算数据变化。
@@ -1109,6 +1112,8 @@ namespace TempNotes2
                 // 先给磁盘指纹建个基线：启动时数据刚 Load 完，此刻的磁盘就是内存的现状。
                 // 之后只要指纹没变，一次扫盘都不做。
                 try { _diskStamp = _store.ProbeDiskStamp(); } catch { }
+                // 启动 Load 时如果碰到云端占位文件，它落地后 mtime/指纹都不会变，这里主动补试。
+                try { if (_store.TakeCloudSkipPending()) ScheduleCloudRetry(); } catch { }
 
                 // 第一个事件立刻刷（体感 0 延迟），随后的连续事件在 200ms 里合并成一次。
                 _dbTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
@@ -1224,6 +1229,8 @@ namespace TempNotes2
                 }
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 bool changed = _store.PullFromDisk(includeTombstones);
+                bool cloudSkipped = false;
+                try { cloudSkipped = _store.TakeCloudSkipPending(); } catch { }
                 long ms = sw.ElapsedMilliseconds;
                 _dbReloadPending = false;
                 _dbPendingTomb = false;
@@ -1239,8 +1246,53 @@ namespace TempNotes2
                     // 指纹变了但内存没实质变化（mtime 抖动 / 冲突副本被归一）：不重绘，只记一笔。
                     log("数据目录有抖动但无实质变化（耗时=" + ms + "ms）");
                 }
+                if (cloudSkipped) ScheduleCloudRetry(); else ResetCloudRetry();
             }
             catch (Exception ex) { log("合并磁盘失败 " + ex.Message); }
+        }
+
+        /// <summary>
+        /// 合并时碰到云端占位文件（OneDrive 还没落地）：mtime 和目录指纹都不会再变，
+        /// 落地后没有任何事件能唤醒合并。这里按 2/5/10/20/30/60 秒退避补试，最多 8 次；
+        /// 试到就停，等下次数据变化或重启。不改数据、不联网，只是重读本地文件。
+        /// </summary>
+        private void ScheduleCloudRetry()
+        {
+            try
+            {
+                if (_cloudRetryTimer != null || _cloudRetryExhausted) return;
+                int[] secs = { 2, 5, 10, 20, 30, 60, 60, 60 };
+                if (_cloudRetryAttempt >= secs.Length)
+                {
+                    _cloudRetryExhausted = true;
+                    LogMsg("云端占位文件仍未落地，已停止自动重试；等下次数据变化或重启再合并");
+                    return;
+                }
+                int s = secs[_cloudRetryAttempt];
+                _cloudRetryAttempt++;
+                _cloudRetryTimer = new System.Windows.Threading.DispatcherTimer
+                { Interval = TimeSpan.FromSeconds(s) };
+                _cloudRetryTimer.Tick += (a, b) =>
+                {
+                    try { _cloudRetryTimer.Stop(); } catch { }
+                    _cloudRetryTimer = null;
+                    RequestDbReload(false);
+                };
+                _cloudRetryTimer.Start();
+                LogMsg("有云端占位文件未落地，" + s + " 秒后补合并（第 " + _cloudRetryAttempt + "/" + secs.Length + " 次）");
+            }
+            catch { }
+        }
+
+        private void ResetCloudRetry()
+        {
+            _cloudRetryAttempt = 0;
+            _cloudRetryExhausted = false;
+            if (_cloudRetryTimer != null)
+            {
+                try { _cloudRetryTimer.Stop(); } catch { }
+                _cloudRetryTimer = null;
+            }
         }
 
         /// <summary>

@@ -29,6 +29,7 @@ foreach ($c in @($dist, 'D:\程序\TempNotes', 'E:\程序\TempNotes')) {
 
 # ---- 1) 找 MSBuild ----
 $msb = $null
+$fwMsb = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe'
 $candidates = @(
     'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe',
     'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe',
@@ -37,7 +38,7 @@ $candidates = @(
     'C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe',
     # .NET Framework 4.x 自带的 MSBuild：本机没装 Visual Studio 时靠这个（只有 MSB3644 警告，
     # 引用程序集回落到 _refs\build\ 或 GAC）。放最后兜底 —— VS 那套功能更全，有就优先用。
-    (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe')
+    $fwMsb
 )
 foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { $msb = $c; break } }
 if (-not $msb) {
@@ -64,6 +65,14 @@ if (Test-Path -LiteralPath $refs) {
 Write-Host "MSBuild：$msb"
 Write-Host "工程：  $proj"
 & $msb @msbArgs
+# 2026-12-14：这台机器有 VS 的 MSBuild、但没装 .NET Framework 4.8 目标包，
+# VS 那套直接 MSB3644 失败；Framework 自带的 MSBuild 用 GAC 兜底能编过（只有警告）。
+# 任一次失败都换 Framework 再试一次，避免「有 VS 反而编不了」。
+if ($LASTEXITCODE -ne 0 -and $msb -ne $fwMsb -and (Test-Path -LiteralPath $fwMsb)) {
+    Write-Host ('首次构建失败（exit ' + $LASTEXITCODE + '），改用 Framework MSBuild 重试…') -ForegroundColor Yellow
+    $msb = $fwMsb
+    & $msb @msbArgs
+}
 if ($LASTEXITCODE -ne 0) { throw "构建失败（exit $LASTEXITCODE）" }
 
 $exe = Join-Path $root 'src2\bin\Release\随记.exe'

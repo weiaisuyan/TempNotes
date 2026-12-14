@@ -87,6 +87,7 @@ class H
         TestConflictSweep();
         TestRepairAttachmentPaths();
         TestDraftStore();
+        TestDiskStamp();
 
         Console.WriteLine(fail == 0 ? "ALL PASS" : ("FAILED=" + fail));
         return fail == 0 ? 0 : 1;
@@ -279,6 +280,32 @@ class H
     /// 草稿是本机状态的唯一副本：丢了就是用户拖进来的文件没了。
     /// 这里覆盖「落盘 / 重排 / 重启恢复 / 删除 / 上限 / 实体丢失自修复」。
     /// </summary>
+    /// <summary>
+    /// 目录指纹必须是「所有文件 mtime 的摘要」，不能只看最新的一条：
+    /// 远端写入的时间戳比本机最新文件旧时，只看 max 会认为目录没变，合并永远不触发。
+    /// </summary>
+    static void TestDiskStamp()
+    {
+        var s = new Store();
+        var na = s.AddNote("stamp-a", "");
+        var nb = s.AddNote("stamp-b", "");
+        s.Save(true);
+        string pa = Path.Combine(s.Root, "notes", na.Id + ".json");
+        string pb = Path.Combine(s.Root, "notes", nb.Id + ".json");
+        if (!File.Exists(pa) || !File.Exists(pb))
+        {
+            Check("指纹: 测试文件已落盘", false, pa + " / " + pb);
+            return;
+        }
+        File.SetLastWriteTimeUtc(pb, DateTime.UtcNow);
+        File.SetLastWriteTimeUtc(pa, DateTime.UtcNow.AddDays(-1));
+        string s1 = s.ProbeDiskStamp();
+        // 把 A 改到更早：最新 mtime 仍是 B，旧实现（只看 max）会认为没变
+        File.SetLastWriteTimeUtc(pa, DateTime.UtcNow.AddDays(-2));
+        string s2 = s.ProbeDiskStamp();
+        Check("指纹: 非最新文件的 mtime 变化也能发现", s1 != s2, s1 + " vs " + s2);
+    }
+
     static void TestDraftStore()
     {
         string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "case-draft");

@@ -52,6 +52,7 @@ namespace TempNotes
         private long _loadedRev;                // 兼容旧字段（已不再用于判断）
         private DateTime _loadedWriteUtc;       // 兼容旧字段（已不再用于判断）
         private bool _saving;                   // 防止 Save ↔ Merge 互相递归
+        private bool _cloudSkipPending;         // 本次 Load/合并碰到过云端占位文件（等它落地后要补一次合并）
         private static readonly HashSet<string> _cloudSkipLogged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly DataContractJsonSerializer DbSer =
@@ -528,6 +529,7 @@ namespace TempNotes
             {
                 if (IsCloudOnlyFile(path))
                 {
+                    _cloudSkipPending = true;
                     LogCloudSkip("读取", path);
                     return null;
                 }
@@ -909,6 +911,18 @@ namespace TempNotes
             catch { return false; }
         }
 
+        /// <summary>
+        /// 取走「本次读取/合并碰到过云端占位文件」的标记（读后清零）。
+        /// 占位文件被跳过时 mtime 不会更新、目录指纹也不会变，必须由调用方在它落地后补一次合并，
+        /// 否则内存里会一直留着旧内容（2026-12-14：另一台把笔记改成已完成，桌面端一直显示未完成）。
+        /// </summary>
+        public bool TakeCloudSkipPending()
+        {
+            bool v = _cloudSkipPending;
+            _cloudSkipPending = false;
+            return v;
+        }
+
         /// <summary>只把本地已有实体当文件；云端占位不碰，避免 CreateFileW 回源卡住 UI。</summary>
         private static bool LocalFileExists(string path)
         {
@@ -1222,10 +1236,11 @@ namespace TempNotes
         }
 
         /// <summary>
-        /// 只读文件系统的轻量指纹：文件数 + 最新 mtime，不解 JSON、不碰任何内存状态。
+        /// 只读文件系统的轻量指纹：文件数 + 全部文件名和 mtime 的顺序无关摘要，不解 JSON、不碰内存状态。
         /// 专供后台线程每秒调一次 —— 以前这一步（连同几百个墓碑全量反序列化）跑在 UI 线程上，
         /// 实测每 1.2 秒把界面冻 200~250ms，拖窗口正好撞上就掉队。
-        /// 返回 "笔记数:最新mtime|墓碑数:最新mtime"；出错返回 "err"，下一次探测自愈。
+        /// 旧版只取「最新 mtime」：远端写入的时间戳如果比本机最新文件还旧（OneDrive 保留服务端修改时间），
+        /// 指纹不变 → 这次合并永远不触发。改成顺序无关摘要后，任何文件的 mtime 变化都能看出来。
         /// </summary>
         public string ProbeDiskStamp()
         {
@@ -1238,13 +1253,20 @@ namespace TempNotes
             {
                 if (!Directory.Exists(dir)) return "0:0";
                 var files = Directory.GetFiles(dir, "*.json");
-                long max = 0;
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                ulong h = 14695981039346656037UL;      // FNV-1a 64
                 for (int i = 0; i < files.Length; i++)
                 {
-                    long t = File.GetLastWriteTimeUtc(files[i]).Ticks;
-                    if (t > max) max = t;
+                    string name = Path.GetFileName(files[i]).ToLowerInvariant();
+                    for (int k = 0; k < name.Length; k++)
+                    {
+                        h ^= (ulong)name[k];
+                        h *= 1099511628211UL;
+                    }
+                    h ^= (ulong)File.GetLastWriteTimeUtc(files[i]).Ticks;
+                    h *= 1099511628211UL;
                 }
-                return files.Length + ":" + max;
+                return files.Length + ":" + h.ToString("x16");
             }
             catch { return "err"; }
         }
