@@ -2996,10 +2996,9 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // 云端建笔记和本地复制并行：复制完一张就传一张，不再等全部复制完。
-                    // 图片照旧先出本地缩略图（降采样小图），每张传完原地换成云端附件。
-                    var base: Note? = null
-                    var bId: String? = null
+                    // 先快速把文件全部复制完：本地 IO 不做网络，所有格子立刻出缩略图/类型格，
+                    // 再统一逐个上传。不能「复制一张就传一张」——上传是慢网络，会把后面的复制堵住，
+                    // 导致后面的图一直停在「等待」灰块（0.9.145 的教训，用户截图实测）。云端建笔记并行跑。
                     for (item in items) {
                         if (createErr.get() != null) break
                         val pick = withContext(Dispatchers.IO) {
@@ -3014,25 +3013,17 @@ class MainActivity : ComponentActivity() {
                                 } else null
                             }.getOrNull()
                         }
-                        if (pick == null) {
+                        if (pick != null) {
+                            item.pick = pick
+                            item.size = pick.size
+                            copied.add(pick)
+                        } else {
                             item.failed = true
                             fail++
                             UploadBus.pending = UploadBus.pending - item.id
                             UploadBus.progress.remove(item.id)
                             if (firstErr.isBlank()) firstErr = "读不到「${item.name}」"
-                            rev++
-                            if (cloud == null) {
-                                publishNote(currentLocal())
-                            } else {
-                                val m = displayCloud(cloud!!)
-                                publishNote(m)
-                                markLocalEdit(m, 600_000L)
-                            }
-                            continue
                         }
-                        item.pick = pick
-                        item.size = pick.size
-                        copied.add(pick)
                         rev++
                         if (cloud == null) {
                             publishNote(currentLocal())
@@ -3041,29 +3032,33 @@ class MainActivity : ComponentActivity() {
                             publishNote(m)
                             markLocalEdit(m, 600_000L)
                         }
-                        // 云端笔记就绪后这张立刻上传：第一次复制完成就等建笔记，后面每张复制完直接传
-                        if (base == null) {
-                            val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
-                            base = saved
-                            cloud = saved
-                            wantedStatus = pendingStatus.remove(localId)
-                            pendingNewIds.remove(localId)
-                            pendingNewIds.add(saved.itemId)
-                            val firstMerge = displayCloud(saved)
-                            publishNote(firstMerge, dropId = localId)
-                            markLocalEdit(firstMerge, 600_000L)
-                            newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
-                            bId = withContext(Dispatchers.IO) { blobsFolder(g) }
-                        }
-                        val curBase = base!!
+                    }
+
+                    // 云端建好笔记（复制期间已在后台并行），本地临时卡换成云端真身
+                    val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
+                    var base = saved
+                    cloud = saved
+                    wantedStatus = pendingStatus.remove(localId)
+                    pendingNewIds.remove(localId)
+                    pendingNewIds.add(saved.itemId)
+                    val firstMerge = displayCloud(saved)
+                    publishNote(firstMerge, dropId = localId)
+                    markLocalEdit(firstMerge, 600_000L)
+                    newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
+                    val b = withContext(Dispatchers.IO) { blobsFolder(g) }
+
+                    // 逐个上传：每传完一张原地换成云端附件，其余格子保持本地缩略图
+                    for (item in items) {
+                        val pick = item.pick
+                        if (item.failed || pick == null) continue
                         UploadBus.uploading = item.id
                         UploadBus.progress.remove(item.id)
                         try {
-                            if (bId == null) throw GraphException("云端没找到 blobs 附件目录")
-                            val before = curBase
+                            if (b == null) throw GraphException("云端没找到 blobs 附件目录")
+                            val before = base
                             val addedNote = withContext(Dispatchers.IO) {
                                 NotesRepo.addAttachment(
-                                    g, bId!!, curBase, item.name, item.mime, pick.file,
+                                    g, b, base, item.name, item.mime, pick.file,
                                     noteCache(), thumbCache(), onProgress = uploadProgressFor(item.id)
                                 )
                             }
@@ -3092,24 +3087,10 @@ class MainActivity : ComponentActivity() {
                             UploadBus.uploading = null
                             DraftStore.removePick(pick)
                             if (firstErr.isBlank()) firstErr = t.message ?: t.javaClass.simpleName
-                            val m = displayCloud(curBase)
+                            val m = displayCloud(base)
                             publishNote(m)
                             markLocalEdit(m, 600_000L)
                         }
-                    }
-
-                    // 所有附件都没能复制成功时，也要把云端笔记等回来：空壳由下面 isEmptyNote 分支处理
-                    if (base == null) {
-                        val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
-                        base = saved
-                        cloud = saved
-                        wantedStatus = pendingStatus.remove(localId)
-                        pendingNewIds.remove(localId)
-                        pendingNewIds.add(saved.itemId)
-                        val firstMerge = displayCloud(saved)
-                        publishNote(firstMerge, dropId = localId)
-                        markLocalEdit(firstMerge, 600_000L)
-                        newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
                     }
 
                     // 临时卡期间用户点过完成：等附件传完再写状态，避免这中间的网络回包把本地占位格盖掉
@@ -3950,7 +3931,7 @@ class MainActivity : ComponentActivity() {
         out.toByteArray()
     }.getOrNull()
 
-    private fun startDownload(n: Note, att: Att) {
+    private fun startDownload(n: Note, att: Att, silent: Boolean = false) {
         val g = graph ?: return
         val b = blobsId ?: return
         if (dlJobs.containsKey(att.id)) {
@@ -4013,7 +3994,9 @@ class MainActivity : ComponentActivity() {
                     // .part 已保留，附件格上还能再点续传；不要回到前台后弹一条全局错误。
                     val part = java.io.File(attDir(n.id), att.name + ".part")
                     val kept = part.exists() && part.length() > 0L
-                    if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    // 预取/自动下载（silent）失败：静默重试，不弹红条——刚分享上传完的附件
+                    // 云端索引可能还没同步（Graph 最终一致性），一查就 404，弹「云端找不到」是噪音。
+                    if (!silent && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
                         banner = (t.message ?: "附件下载失败").take(140) +
                             if (kept) " · 已保留进度，再点继续" else ""
                     }
@@ -4051,10 +4034,12 @@ class MainActivity : ComponentActivity() {
         if (graph == null || blobsId == null) return
         if (!AutoDownloadSmall) return   // 设置里关掉「自动下载」就一条都不预取
         todo.take(40).forEach { n ->
+            // 正在上传的卡片（本地临时卡 / UploadBus 有它）云端还没定稿，不预取
+            if (n.itemId.startsWith("local-")) return@forEach
             n.atts.filter { it.size in 1..AUTO_DL_BYTES }.forEach { a ->
                 val key = "${n.id}/${a.id}"
                 if (autoTried.add(key) && !isAttCached(n, a)) {
-                    startDownload(n, a)
+                    startDownload(n, a, silent = true)
                 }
             }
         }

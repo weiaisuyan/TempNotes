@@ -12,8 +12,8 @@ android {
         applicationId = "com.weiai.suiji"
         minSdk = 26
         targetSdk = 36
-        versionCode = 170
-        versionName = "0.9.146"
+        versionCode = 171
+        versionName = "0.9.147"
     }
 
     buildFeatures {
