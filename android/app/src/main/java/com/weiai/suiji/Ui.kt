@@ -518,7 +518,7 @@ private fun DragOverlay(
             val data = dragged.data
             val att = data.att ?: return
             val src = data.src
-            val thumb = src?.let { thumbCache[it.itemId + "|" + att.id + "|" + it.eTag] }
+            val thumb = src?.let { thumbCache[attThumbKey(it, att)] }
             val h = 92.dp
             val wPx = with(density) { w.toPx() }
             val hPx = with(density) { h.toPx() }
@@ -2325,8 +2325,8 @@ private fun HomePane(
                             val start = dndPointer?.value ?: slot
                             if (start != null && slot != null) {
                                 // 飞的就是附件本身：图片用缓存里的缩略图，文件用类型标签+文件名。
-                                val thumb = thumbCache[src.itemId + "|" + att.id + "|" + src.eTag]
-                                    ?: thumbCache[target.itemId + "|" + att.id + "|" + target.eTag]
+                                val thumb = thumbCache[attThumbKey(src, att)]
+                                    ?: thumbCache[attThumbKey(target, att)]
                                 // 旧坐标是附件还在源卡时的位置：不清掉的话飞行第一帧会先朝旧位置飞，
                                 // 等目标格布出来再拐回来——这就是偶发的折线。
                                 attBounds.remove(att.id)
@@ -5083,8 +5083,13 @@ private fun NoteRow(
                     // 跨卡移走时 wanted 里已经没有它了，立刻同步：源卡不再和目标卡重复显示。
                     val stillDraggingIt = draggedKey != null && wanted.any { attKeyOf(it) == draggedKey }
                     if (!stillDraggingIt && attLocal.map(::attKeyOf) != wanted.map(::attKeyOf)) {
-                        attLocal.clear()
-                        attLocal.addAll(wanted)
+                        if (attLocal.size == wanted.size) {
+                            // 只替换变化的那一格（如本地占位换成云端附件），不要整表 clear → addAll
+                            for (i in wanted.indices) if (attLocal[i] != wanted[i]) attLocal[i] = wanted[i]
+                        } else {
+                            attLocal.clear()
+                            attLocal.addAll(wanted)
+                        }
                     }
                 }
                 // 跨卡拖进来时本卡并不在「附件管理」态，但格子也必须能接落点，所以单独算一个标志
@@ -5930,6 +5935,10 @@ private fun AttachmentDropPlaceholder(
     )
 }
 
+/** 附件缩略图缓存键：只看这条附件自己的字段，不带整条笔记 eTag（否则改一个附件会让全卡重载）。 */
+private fun attThumbKey(note: Note, att: Att): String =
+    note.itemId + "|" + att.id + "|" + att.kind + "|" + att.name + "|" + att.stored
+
 @Composable
 private fun AttTile(
     note: Note,
@@ -5974,12 +5983,14 @@ private fun AttTile(
     val uploadPending = att.id in UploadBus.pending
     val uploadNow = att.id == UploadBus.uploading
     val uploadPct = UploadBus.progress[att.id]
-    val thumbKey = note.itemId + "|" + att.id + "|" + note.eTag
+    // 缩略图缓存键只跟这一个附件自己的字段走：别带 note.eTag，
+    // 否则每传完一个附件、整条笔记 eTag 一变，所有附件格都会重新解码/重拉一遍缩略图。
+    val thumbKey = attThumbKey(note, att)
     var bmp by remember(thumbKey) { mutableStateOf(thumbCache[thumbKey]) }
     var failed by remember(thumbKey) { mutableStateOf(false) }
     // 坐标只给手势回调读；不要用 mutableStateOf，否则管理态下每次布局都会触发重组。
     val tile = remember { object { var pos: Offset = Offset.Zero } }
-    LaunchedEffect(note.itemId, att.name, note.eTag) {
+    LaunchedEffect(note.itemId, att.id, att.kind, att.name, att.stored) {
         if (isFileTile) return@LaunchedEffect
         // 冷启动时 blobs 目录 id 可能还没就绪，失败后再试一次，别把「图片」占位钉死
         repeat(2) { attempt ->
@@ -6050,19 +6061,16 @@ private fun AttTile(
                 failed -> Text("图片", fontSize = 11.sp, color = Faint)
                 else -> CircularProgressIndicator(Modifier.size(14.dp), Sub, strokeWidth = 1.6.dp)
             }
-            // 上传中不盖全格蒙版、也不铺整条灰底：缩略图保持清晰，只在底部放一个很小的状态胶囊。
-            // 小文件一步 PUT 没有真实发送进度：显示「上传中」→ 服务端返回后「保存中」；
-            // 大文件分片上传按服务端确认的片数显示「上传 xx%」。
-            if (uploadPending) {
-                val label = when {
-                    uploadNow -> when {
-                        uploadPct == null || uploadPct <= 0f -> "上传中"
-                        uploadPct >= 1f -> "保存中"
-                        else -> "上传 ${(uploadPct * 100f).toInt().coerceIn(1, 99)}%"
-                    }
-                    note.itemId.startsWith("local-") && att.stored.isBlank() -> "准备中"
-                    else -> "等待"
-                }
+            // 上传和下载共用同一套「中心细环 + 百分比」图形：只盖当前正在传的那一格；
+            // 排队中的格子不盖蒙版，缩略图保持清晰，底部只放一个小胶囊提示「等待 / 准备中」。
+            if (uploadNow) {
+                UploadOverlay(
+                    pct = uploadPct,
+                    saving = uploadPct != null && uploadPct >= 1f,
+                    dim = if (isFileTile) 0.46f else 0.55f
+                )
+            } else if (uploadPending) {
+                val label = if (note.itemId.startsWith("local-") && att.stored.isBlank()) "准备中" else "等待"
                 Box(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -6077,15 +6085,6 @@ private fun AttTile(
                         color = Color(0xFFEAF3EF),
                         maxLines = 1,
                         softWrap = false
-                    )
-                }
-                if (uploadNow && uploadPct != null && uploadPct > 0f) {
-                    Box(
-                        Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth(uploadPct.coerceIn(0f, 1f))
-                            .height(2.dp)
-                            .background(Accent)
                     )
                 }
             }
@@ -6405,12 +6404,12 @@ internal data class AttDl(val done: Long, val total: Long) {
 }
 
 /**
- * 下载中的图形语言（P4「中心细环」）。
- * 做法跟 iOS「文件」、Telegram 一致：整格先压一层 55% 暗蒙版，中央放一枚 30dp 的小环 + 百分比。
- * 环只在格子中间占 30dp，绝不贴着边缘绕一整圈 —— 缩略图的轮廓始终完整，一眼还能认出是什么文件。
+ * 上传/下载共用的进度图形（P4「中心细环」）：
+ * 整格压一层暗蒙版，中央 28dp 细环 + 百分比。下载和上传保持同一套交互语言，
+ * 只有真正在传/下的那一格会出现，排队中的格子不盖蒙版。
  */
 @Composable
-private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
+private fun AttProgressOverlay(frac: Float?, label: String, dim: Float = 0.55f) {
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = dim)),
         contentAlignment = Alignment.Center
@@ -6430,11 +6429,11 @@ private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
                     radius = r,
                     style = Stroke(width = stroke)
                 )
-                if (dl.frac > 0f) {
+                if (frac != null && frac > 0f) {
                     drawArc(
                         color = Accent,
                         startAngle = -90f,
-                        sweepAngle = 360f * dl.frac,
+                        sweepAngle = 360f * frac.coerceIn(0f, 1f),
                         useCenter = false,
                         style = Stroke(width = stroke, cap = StrokeCap.Round),
                         topLeft = Offset(center.x - r, center.y - r),
@@ -6442,10 +6441,8 @@ private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
                     )
                 }
             }
-            // 服务端没给总长时进度不可知，别硬报 0%；到 100% 之前也只显示到 99，
-            // 真正的「完成」是这一格消失，而不是停在那里报 100%。
             Text(
-                if (dl.total > 0) "${dl.percent.coerceAtMost(99)}%" else "…",
+                label,
                 fontSize = 8.5.sp,
                 lineHeight = 9.sp,
                 fontWeight = FontWeight.Medium,
@@ -6453,6 +6450,32 @@ private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
             )
         }
     }
+}
+
+@Composable
+private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
+    // 服务端没给总长时进度不可知，别硬报 0%；到 100% 之前也只显示到 99，
+    // 真正的「完成」是这一格消失，而不是停在那里报 100%。
+    AttProgressOverlay(
+        frac = if (dl.total > 0) dl.frac else null,
+        label = if (dl.total > 0) "${dl.percent.coerceAtMost(99)}%" else "…",
+        dim = dim
+    )
+}
+
+@Composable
+private fun UploadOverlay(pct: Float?, saving: Boolean, dim: Float = 0.55f) {
+    val frac = when {
+        saving -> 1f
+        pct != null && pct > 0f -> pct.coerceIn(0f, 1f)
+        else -> null
+    }
+    val label = when {
+        saving -> "保存"
+        pct != null && pct > 0f -> "${(pct * 100f).toInt().coerceAtMost(99)}%"
+        else -> "…"
+    }
+    AttProgressOverlay(frac = frac, label = label, dim = dim)
 }
 
 /** 下载中同一位置上的「取消」：跟下载按钮同尺寸同位置，只是箭头换成一道横杠。 */

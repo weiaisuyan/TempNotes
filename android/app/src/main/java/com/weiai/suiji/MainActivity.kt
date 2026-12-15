@@ -163,6 +163,10 @@ class MainActivity : ComponentActivity() {
     private var refreshNotice by mutableStateOf<String?>(null)
     private var refreshNoticeError by mutableStateOf(false)
     private var refreshNoticeJob: Job? = null
+    /** 当前这轮加载是否要补标题栏回执（用户下拉时，哪怕当时已有后台刷新在跑也要接上）。 */
+    private var loadFeedback = false
+    private var loadBeforeCount = 0
+    private var loadFailed = false
 
     /** 首屏同步进度：已到条数 / 总条数。都为 0 表示不显示进度条。 */
     private var syncLoaded by mutableStateOf(0)
@@ -939,29 +943,65 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 下拉刷新（或中途接手的后台刷新）收尾：统一在标题栏显示这一轮的回执。 */
+    private fun finishLoadFeedback() {
+        if (!loadFeedback) return
+        loadFeedback = false
+        if (phase != Phase.READY) return
+        val after = notes.size + trashNotes.size
+        val failed = loadFailed
+        showRefreshNotice(
+            when {
+                failed -> "刷新失败 · 下拉重试"
+                after != loadBeforeCount -> "已刷新 · 共 $after 条"
+                else -> "已是最新 · 共 $after 条"
+            },
+            error = failed
+        )
+    }
+
     /**
-     * 刷新列表。互斥：上一次还没回来就直接忽略，
-     * 否则下拉、顶部按钮、onResume 三路并发，谁后到谁覆盖。
+     * 刷新列表。互斥：上一次还没回来就直接忽略；
+     * 但用户下拉触发时，即使已有后台/自动刷新在跑，也要把标题栏「刷新中」和结束回执接上，不能静默吞掉。
      */
     private fun refresh(clearBanner: Boolean = true, feedback: Boolean = false, silent: Boolean = false) {
-        if (pendingLinkCreateId != null) return
-        if (loadJob?.isActive == true) {
-            // 上一次还没回来：下拉手势已经收了，静默复用这一轮，不再补 toast。
+        if (pendingLinkCreateId != null) {
+            if (feedback) showRefreshNotice("正在保存，稍后再试")
             return
+        }
+        val active = loadJob
+        if (active?.isActive == true) {
+            if (!feedback) return
+            // 复用在飞的那一轮，标题栏先亮三点呼吸，结束后补一次回执
+            loadFeedback = true
+            loadBeforeCount = notes.size + trashNotes.size
+            clearRefreshNotice()
+            refreshing = true
+            scope.launch {
+                runCatching { active.join() }
+                refreshing = false
+                finishLoadFeedback()
+            }
+            return
+        }
+        loadFailed = false
+        if (feedback) {
+            loadFeedback = true
+            loadBeforeCount = notes.size + trashNotes.size
+            clearRefreshNotice()
+            refreshing = true
         }
         loadJob = scope.launch {
             if (clearBanner) banner = null
-            // 下拉触发的刷新不再往底部塞 toast；开始/结果都收进标题栏。
-            if (feedback) clearRefreshNotice()
             refreshing = true
             busy = true
-            val before = notes.size + trashNotes.size
             var failed = false
             try {
                 doRefresh(live = !feedback)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 failed = true
+                loadFailed = true
                 // 下拉刷新的失败结果放标题栏，不再在输入框下面多挂一条 banner。
                 // 自动刷新失败静默；登录失效必须报，否则卡在空列表。
                 if (t is AuthExpiredException) report(t, toBanner = !feedback)
@@ -969,17 +1009,7 @@ class MainActivity : ComponentActivity() {
             } finally {
                 refreshing = false
                 busy = false
-                if (feedback) {
-                    val after = notes.size + trashNotes.size
-                    showRefreshNotice(
-                        when {
-                            failed -> "刷新失败 · 下拉重试"
-                            after != before -> "已刷新 · 共 $after 条"
-                            else -> "已是最新 · 共 $after 条"
-                        },
-                        error = failed
-                    )
-                }
+                finishLoadFeedback()
                 // 首屏/后台刷新失败：6 秒后静默再补一次（DNS 抖动通常这时已恢复），
                 // 不重复弹错误；仍失败就等网络回调或用户下拉。
                 if (failed && !feedback) {
@@ -1022,6 +1052,7 @@ class MainActivity : ComponentActivity() {
         if (loadJob?.isActive == true) return
         if (editor != null || settingsOpen || trashOpen || viewer != null || batchMode || sortMode) return
         if (uploading || busy) return
+        loadFailed = false
         loadJob = scope.launch {
             try {
                 doRefresh(live = false)
@@ -1029,6 +1060,7 @@ class MainActivity : ComponentActivity() {
                 if (!bannerIsCrash && banner?.contains("OneDrive") == true) banner = null
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                loadFailed = true
                 if (t is AuthExpiredException) report(t, toBanner = true)
             }
         }

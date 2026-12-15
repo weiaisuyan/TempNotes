@@ -403,16 +403,44 @@ class GraphClient(
      * 附件走这条：`PUT /items/{blobsId}:/{noteId}/{文件名}:/content`。
      * 单步写入，不存在「建了空文件却没内容」的中间态。
      */
-    fun uploadBinary(parentId: String, relativePath: String, bytes: ByteArray, mime: String): JSONObject {
+    fun uploadBinary(
+        parentId: String,
+        relativePath: String,
+        bytes: ByteArray,
+        mime: String,
+        onProgress: ((done: Long) -> Unit)? = null
+    ): JSONObject {
         val encoded = relativePath.split("/").joinToString("/") { seg ->
             java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
         }
         val media = runCatching { mime.toMediaType() }
             .getOrElse { "application/octet-stream".toMediaType() }
         // 小文件一步 PUT；大文件走 uploadBinaryFile 的分片会话，不再整份读进内存。
-        // 注意：OkHttp 的 writeTo 只是写进客户端缓冲，不代表服务端已收到，不能当上传进度用。
+        // 有进度回调时按 256KB 写块并 flush 到 socket：flush 会被真实网络发送速度顶住，
+        // 这样 done/total 和下载读数一样能反映实际发送进度（100% 留给服务端返回）。
+        // 块别太小：HTTP/2 流控窗口下每块 flush 太碎会多等 RTT，256KB 对几 MB 图片也有十几步百分比。
+        val body = if (onProgress == null) {
+            bytes.toRequestBody(media)
+        } else {
+            val total = bytes.size.toLong()
+            object : okhttp3.RequestBody() {
+                override fun contentType() = media
+                override fun contentLength(): Long = total
+                override fun writeTo(sink: okio.BufferedSink) {
+                    var off = 0
+                    val step = 256 * 1024
+                    while (off < bytes.size) {
+                        val n = minOf(step, bytes.size - off)
+                        sink.write(bytes, off, n)
+                        sink.flush()
+                        off += n
+                        onProgress(off.toLong())
+                    }
+                }
+            }
+        }
         val req = builder("https://graph.microsoft.com/v1.0/me/drive/items/$parentId:/$encoded:/content")
-            .put(bytes.toRequestBody(media))
+            .put(body)
             .build()
         return JSONObject(execute(req))
     }
@@ -440,10 +468,16 @@ class GraphClient(
             .getOrElse { "application/octet-stream".toMediaType() }
 
         if (total <= SIMPLE_UPLOAD_BYTES) {
-            // 小文件是一步 PUT，拿不到真实发送字节；0 显示「上传中」，服务器返回后才是 100%（保存中）
             onProgress?.invoke(0, total)
             val bytes = file.readBytes()
-            val res = uploadBinary(parentId, relativePath, bytes, mime)
+            // 发送阶段最多报 99%，服务器返回成功后才报 100%（随后还有 JSON 挂附件）
+            val progressCb: ((Long) -> Unit)? = onProgress?.let { cb ->
+                { done: Long ->
+                    val capped = if (total > 1L) minOf(done, total - 1L) else 0L
+                    cb(capped, total)
+                }
+            }
+            val res = uploadBinary(parentId, relativePath, bytes, mime, progressCb)
             onProgress?.invoke(total, total)
             return res
         }
