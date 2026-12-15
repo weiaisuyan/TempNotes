@@ -3116,15 +3116,20 @@ class MainActivity : ComponentActivity() {
 
                     val isEmptyNote = ok == 0 && p.text.isBlank() && p.link == null
                     if (isEmptyNote) {
-                        // 空壳不留：正文/链接都没有、附件全失败时把云端空笔记移入回收站
-                        val trashed = runCatching {
-                            withContext(Dispatchers.IO) { NotesRepo.moveToTrash(g, nb, noteCache()) }
-                        }.getOrNull()
+                        // 空壳不留：正文/链接都没有、附件全失败 → 直接真删（写墓碑），
+                        // 不再进回收站（和桌面端 PruneEmptyNotes 同一口径，不污染回收站）
                         notes = notes.filterNot { it.itemId == nb.itemId || it.itemId == localId }
                         pendingNewIds.remove(nb.itemId)
-                        if (trashed != null) {
-                            trashNotes = (trashNotes + trashed).sortedWith(trashOrder)
-                            clearLocalEdit(trashed.itemId)
+                        runCatching {
+                            val folder = deletedFolderId(g)
+                            val b2 = withContext(Dispatchers.IO) { blobsFolder(g) }
+                            withContext(Dispatchers.IO) { NotesRepo.purge(g, nb, folder, noteCache(), b2) }
+                        }.onSuccess {
+                            trashNotes = trashNotes.filterNot { it.itemId == nb.itemId }
+                            clearLocalEdit(nb.itemId)
+                        }.onFailure {
+                            // 真删失败也不把空壳放回回收站：写一条提示，靠墓碑/后续同步清理
+                            android.util.Log.w("SuijiShare", "空壳清理失败：${it.message}")
                         }
                     } else {
                         val last = displayCloud(nb)
@@ -3558,8 +3563,16 @@ class MainActivity : ComponentActivity() {
                         NotesRepo.removeAttachment(g, b, n, a, noteCache(), thumbCache())
                     }
                     applyNote(saved)
-                    if (saved.text.isBlank() && saved.atts.isEmpty()) {
-                        // 空壳不留：跟着进回收站，附件和宿主一起能恢复
+                    if (saved.text.isBlank() && saved.atts.isEmpty() && saved.removed.isEmpty()) {
+                        // 空壳不留：既没文字又没附件、回收站里也没有可恢复的附件 → 直接真删（写墓碑），
+                        // 不再进回收站（和桌面端 PruneEmptyNotes 同一口径，不污染回收站）
+                        val folder = deletedFolderId(g)
+                        withContext(Dispatchers.IO) { NotesRepo.purge(g, saved, folder, noteCache(), b) }
+                        notes = notes.filterNot { it.itemId == saved.itemId }
+                        trashNotes = trashNotes.filterNot { it.itemId == saved.itemId }
+                        showTip("已删除空笔记")
+                    } else if (saved.text.isBlank() && saved.atts.isEmpty()) {
+                        // 还有摘下来的附件挂在回收站（removed）：整条进回收站，附件还能恢复
                         trash(saved)
                     } else {
                         markLocalEdit(saved, 15_000L)
