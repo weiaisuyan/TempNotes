@@ -3037,7 +3037,7 @@ class MainActivity : ComponentActivity() {
                             item.uploaded = added
                             ok++
                             copied.remove(pick)
-                            runCatching { cacheSharedOriginal(addedNote.id, added, pick) }
+                            runCatching { cacheSharedOriginal(addedNote, added, pick) }
                             UploadBus.pending = UploadBus.pending - item.id
                             UploadBus.progress.remove(item.id)
                             UploadBus.uploading = null
@@ -3855,7 +3855,7 @@ class MainActivity : ComponentActivity() {
      * 其它文件（视频/PDF…）在 64MB 内也写进附件缓存，点开/点播放不用再等下载。
      * 超过上限的不复制，仍按需下载。
      */
-    private suspend fun cacheSharedOriginal(noteId: String, att: Att, pick: DraftPick) {
+    private suspend fun cacheSharedOriginal(note: Note, att: Att, pick: DraftPick) {
         val size = pick.file.length()
         if (size <= 0L || size > CACHE_ORIGINAL_MAX) return
         if (att.isImage) {
@@ -3863,14 +3863,15 @@ class MainActivity : ComponentActivity() {
                 runCatching { pick.file.readBytes() }.getOrNull()
             }
             if (bytes != null && bytes.isNotEmpty()) {
-                LocalThumb.map[noteId + "|" + att.name] = bytes
-                cacheOriginal(noteId, att, bytes)
+                // loadThumb 按「云端笔记 itemId|文件名」查本地缩略图；这里必须用 itemId，不是逻辑 id
+                LocalThumb.map[note.itemId + "|" + att.name] = bytes
+                cacheOriginal(note.id, att, bytes)
                 return
             }
         }
         withContext(Dispatchers.IO) {
             runCatching {
-                val f = java.io.File(attDir(noteId), att.name)
+                val f = java.io.File(attDir(note.id), att.name)
                 f.parentFile?.mkdirs()
                 if (f.exists()) f.delete()
                 pick.file.copyTo(f, overwrite = true)

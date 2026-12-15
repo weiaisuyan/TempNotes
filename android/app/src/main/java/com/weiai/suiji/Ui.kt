@@ -6050,45 +6050,43 @@ private fun AttTile(
                 failed -> Text("图片", fontSize = 11.sp, color = Faint)
                 else -> CircularProgressIndicator(Modifier.size(14.dp), Sub, strokeWidth = 1.6.dp)
             }
-            // 上传中不再盖全格灰色蒙版：缩略图/类型图标保持清晰，底部只留一条细状态条。
-            // 只有当前正在传的那一格显示百分比进度，其余显示等待/准备中。
+            // 上传中不盖全格蒙版、也不铺整条灰底：缩略图保持清晰，只在底部放一个很小的状态胶囊。
+            // 小文件一步 PUT 没有真实发送进度：显示「上传中」→ 服务端返回后「保存中」；
+            // 大文件分片上传按服务端确认的片数显示「上传 xx%」。
             if (uploadPending) {
                 val label = when {
-                    uploadNow -> if (uploadPct != null && uploadPct > 0f) {
-                        "上传 ${(uploadPct * 100f).toInt().coerceIn(0, 100)}%"
-                    } else {
-                        "上传中"
+                    uploadNow -> when {
+                        uploadPct == null || uploadPct <= 0f -> "上传中"
+                        uploadPct >= 1f -> "保存中"
+                        else -> "上传 ${(uploadPct * 100f).toInt().coerceIn(1, 99)}%"
                     }
                     note.itemId.startsWith("local-") && att.stored.isBlank() -> "准备中"
                     else -> "等待"
                 }
-                Box(Modifier.matchParentSize()) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 4.dp)
+                        .background(Color(0xB3000000), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        label,
+                        fontSize = 7.5.sp,
+                        lineHeight = 8.5.sp,
+                        color = Color(0xFFEAF3EF),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                if (uploadNow && uploadPct != null && uploadPct > 0f) {
                     Box(
                         Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(16.dp)
-                            .background(Color(0xB3000000)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            label,
-                            fontSize = 8.sp,
-                            lineHeight = 9.sp,
-                            color = Color(0xFFEAF3EF),
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    if (uploadNow && uploadPct != null && uploadPct > 0f) {
-                        Box(
-                            Modifier
-                                .align(Alignment.BottomStart)
-                                .fillMaxWidth(uploadPct.coerceIn(0f, 1f))
-                                .height(2.dp)
-                                .background(Accent)
-                        )
-                    }
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth(uploadPct.coerceIn(0f, 1f))
+                            .height(2.dp)
+                            .background(Accent)
+                    )
                 }
             }
             val busy = dl != null && dl.percent < 100
