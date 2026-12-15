@@ -1657,11 +1657,15 @@ class MainActivity : ComponentActivity() {
     private fun toggleDone(n: Note) {
         val next = if (n.status >= 1) 0 else 1
         val now = System.currentTimeMillis()
-        if (isLocalNote(n)) {
+        if (isLocalNote(n) || n.atts.any { it.id in UploadBus.pending }) {
+            // 临时卡或这张卡有附件正在上传：现在直接写云端，会和正在挂附件的写入并发冲突（412），
+            // 而且每传完一张都会用云端旧状态重建卡片、把新状态盖回去（用户看到「设了完成又跳回未完成」）。
+            // 先把目标状态记下来，等上传循环统一补写；本地先乐观翻好。
+            // 注意：只对「这张卡在传」延迟，别用全局 uploading（会误伤编辑保存期间点别的卡）。
             pendingStatus[n.itemId] = next
             val optimistic = n.copy(status = next, pinned = false, sort = now, updated = now)
             notes = notes.map { if (it.itemId == n.itemId) optimistic else it }.sortedWith(noteOrder)
-            Diag.mark("toggleDone 临时卡 ${n.itemId.take(12)} -> $next 待补写")
+            Diag.mark("toggleDone 上传中 ${n.itemId.take(12)} -> $next 待补写")
             return
         }
         val g = graph ?: return
@@ -2986,6 +2990,10 @@ class MainActivity : ComponentActivity() {
                     }
 
                     fun displayCloud(base: Note): Note {
+                        // 上传中用户又点了完成/撤销：键是云端 id（toggleDone 上传中分支写入），
+                        // 这里持续读最新目标状态，避免「传回包用旧状态把新状态盖回去」
+                        pendingStatus[base.itemId]?.let { wantedStatus = it }
+                        pendingStatus.remove(base.itemId)
                         val m = mergedShareNote(base, items)
                         val st = wantedStatus ?: return m
                         return if (m.status == st) m else m.copy(
@@ -3095,6 +3103,8 @@ class MainActivity : ComponentActivity() {
 
                     // 临时卡期间用户点过完成：等附件传完再写状态，避免这中间的网络回包把本地占位格盖掉
                     var nb = base ?: throw GraphException("新建笔记失败")
+                    // 最后一片刚传完、补写前又点了状态：再吸收一次，别漏
+                    wantedStatus = wantedStatus ?: pendingStatus.remove(nb.itemId)
                     val want = wantedStatus
                     if (want != null && nb.status != want) {
                         val statusErr = try {
@@ -3270,10 +3280,17 @@ class MainActivity : ComponentActivity() {
                             base.atts.firstOrNull { it.name == p.name }
                                 ?: localAtts.first { it.id == p.id }
                         }
-                        return base.copy(
+                        val m = base.copy(
                             atts = uiAtts,
                             attSummary = uiAtts.joinToString(" · ") { it.name },
                             imageAtt = uiAtts.firstOrNull { it.isImage }?.name
+                        )
+                        // 上传中用户点过完成/撤销：保留本地乐观状态，别被云端回包（默认未完成）盖回去——
+                        // 否则就是「设了完成又跳回未完成」。
+                        val des = pendingStatus[m.itemId] ?: pendingStatus[localId] ?: return m
+                        return if (m.status == des) m else m.copy(
+                            status = des, pinned = false,
+                            sort = System.currentTimeMillis(), updated = System.currentTimeMillis()
                         )
                     }
                     notes = notes.filterNot { it.itemId == localId } + merged(saved)
@@ -3315,6 +3332,18 @@ class MainActivity : ComponentActivity() {
                     }
                     draftText = ""
                     persistDraftNow()
+                    // 上传中用户点过完成/撤销：等附件全传完再补写状态（避免和挂附件并发 412）。
+                    // 本地卡阶段存的 key 是 localId，换成云端卡后是 saved.itemId，两个都查。
+                    val want = pendingStatus.remove(localId) ?: pendingStatus.remove(saved.itemId)
+                    if (want != null && saved.status != want) {
+                        runCatching {
+                            withContext(Dispatchers.IO) { NotesRepo.setStatus(g, saved, want, noteCache()) }
+                        }.onSuccess { st ->
+                            notes = notes.map { if (it.itemId == st.itemId) merged(st) else it }.sortedWith(noteOrder)
+                        }.onFailure { e ->
+                            android.util.Log.w("SuijiCreate", "新建附件的状态补写失败：${e.message}")
+                        }
+                    }
                     // 卡片本身已经即时显示；成功不再弹提示，只有失败才 report/banner。
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
@@ -3326,6 +3355,8 @@ class MainActivity : ComponentActivity() {
                     draftPicks = remaining
                     persistDraftNow()
                     notes = notes.filterNot { it.itemId == localId }
+                    // 上传失败退回草稿：清掉这条临时卡的状态记忆，避免下次误用
+                    pendingStatus.remove(localId)
                     report(t)
                 } finally {
                     UploadBus.pending = emptySet()
