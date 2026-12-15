@@ -276,7 +276,7 @@ object NotesRepo {
     /** blobs 子项的 itemId 缓存：命中后一张图只要 1 次 thumbUrl + 1 次下载。 */
     private val thumbItems = java.util.Collections.synchronizedMap(HashMap<String, String>())
 
-    private fun md5(s: String): String =
+    internal fun md5(s: String): String =
         MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
     /**

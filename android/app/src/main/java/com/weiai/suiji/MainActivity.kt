@@ -1364,9 +1364,16 @@ class MainActivity : ComponentActivity() {
                                 val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
                                 if (added != null && got.size <= CACHE_ORIGINAL_MAX) {
                                     // 缓存失败不能算上传失败，否则重试会重复上传同一个附件。
+                                    // 流式复制，不整份 readBytes 进内存（多张 12MP 原图会瞬间打满内存）。
                                     withContext(Dispatchers.IO) {
-                                        runCatching { cacheOriginal(saved.id, added, got.file.readBytes()) }
+                                        runCatching {
+                                            val cf = java.io.File(attDir(saved.id), added.name)
+                                            cf.parentFile?.mkdirs()
+                                            if (cf.exists()) cf.delete()
+                                            got.file.copyTo(cf, overwrite = true)
+                                        }
                                     }
+                                    attVersion++
                                 }
                                 remainingPending = remainingPending.filterNot { it.uri == p.uri }
                             } catch (t: Throwable) {
@@ -2984,7 +2991,10 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // 云端建笔记和本地复制并行：复制完一张，本地缩略图/文件格立刻可用
+                    // 云端建笔记和本地复制并行：复制完一张就传一张，不再等全部复制完。
+                    // 图片照旧先出本地缩略图（降采样小图），每张传完原地换成云端附件。
+                    var base: Note? = null
+                    var bId: String? = null
                     for (item in items) {
                         if (createErr.get() != null) break
                         val pick = withContext(Dispatchers.IO) {
@@ -2999,19 +3009,7 @@ class MainActivity : ComponentActivity() {
                                 } else null
                             }.getOrNull()
                         }
-                        if (pick != null) {
-                            item.pick = pick
-                            item.size = pick.size
-                            copied.add(pick)
-                            rev++
-                            if (cloud == null) {
-                                publishNote(currentLocal())
-                            } else {
-                                val m = displayCloud(cloud!!)
-                                publishNote(m)
-                                markLocalEdit(m, 600_000L)
-                            }
-                        } else {
+                        if (pick == null) {
                             item.failed = true
                             fail++
                             UploadBus.pending = UploadBus.pending - item.id
@@ -3025,32 +3023,42 @@ class MainActivity : ComponentActivity() {
                                 publishNote(m)
                                 markLocalEdit(m, 600_000L)
                             }
+                            continue
                         }
-                    }
-
-                    val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
-                    cloud = saved
-                    wantedStatus = pendingStatus.remove(localId)
-                    pendingNewIds.remove(localId)
-                    pendingNewIds.add(saved.itemId)
-                    val firstMerge = displayCloud(saved)
-                    publishNote(firstMerge, dropId = localId)
-                    markLocalEdit(firstMerge, 600_000L)
-                    newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
-
-                    val b = withContext(Dispatchers.IO) { blobsFolder(g) }
-                    var base = saved
-                    for (item in items) {
-                        val pick = item.pick
-                        if (item.failed || pick == null) continue
+                        item.pick = pick
+                        item.size = pick.size
+                        copied.add(pick)
+                        rev++
+                        if (cloud == null) {
+                            publishNote(currentLocal())
+                        } else {
+                            val m = displayCloud(cloud!!)
+                            publishNote(m)
+                            markLocalEdit(m, 600_000L)
+                        }
+                        // 云端笔记就绪后这张立刻上传：第一次复制完成就等建笔记，后面每张复制完直接传
+                        if (base == null) {
+                            val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
+                            base = saved
+                            cloud = saved
+                            wantedStatus = pendingStatus.remove(localId)
+                            pendingNewIds.remove(localId)
+                            pendingNewIds.add(saved.itemId)
+                            val firstMerge = displayCloud(saved)
+                            publishNote(firstMerge, dropId = localId)
+                            markLocalEdit(firstMerge, 600_000L)
+                            newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
+                            bId = withContext(Dispatchers.IO) { blobsFolder(g) }
+                        }
+                        val curBase = base!!
                         UploadBus.uploading = item.id
                         UploadBus.progress.remove(item.id)
                         try {
-                            if (b == null) throw GraphException("云端没找到 blobs 附件目录")
-                            val before = base
+                            if (bId == null) throw GraphException("云端没找到 blobs 附件目录")
+                            val before = curBase
                             val addedNote = withContext(Dispatchers.IO) {
                                 NotesRepo.addAttachment(
-                                    g, b, base, item.name, item.mime, pick.file,
+                                    g, bId!!, curBase, item.name, item.mime, pick.file,
                                     noteCache(), thumbCache(), onProgress = uploadProgressFor(item.id)
                                 )
                             }
@@ -3079,20 +3087,35 @@ class MainActivity : ComponentActivity() {
                             UploadBus.uploading = null
                             DraftStore.removePick(pick)
                             if (firstErr.isBlank()) firstErr = t.message ?: t.javaClass.simpleName
-                            val m = displayCloud(base)
+                            val m = displayCloud(curBase)
                             publishNote(m)
                             markLocalEdit(m, 600_000L)
                         }
                     }
 
+                    // 所有附件都没能复制成功时，也要把云端笔记等回来：空壳由下面 isEmptyNote 分支处理
+                    if (base == null) {
+                        val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
+                        base = saved
+                        cloud = saved
+                        wantedStatus = pendingStatus.remove(localId)
+                        pendingNewIds.remove(localId)
+                        pendingNewIds.add(saved.itemId)
+                        val firstMerge = displayCloud(saved)
+                        publishNote(firstMerge, dropId = localId)
+                        markLocalEdit(firstMerge, 600_000L)
+                        newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
+                    }
+
                     // 临时卡期间用户点过完成：等附件传完再写状态，避免这中间的网络回包把本地占位格盖掉
+                    var nb = base ?: throw GraphException("新建笔记失败")
                     val want = wantedStatus
-                    if (want != null && base.status != want) {
+                    if (want != null && nb.status != want) {
                         val statusErr = try {
                             val stSaved = withContext(Dispatchers.IO) {
-                                NotesRepo.setStatus(g, base, want, noteCache())
+                                NotesRepo.setStatus(g, nb, want, noteCache())
                             }
-                            base = stSaved
+                            nb = stSaved
                             cloud = stSaved
                             wantedStatus = null
                             null
@@ -3109,22 +3132,22 @@ class MainActivity : ComponentActivity() {
                     if (isEmptyNote) {
                         // 空壳不留：正文/链接都没有、附件全失败时把云端空笔记移入回收站
                         val trashed = runCatching {
-                            withContext(Dispatchers.IO) { NotesRepo.moveToTrash(g, base, noteCache()) }
+                            withContext(Dispatchers.IO) { NotesRepo.moveToTrash(g, nb, noteCache()) }
                         }.getOrNull()
-                        notes = notes.filterNot { it.itemId == base.itemId || it.itemId == localId }
-                        pendingNewIds.remove(base.itemId)
+                        notes = notes.filterNot { it.itemId == nb.itemId || it.itemId == localId }
+                        pendingNewIds.remove(nb.itemId)
                         if (trashed != null) {
                             trashNotes = (trashNotes + trashed).sortedWith(trashOrder)
                             clearLocalEdit(trashed.itemId)
                         }
                     } else {
-                        val last = displayCloud(base)
+                        val last = displayCloud(nb)
                         publishNote(last)
                         markLocalEdit(last, 30_000L)
                         pendingNewIds.remove(localId)
-                        releasePendingNew(base.itemId)
+                        releasePendingNew(nb.itemId)
                         // 等附件都挂完再解析链接标题：避免解析回包用「还没附件」的旧 json 把卡片盖空
-                        if (p.link != null) resolveLinkAsync(base)
+                        if (p.link != null) resolveLinkAsync(nb)
                     }
                     val tail = if (statusErrMsg != null) "；$statusErrMsg" else ""
                     when {
@@ -3240,13 +3263,14 @@ class MainActivity : ComponentActivity() {
                 UploadBus.progress.clear()
                 try {
                     var saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, body, noteCache()) }
-                    // 云端附件刚挂上时缩略图还要等；先把本地原图字节按「云端 noteId|文件名」存一份，
-                    // loadThumb 优先读它，格子不会从本地缩略图变成转圈。
-                    val localBytes = withContext(Dispatchers.IO) {
-                        picks.associate { p -> p.id to runCatching { p.file.readBytes() }.getOrNull() }
+                    // 云端附件刚挂上时缩略图还要等；先把本地图降采样成小图按「云端 noteId|文件名」存一份，
+                    // loadThumb 优先读它，格子不会从本地缩略图变成转圈。只存图片，文件格不走缩略图。
+                    val localThumbBytes = withContext(Dispatchers.IO) {
+                        picks.filter { it.mime.startsWith("image/") }
+                            .associate { p -> p.id to sampleThumbBytes(p.file) }
                     }
-                    picks.forEach { p ->
-                        localBytes[p.id]?.let { LocalThumb.map[saved.itemId + "|" + p.name] = it }
+                    localThumbBytes.forEach { (pid, bytes) ->
+                        bytes?.let { LocalThumb.put(saved.itemId + "|" + picks.first { it.id == pid }.name, it) }
                     }
                     // 上传过程中这张卡要一直显示「已传的云端附件 + 还没传的本地附件」，
                     // 按 picks 原顺序合并，避免传一个就少一个、卡片先空后满。
@@ -3281,7 +3305,16 @@ class MainActivity : ComponentActivity() {
                         remaining.remove(p)
                         val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
                         if (added != null && p.size in 1..CACHE_ORIGINAL_MAX) {
-                            runCatching { cacheOriginal(saved.id, added, p.file.readBytes()) }
+                            // 流式复制原图到本机附件缓存，不整份 readBytes 进内存（多张原图会打满内存）
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val cf = java.io.File(attDir(saved.id), added.name)
+                                    cf.parentFile?.mkdirs()
+                                    if (cf.exists()) cf.delete()
+                                    p.file.copyTo(cf, overwrite = true)
+                                }
+                            }
+                            attVersion++
                         }
                         // 这一格已经从草稿变成真附件：草稿记录和实体都清掉
                         draftPicks = draftPicks.filterNot { it.id == p.id }
@@ -3679,10 +3712,13 @@ class MainActivity : ComponentActivity() {
 
     private fun loadThumb(n: Note, name: String): ByteArray? {
         // 新建待办的临时卡：附件还是 filesDir/draft 里的本地实体，直接读，别去云端绕一圈。
+        // 只返回降采样后的 JPEG 小图（几百字节～几十 KB），不再把 12MP 原图整份 readBytes 进内存。
         val localPath = n.atts.firstOrNull { it.name == name }?.stored.orEmpty()
         if (localPath.isNotBlank()) {
             val f = java.io.File(localPath)
-            if (f.isFile && f.length() > 0) return runCatching { f.readBytes() }.getOrNull()
+            if (f.isFile && f.length() > 0) {
+                return sampleThumbBytes(f) ?: runCatching { f.readBytes() }.getOrNull()
+            }
         }
         // 本地临时卡还没复制完：直接返回空，别拿 local- id 去云端找一个不存在的缩略图。
         if (isLocalNote(n)) return null
@@ -3853,21 +3889,8 @@ class MainActivity : ComponentActivity() {
         }.getOrNull()?.also { fullCache.put(key, it) }
     }
 
-    /** 从相册/文件选择器加进来的原件直接写进本机缓存，本地东西不再需要「下载原图」。 */
-    private suspend fun cacheOriginal(noteId: String, att: Att, bytes: ByteArray) {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val f = java.io.File(attDir(noteId), att.name)
-                f.parentFile?.mkdirs()
-                if (f.exists()) f.delete()
-                f.writeBytes(bytes)
-            }
-        }
-        attVersion++
-    }
-
     /**
-     * 分享上传成功后立刻铺本地缓存：图片给缩略图字节（LocalThumb）+ 原图缓存，
+     * 分享上传成功后立刻铺本地缓存：图片给降采样缩略图（LocalThumb + thumbs 磁盘缓存）+ 原图缓存，
      * 其它文件（视频/PDF…）在 64MB 内也写进附件缓存，点开/点播放不用再等下载。
      * 超过上限的不复制，仍按需下载。
      */
@@ -3875,15 +3898,27 @@ class MainActivity : ComponentActivity() {
         val size = pick.file.length()
         if (size <= 0L || size > CACHE_ORIGINAL_MAX) return
         if (att.isImage) {
-            val bytes = withContext(Dispatchers.IO) {
-                runCatching { pick.file.readBytes() }.getOrNull()
-            }
+            // 小缩略图进内存表 + thumbs 磁盘缓存：重开列表直接命中，不再联网拉云端缩略图
+            val bytes = withContext(Dispatchers.IO) { sampleThumbBytes(pick.file) }
             if (bytes != null && bytes.isNotEmpty()) {
-                // loadThumb 按「云端笔记 itemId|文件名」查本地缩略图；这里必须用 itemId，不是逻辑 id
-                LocalThumb.map[note.itemId + "|" + att.name] = bytes
-                cacheOriginal(note.id, att, bytes)
-                return
+                LocalThumb.put(note.itemId + "|" + att.name, bytes)
+                runCatching {
+                    val disk = java.io.File(thumbCache(), NotesRepo.md5(note.id + "/" + att.name) + ".bin")
+                    disk.parentFile?.mkdirs()
+                    disk.writeBytes(bytes)
+                }
             }
+            // 原图照旧写本机附件缓存（流式复制，不 readBytes 整张进内存）
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val f = java.io.File(attDir(note.id), att.name)
+                    f.parentFile?.mkdirs()
+                    if (f.exists()) f.delete()
+                    pick.file.copyTo(f, overwrite = true)
+                }
+            }
+            attVersion++
+            return
         }
         withContext(Dispatchers.IO) {
             runCatching {
@@ -3895,6 +3930,20 @@ class MainActivity : ComponentActivity() {
         }
         attVersion++
     }
+
+    /** 本地图片降采样成小 JPEG：两趟解码，先量尺寸再按 2 的幂降采样到 ~512px。 */
+    private fun sampleThumbBytes(file: java.io.File, max: Int = 512): ByteArray? = runCatching {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var s = 1
+        while (bounds.outWidth / s > max * 2 || bounds.outHeight / s > max * 2) s *= 2
+        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = s }
+        val bmp = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        val out = java.io.ByteArrayOutputStream()
+        bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+        out.toByteArray()
+    }.getOrNull()
 
     private fun startDownload(n: Note, att: Att) {
         val g = graph ?: return

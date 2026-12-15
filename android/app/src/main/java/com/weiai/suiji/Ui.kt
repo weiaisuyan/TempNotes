@@ -334,9 +334,32 @@ internal object UploadBus {
     val progress = androidx.compose.runtime.mutableStateMapOf<String, Float>()
 }
 
-/** 刚选进待办的原图字节：云端附件还没回缩略图时先拿它显示，避免整格转圈。 */
+/** 刚选进待办的小缩略图字节：云端附件还没回缩略图时先拿它显示，避免整格转圈。
+ * 只存降采样后的小图（几十 KB 级）；按字节封顶，避免多张原图把内存吃满。 */
 internal object LocalThumb {
     val map = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+    private const val MAX_BYTES = 16L * 1024 * 1024
+
+    @Volatile
+    private var bytes = 0L
+
+    /** 写入并限量：超限时从最旧开始淘汰。超大字节直接不存。 */
+    fun put(key: String, value: ByteArray) {
+        if (value.size > MAX_BYTES) return
+        synchronized(this) {
+            map[key]?.let { bytes -= it.size }
+            map[key] = value
+            bytes += value.size
+            if (bytes > MAX_BYTES) {
+                val it = map.entries.iterator()
+                while (bytes > MAX_BYTES && it.hasNext()) {
+                    val e = it.next()
+                    bytes -= e.value.size
+                    it.remove()
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -5935,9 +5958,12 @@ private fun AttachmentDropPlaceholder(
     )
 }
 
-/** 附件缩略图缓存键：只看这条附件自己的字段，不带整条笔记 eTag（否则改一个附件会让全卡重载）。 */
+/** 附件缩略图缓存键：只跟「笔记 + 附件名」走，不带会在上传时变化的字段。
+ * 以前带 att.id / att.stored：每传完一个附件这两个字段都变，整批格子缓存键全失效、
+ * 全部回到未加载态重解码一遍（灰底转圈）。现在除了 local→cloud 换笔记 id 那一次，
+ * 单张传完不再触发整批重载。 */
 private fun attThumbKey(note: Note, att: Att): String =
-    note.itemId + "|" + att.id + "|" + att.kind + "|" + att.name + "|" + att.stored
+    note.itemId + "|" + att.kind + "|" + att.name
 
 @Composable
 private fun AttTile(
@@ -5990,7 +6016,7 @@ private fun AttTile(
     var failed by remember(thumbKey) { mutableStateOf(false) }
     // 坐标只给手势回调读；不要用 mutableStateOf，否则管理态下每次布局都会触发重组。
     val tile = remember { object { var pos: Offset = Offset.Zero } }
-    LaunchedEffect(note.itemId, att.id, att.kind, att.name, att.stored) {
+    LaunchedEffect(thumbKey) {
         if (isFileTile) return@LaunchedEffect
         // 冷启动时 blobs 目录 id 可能还没就绪，失败后再试一次，别把「图片」占位钉死
         repeat(2) { attempt ->
@@ -5998,7 +6024,8 @@ private fun AttTile(
                 runCatching { loadThumb(note, att.name)?.let { decode(it) } }.getOrNull()
             }
             if (decoded != null) {
-                if (thumbCache.size > 160) thumbCache.clear()
+                // 降采样后每张约 1MB（512px ARGB），按条数封顶比按原尺寸解码安全得多
+                if (thumbCache.size > 48) thumbCache.clear()
                 thumbCache[thumbKey] = decoded
                 bmp = decoded
                 return@LaunchedEffect
@@ -8078,7 +8105,13 @@ private fun AnnotatedString.Builder.appendPlain(text: String, q: String) {
 }
 
 private fun decode(bytes: ByteArray, sample: Int = 1): ImageBitmap? = runCatching {
-    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    // 列表格只有 72dp：先量尺寸再按 2 的幂降采样到 ~512px，别把 12MP 原图整张解码进内存。
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var s = sample
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    while (longest / s > 512) s *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = s }
     (BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         ?: BitmapFactory.decodeByteArray(bytes, 0, bytes.size))?.asImageBitmap()
 }.getOrNull()
