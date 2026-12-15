@@ -698,6 +698,7 @@ class MainActivity : ComponentActivity() {
             maybeCheckClipboard()
         }
         maybeAutoRefresh()
+        if (phase == Phase.READY) kickLinkRetries()
         // 清理队列只要还非空就继续补（断网时这里失败也无所谓，队列还在）
         if (phase == Phase.READY && lastSyncAt > 0L) {
             graph?.let { g ->
@@ -753,6 +754,11 @@ class MainActivity : ComponentActivity() {
                     lastNetRetryAt = now
                     runOnUiThread {
                         if (phase != Phase.READY) return@runOnUiThread
+                        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                            // 断网恢复：上一轮临时失败的链接重新给一轮
+                            resetTransientLinkRetries()
+                            kickLinkRetries()
+                        }
                         if (System.currentTimeMillis() - lastSyncAt < autoRefreshTtlMs) return@runOnUiThread
                         autoRefresh()
                     }
@@ -869,7 +875,7 @@ class MainActivity : ComponentActivity() {
                 viewer = null
                 showUndo("已存进待办") { trash(saved) }
                 applyPendingStatus(localId, saved)
-                resolveLinkAsync(saved)
+                resolveLinkAsync(saved, fresh = true)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 pendingStatus.remove(localId)
@@ -993,7 +999,7 @@ class MainActivity : ComponentActivity() {
             busy = true
             var failed = false
             try {
-                doRefresh(live = !feedback)
+                doRefresh(live = !feedback, manualLink = feedback)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 failed = true
@@ -1068,13 +1074,13 @@ class MainActivity : ComponentActivity() {
         autoRefresh()
     }
 
-    private suspend fun doRefresh(live: Boolean) {
+    private suspend fun doRefresh(live: Boolean, manualLink: Boolean = false) {
         var healed = false
         var netRetried = false
         var dnsTries = 0
         while (true) {
             try {
-                loadOnce(live)
+                loadOnce(live, manualLink)
                 repairDuplicateAtts()
                 return
             } catch (t: Throwable) {
@@ -1126,7 +1132,7 @@ class MainActivity : ComponentActivity() {
             m.contains("broken pipe") || m.contains("stream reset")
     }
 
-    private suspend fun loadOnce(live: Boolean) {
+    private suspend fun loadOnce(live: Boolean, manualLink: Boolean = false) {
         val g = graph ?: GraphClient(
             tokenProvider = { oauth.accessToken() },
             forceRefresh = { oauth.forceRefresh() }
@@ -1172,7 +1178,7 @@ class MainActivity : ComponentActivity() {
         val freshAll = result.notes.filter { it.status < 2 }
         notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(withPendingNew(freshAll))))
         trashNotes = withPendingTrash(result.notes.filter { it.status >= 2 }.sortedWith(trashOrder))
-        backfillLinkTitles()
+        backfillLinkTitles(manual = manualLink)
         // 记下这次服务器真实返回的 id 集合：下次冷启动只铺这些缓存，
         // 服务器上已经删掉、但缓存文件还在的旧笔记不会再闪出来。
         getSharedPreferences("suiji_ids", MODE_PRIVATE).edit()
@@ -1283,7 +1289,7 @@ class MainActivity : ComponentActivity() {
                 notes = notes.sortedWith(noteOrder)
                 showUndo(if (link != null) "已存进待办" else "已新建笔记") { trash(saved) }
                 applyPendingStatus(localId, saved)
-                if (link != null) resolveLinkAsync(saved)
+                if (link != null) resolveLinkAsync(saved, fresh = true)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 pendingStatus.remove(localId)
@@ -1413,7 +1419,13 @@ class MainActivity : ComponentActivity() {
                         if (pendingPicks.isNotEmpty() || removedAtts.isNotEmpty()) "已保存，附件已更新"
                         else "已保存"
                     )
-                    if (link.isNotEmpty() && linkChanged) resolveLinkAsync(saved)
+                    // 链接改了要重新解析；没改但之前没解析出标题/作者，重新保存也算手动重试
+                    val savedLink = saved.link
+                    val linkBare = savedLink != null &&
+                        savedLink.title.isBlank() && savedLink.author.isBlank()
+                    if (link.isNotEmpty() && (linkChanged || linkBare)) {
+                        resolveLinkAsync(saved, fresh = true)
+                    }
                 } else {
                     editor = editor?.copy(
                         note = saved,
@@ -1437,49 +1449,188 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * 旧链接卡补标题：只补 title 为空的链接，每次刷新最多 3 条。
-     * 0.9.130 以前已建好但没解析成功的微信/微博卡，升级后会在这里自动补上。
-     */
-    private val linkResolveAttempted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /* ---------------- 链接标题解析的重试闭环（0.9.150） ----------------
+       每条空标题链接卡最多连试 4 次（首试 + 失败后隔 2 秒 / 15 秒 / 2 分钟），
+       第 4 次仍失败就停 24 小时，到期自动开新一轮；成功或永久性失败（抖音 / 404 / 无标题）即止。
+       状态落盘（LinkRetryStore），进程重启后接着走；下拉刷新、重新保存链接、断网恢复会立即重置。
+       每次刷新最多处理 3 条，避免批量打接口。 */
+    private val linkRetry by lazy { LinkRetryStore.load(this) }
+    private val linkInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var linkRetryTick: Job? = null
+    private val linkBackfillPerRun = 3
 
-    private fun backfillLinkTitles() {
-        notes.asSequence()
-            .filter { n ->
-                n.link != null && n.link.title.isBlank() && !n.itemId.startsWith("local-")
-            }
-            .take(3)
-            .forEach { n ->
-                if (linkResolveAttempted.add(n.itemId)) resolveLinkAsync(n)
-            }
+    /** 清掉某条链接的重试状态（成功、用户重新保存、链接换了都走这里）。 */
+    private fun clearLinkRetry(id: String) {
+        if (linkRetry.remove(id) != null) LinkRetryStore.save(this, linkRetry)
     }
 
-    /** 后台补标题/作者；只回填 link，不碰正文。失败就保留 URL 兜底。 */
-    private fun resolveLinkAsync(note: Note) {
-        val g = graph ?: return
-        val lk = note.link ?: return
-        scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                runCatching { LinkPreview.resolve(lk.url) }.getOrDefault(LinkPreview.Resolved())
-            }
-            if (r.title.isBlank() && r.author.isBlank()) return@launch
-            try {
-                val saved = withContext(Dispatchers.IO) {
-                    NotesRepo.updateLinkMeta(
-                        g, note,
-                        title = r.title.ifBlank { lk.title },
-                        author = r.author.ifBlank { lk.author },
-                        cacheDir = noteCache()
-                    )
-                }
-                notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
-                if (localEdits.containsKey(saved.itemId)) markLocalEdit(saved, 30_000L)
-                editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                // 解析只是锦上添花，失败不出红条，卡片继续显示 URL。
+    /** 断网恢复：上一轮是临时失败的条目重新给一轮，永久性失败的（抖音/404/无标题）不动。 */
+    private fun resetTransientLinkRetries() {
+        var changed = false
+        val it = linkRetry.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (!e.value.permanent) {
+                it.remove()
+                changed = true
             }
         }
+        if (changed) LinkRetryStore.save(this, linkRetry)
+    }
+
+    /**
+     * 处理到期的空标题链接卡。manual=true（下拉刷新）无视等待时间、全部重置；否则只挑到期的。
+     * 顺带清掉已删除 / 已换链接 / 已经有标题或作者的旧状态。
+     */
+    private fun backfillLinkTitles(manual: Boolean = false) {
+        // 列表还没加载好时什么都不做：prune 会把还没出现的笔记的退避状态误删
+        if (notes.isEmpty()) return
+        val now = System.currentTimeMillis()
+        // 只有「标题和作者都空」的笔记还需要补；local- 临时卡等真身回来再说
+        val live = HashMap<String, String?>()
+        notes.forEach { n ->
+            val lk = n.link
+            if (lk != null && lk.title.isBlank() && lk.author.isBlank() &&
+                !n.itemId.startsWith("local-")) {
+                live[n.itemId] = lk.url
+            }
+        }
+        LinkRetryStore.prune(this, linkRetry, live)
+        if (manual) {
+            // 用户明确要补：所有缺标题的链接重新开一轮
+            var changed = false
+            for (id in live.keys) {
+                if (linkRetry.remove(id) != null) changed = true
+            }
+            if (changed) LinkRetryStore.save(this, linkRetry)
+        }
+        val due = ArrayList<Pair<Note, Long>>()
+        notes.forEach { n ->
+            val lk = n.link ?: return@forEach
+            if (n.itemId.startsWith("local-")) return@forEach
+            if (lk.title.isNotBlank() || lk.author.isNotBlank()) return@forEach
+            val info = linkRetry[n.itemId]
+            when {
+                info == null -> due.add(n to 0L)
+                info.url != lk.url -> due.add(n to 0L)
+                info.permanent -> Unit
+                now >= info.nextAt -> due.add(n to info.nextAt)
+            }
+        }
+        due.sortBy { it.second }
+        var started = 0
+        for ((n, _) in due) {
+            if (started >= linkBackfillPerRun) break
+            if (n.itemId in linkInFlight) continue
+            val cur = linkRetry[n.itemId]
+            // 链接换了 / 冷却结束（24 小时）开新一轮：从第 1 次重新计数（只对真正本批启动的条目清）
+            val cooldownOver = cur != null && !cur.permanent &&
+                cur.tries >= LinkRetryStore.MAX_TRIES && now >= cur.nextAt
+            if (cur != null && (cur.url != n.link?.url || cooldownOver)) clearLinkRetry(n.itemId)
+            resolveLinkAsync(n)
+            started++
+        }
+    }
+
+    /** 空闲时到点自动补：只在前台跑，退后台就停，回前台由 onResume 重新接上（不做后台定时）。 */
+    private fun scheduleLinkRetryTick() {
+        linkRetryTick?.cancel()
+        linkRetryTick = null
+        val now = System.currentTimeMillis()
+        var earliest = Long.MAX_VALUE
+        notes.forEach { n ->
+            val lk = n.link ?: return@forEach
+            if (n.itemId.startsWith("local-")) return@forEach
+            if (lk.title.isNotBlank() || lk.author.isNotBlank()) return@forEach
+            // 只给「已经试过、正在等退避」的卡挂定时器；从没试过的由刷新时的 backfill 一次补 3 条，
+            // 不然升级后几十张旧卡会在这里连锁触发、一次把接口打爆。
+            val info = linkRetry[n.itemId] ?: return@forEach
+            if (info.permanent || info.url != lk.url) return@forEach
+            val at = info.nextAt
+            if (at < earliest) earliest = at
+        }
+        if (earliest == Long.MAX_VALUE) return
+        linkRetryTick = scope.launch {
+            delay((earliest - System.currentTimeMillis()).coerceAtLeast(1L))
+            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return@launch
+            backfillLinkTitles()
+        }
+    }
+
+    /** 回前台 / 网络恢复 / 刷新完成后的统一入口：先处理到期的，再把下一次到点挂上。 */
+    private fun kickLinkRetries() {
+        if (phase != Phase.READY) return
+        backfillLinkTitles()
+        scheduleLinkRetryTick()
+    }
+
+    /**
+     * 解析一条链接的标题/作者并回填。fresh=true 表示用户刚建/刚改/重新保存的链接：
+     * 清掉旧状态从第 1 次算起；fresh=false 走已有状态（失败后按退避记第 N 次）。
+     */
+    private fun resolveLinkAsync(note: Note, fresh: Boolean = false) {
+        val g = graph ?: return
+        val lk = note.link ?: return
+        val id = note.itemId
+        if (id.startsWith("local-")) return
+        if (fresh) clearLinkRetry(id)
+        if (!linkInFlight.add(id)) return
+        scope.launch {
+            var attempt = LinkPreview.Attempt(retryable = true, reason = "cancelled")
+            try {
+                attempt = withContext(Dispatchers.IO) {
+                    runCatching { LinkPreview.resolve(lk.url) }.getOrElse {
+                        LinkPreview.Attempt(retryable = true, reason = "err:" + it.javaClass.simpleName)
+                    }
+                }
+                val gotSomething = attempt.title.isNotBlank() || attempt.author.isNotBlank()
+                if (gotSomething) {
+                    // 用户可能刚改了链接或删了这条：旧 URL 的结果不许盖回去
+                    val cur = notes.firstOrNull { it.itemId == id }
+                    if (cur == null || cur.link?.url != lk.url) return@launch
+                    val saved = withContext(Dispatchers.IO) {
+                        NotesRepo.updateLinkMeta(
+                            g, note,
+                            title = attempt.title.ifBlank { lk.title },
+                            author = attempt.author.ifBlank { lk.author },
+                            cacheDir = noteCache()
+                        )
+                    }
+                    notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                    if (localEdits.containsKey(saved.itemId)) markLocalEdit(saved, 30_000L)
+                    editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
+                    clearLinkRetry(id)
+                } else {
+                    recordLinkFail(id, lk, attempt, null)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                // 包括「标题拿到了但写回云端失败」：按临时失败继续重试
+                recordLinkFail(id, lk, attempt, t)
+            } finally {
+                linkInFlight.remove(id)
+                scheduleLinkRetryTick()
+            }
+        }
+    }
+
+    /** 记一次失败：算下一次时间、落盘、写 link-fail.log；成功会清掉这条记录。 */
+    private fun recordLinkFail(id: String, lk: LinkInfo, attempt: LinkPreview.Attempt, io: Throwable?) {
+        val now = System.currentTimeMillis()
+        val prev = linkRetry[id]
+        val tries = if (prev != null && prev.url == lk.url) prev.tries + 1 else 1
+        val retryable = if (io != null) true else attempt.retryable
+        val reason = if (io != null) "save:" + io.javaClass.simpleName else attempt.reason.ifBlank { "empty" }
+        val info = if (retryable) {
+            val n = tries.coerceAtMost(LinkRetryStore.MAX_TRIES)
+            LinkRetryStore.Info(lk.url, n, now + LinkRetryStore.delayAfter(n), reason, permanent = false)
+        } else {
+            LinkRetryStore.Info(lk.url, LinkRetryStore.MAX_TRIES, Long.MAX_VALUE, reason, permanent = true)
+        }
+        linkRetry[id] = info
+        LinkRetryStore.save(this, linkRetry)
+        val host = runCatching { android.net.Uri.parse(lk.url).host.orEmpty() }.getOrDefault("")
+        WriteLog.linkFail(this, id, host, tries, reason, retryable)
     }
 
     private fun openExternalLink(url: String) {
@@ -2896,7 +3047,7 @@ class MainActivity : ComponentActivity() {
                 newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
                 applyPendingStatus(localId, saved)
                 showTip("已从分享建好一条链接笔记")
-                resolveLinkAsync(saved)
+                resolveLinkAsync(saved, fresh = true)
                 releasePendingNew(saved.itemId)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -3148,7 +3299,7 @@ class MainActivity : ComponentActivity() {
                         pendingNewIds.remove(localId)
                         releasePendingNew(nb.itemId)
                         // 等附件都挂完再解析链接标题：避免解析回包用「还没附件」的旧 json 把卡片盖空
-                        if (p.link != null) resolveLinkAsync(nb)
+                        if (p.link != null) resolveLinkAsync(nb, fresh = true)
                     }
                     val tail = if (statusErrMsg != null) "；$statusErrMsg" else ""
                     when {

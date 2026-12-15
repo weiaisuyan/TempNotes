@@ -19,6 +19,13 @@ object LinkPreview {
 
     data class Parts(val body: String, val url: String, val seed: String)
     data class Resolved(val title: String = "", val author: String = "")
+    /** 解析尝试的结果：带上失败原因和「值不值得自动重试」，供调用方做退避重试。 */
+    data class Attempt(
+        val title: String = "",
+        val author: String = "",
+        val retryable: Boolean = true,
+        val reason: String = ""
+    )
 
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -83,28 +90,53 @@ object LinkPreview {
         return t.startsWith("http://", true) || t.startsWith("https://", true)
     }
 
-    fun resolve(url: String): Resolved {
-        if (url.isBlank()) return Resolved()
+    fun resolve(url: String): Attempt {
+        if (url.isBlank()) return Attempt(retryable = false, reason = "blank-url")
         val host = runCatching { URL(url).host.lowercase() }.getOrDefault("")
-        return runCatching {
-            when {
-                host == "x.com" || host.endsWith("twitter.com") || host == "t.co" -> resolveX(url)
-                host == "b23.tv" || host.endsWith("bilibili.com") -> resolveBilibili(url)
-                host.endsWith("youtube.com") || host == "youtu.be" -> resolveYouTube(url)
-                host.endsWith("weibo.com") || host.endsWith("weibo.cn") -> resolveWeibo(url)
-                host == "mp.weixin.qq.com" -> resolveWechat(url)
+        val p = Probe()
+        return try {
+            val r = when {
+                host == "x.com" || host.endsWith("twitter.com") || host == "t.co" -> resolveX(url, p)
+                host == "b23.tv" || host.endsWith("bilibili.com") -> resolveBilibili(url, p)
+                host.endsWith("youtube.com") || host == "youtu.be" -> resolveYouTube(url, p)
+                host.endsWith("weibo.com") || host.endsWith("weibo.cn") -> resolveWeibo(url, p)
+                host == "mp.weixin.qq.com" -> resolveWechat(url, p)
                 host == "v.douyin.com" || host.endsWith("douyin.com") ||
-                    host.endsWith("iesdouyin.com") -> resolveDouyin(url)
-                else -> Resolved(title = fetchGenericTitle(url))
+                    host.endsWith("iesdouyin.com") -> {
+                    // 抖音按设计不做无意义的网络请求，标题来自分享文案；纯链接卡不重试。
+                    p.note("skip-douyin", false)
+                    Resolved()
+                }
+                else -> fetchGenericTitle(url, p)
             }
-        }.getOrDefault(Resolved())
+            if (r.title.isNotBlank() || r.author.isNotBlank()) {
+                Attempt(title = r.title, author = r.author, retryable = false, reason = "")
+            } else {
+                // 所有请求都正常返回但没拿到内容：对社交平台按临时空结果处理，留重试机会。
+                if (p.parts.isEmpty()) p.note("empty", true)
+                Attempt(retryable = !p.allPermanent, reason = p.reason())
+            }
+        } catch (t: Throwable) {
+            Attempt(retryable = true, reason = "err:" + t.javaClass.simpleName)
+        }
     }
 
-    private fun resolveX(url: String): Resolved {
+    /** 一次尝试里各请求的失败记录。allPermanent 保持 true 表示全是永久性失败（404/无标题）。 */
+    private class Probe {
+        val parts = ArrayList<String>(3)
+        var allPermanent = true
+        fun note(msg: String, retryable: Boolean) {
+            if (parts.size < 4) parts.add(msg)
+            if (retryable) allPermanent = false
+        }
+        fun reason(): String = parts.joinToString(";")
+    }
+
+    private fun resolveX(url: String, p: Probe): Resolved {
         // 手机网络经常连不上 X 自己的 oEmbed；先走第三方只读镜像，失败再回退官方。
         val id = Regex("""/status(?:es)?/(\d+)""").find(url)?.groupValues?.get(1)
         if (!id.isNullOrBlank()) {
-            val fx = httpGet("https://api.fxtwitter.com/status/$id", 4500)
+            val fx = httpGet("https://api.fxtwitter.com/status/$id", 4500, probe = p)
             val tweet = runCatching { JSONObject(fx.orEmpty()).optJSONObject("tweet") }.getOrNull()
             if (tweet != null) {
                 val title = tweetText(tweet.optString("text"))
@@ -114,7 +146,7 @@ object LinkPreview {
         }
 
         val api = "https://publish.twitter.com/oembed?url=" + URLEncoder.encode(url, "UTF-8")
-        val json = httpGet(api, 5000) ?: return Resolved()
+        val json = httpGet(api, 5000, probe = p) ?: return Resolved()
         val obj = JSONObject(json)
         val author = obj.optString("author_name").trim()
         val html = obj.optString("html")
@@ -131,9 +163,9 @@ object LinkPreview {
         return text
     }
 
-    private fun resolveBilibili(url: String): Resolved {
-        val bv = Regex("""BV[0-9A-Za-z]{10}""").find(url)?.value ?: return Resolved(title = fetchGenericTitle(url))
-        val json = httpGet("https://api.bilibili.com/x/web-interface/view?bvid=$bv", 4500)
+    private fun resolveBilibili(url: String, p: Probe): Resolved {
+        val bv = Regex("""BV[0-9A-Za-z]{10}""").find(url)?.value ?: return fetchGenericTitle(url, p)
+        val json = httpGet("https://api.bilibili.com/x/web-interface/view?bvid=$bv", 4500, probe = p)
             ?: return Resolved()
         val data = JSONObject(json).optJSONObject("data") ?: return Resolved()
         return Resolved(
@@ -142,9 +174,9 @@ object LinkPreview {
         )
     }
 
-    private fun resolveYouTube(url: String): Resolved {
+    private fun resolveYouTube(url: String, p: Probe): Resolved {
         val api = "https://www.youtube.com/oembed?format=json&url=" + URLEncoder.encode(url, "UTF-8")
-        val json = httpGet(api, 4500) ?: return Resolved()
+        val json = httpGet(api, 4500, probe = p) ?: return Resolved()
         val obj = JSONObject(json)
         return Resolved(
             title = cleanTitle(obj.optString("title")),
@@ -152,8 +184,8 @@ object LinkPreview {
         )
     }
 
-    private fun resolveWeibo(url: String): Resolved {
-        val id = weiboStatusId(url) ?: return Resolved(title = fetchGenericTitle(url))
+    private fun resolveWeibo(url: String, p: Probe): Resolved {
+        val id = weiboStatusId(url) ?: return fetchGenericTitle(url, p)
         val json = httpGet(
             "https://m.weibo.cn/statuses/show?id=$id",
             5000,
@@ -163,11 +195,12 @@ object LinkPreview {
                 "Referer" to "https://m.weibo.cn/",
                 "X-Requested-With" to "XMLHttpRequest",
                 "MWeibo-Pwa" to "1"
-            )
-        ) ?: return Resolved(title = fetchGenericTitle(url))
+            ),
+            probe = p
+        ) ?: return fetchGenericTitle(url, p)
         val o = runCatching { JSONObject(json) }.getOrNull()
-        if (o == null || o.optInt("ok", 0) != 1) return Resolved(title = fetchGenericTitle(url))
-        val data = o.optJSONObject("data") ?: return Resolved(title = fetchGenericTitle(url))
+        if (o == null || o.optInt("ok", 0) != 1) return fetchGenericTitle(url, p)
+        val data = o.optJSONObject("data") ?: return fetchGenericTitle(url, p)
         val text = oneLine(htmlToText(data.optString("text")))
         val user = data.optJSONObject("user")?.optString("screen_name").orEmpty()
         if (text.isBlank()) return Resolved(author = prefixAt(user))
@@ -198,12 +231,10 @@ object LinkPreview {
      *  - 短链跳到 iesdouyin 分享页，SSR 的 `_ROUTER_DATA` 里没有 desc/nickname；
      *  - 再跳到 www.douyin.com 是 404；
      *  - aweme detail 接口被 ArgusSecurityPlugin 挡住（403 Uifid Not Found）。
-     * 所以这里不做无意义的网络请求，标题/作者由分享文案在 ClipboardLink 里带进来，
+     * 所以 resolve() 里对抖音不做无意义的网络请求，标题/作者由分享文案在 ClipboardLink 里带进来，
      * 作为 fallback 写进链接卡；纯链接没有文案时卡片就只显示 URL。
      */
-    private fun resolveDouyin(url: String): Resolved = Resolved()
-
-    private fun resolveWechat(url: String): Resolved {
+    private fun resolveWechat(url: String, p: Probe): Resolved {
         val html = httpGet(
             url,
             7000,
@@ -212,7 +243,8 @@ object LinkPreview {
                 "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Referer" to "https://mp.weixin.qq.com/"
             ),
-            maxBytes = MAX_WECHAT_BYTES
+            maxBytes = MAX_WECHAT_BYTES,
+            probe = p
         ) ?: return Resolved()
         if (looksBlocked(html)) return Resolved()
         val title = firstNonBlank(
@@ -226,22 +258,27 @@ object LinkPreview {
             attrValue(html, "data-nickname"),
             jsVar(html, "nickname")
         )
-        if (title.isBlank()) return Resolved(title = fetchGenericTitle(url))
+        if (title.isBlank()) return fetchGenericTitle(url, p)
         return Resolved(
             title = truncate(cleanTitle(title), 140),
             author = cleanTitle(author)
         )
     }
 
-    private fun fetchGenericTitle(url: String): String {
-        val html = httpGet(url, 4500) ?: return ""
+    private fun fetchGenericTitle(url: String, p: Probe): Resolved {
+        val html = httpGet(url, 4500, probe = p) ?: return Resolved()
         val title = firstNonBlank(
             metaContent(html, "og:title"),
             metaContent(html, "twitter:title"),
             htmlTitle(html),
             metaContent(html, "og:description")
         )
-        return truncate(cleanTitle(title), 140)
+        if (title.isBlank()) {
+            // 页面正常打开但确实没有标题：重试也不会变，标成永久性失败。
+            p.note("no-title", false)
+            return Resolved()
+        }
+        return Resolved(title = truncate(cleanTitle(title), 140))
     }
 
     private fun metaContent(html: String, key: String): String {
@@ -287,11 +324,12 @@ object LinkPreview {
         url: String,
         timeoutMs: Int,
         headers: Map<String, String> = emptyMap(),
-        maxBytes: Int = MAX_HTML_BYTES
+        maxBytes: Int = MAX_HTML_BYTES,
+        probe: Probe? = null
     ): String? {
         var conn: HttpURLConnection? = null
-        return runCatching {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        return try {
+            val c = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -301,11 +339,23 @@ object LinkPreview {
                 setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
-            val code = conn!!.responseCode
-            if (code !in 200..299) return null
-            val bytes = conn!!.inputStream.use { readAtMost(it, maxBytes) }
-            decodeBody(bytes, conn!!.contentType)
-        }.getOrNull().also { runCatching { conn?.disconnect() } }
+            conn = c
+            val code = c.responseCode
+            if (code !in 200..299) {
+                // 404/410/400/405 是内容层面的永久失败，其余（429/5xx/403 风控等）还有重试价值。
+                val permanent = code == 400 || code == 404 || code == 405 || code == 410
+                probe?.note("http$code", !permanent)
+                null
+            } else {
+                val bytes = c.inputStream.use { readAtMost(it, maxBytes) }
+                decodeBody(bytes, c.contentType)
+            }
+        } catch (t: Throwable) {
+            probe?.note("io:" + t.javaClass.simpleName, true)
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
     }
 
     private fun readAtMost(input: InputStream, maxBytes: Int): ByteArray {

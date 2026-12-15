@@ -21,6 +21,8 @@ object WriteLog {
 
     private const val TAG = "SuijiWrite"
     private const val NAME = "write-fail.log"
+    private const val TAG_LINK = "SuijiLink"
+    private const val LINK_NAME = "link-fail.log"
     private const val MAX_BYTES = 64 * 1024
     private val lock = Any()
 
@@ -34,12 +36,30 @@ object WriteLog {
             append(": ").append((t.message ?: "").replace('\n', ' ').take(200))
         }
         runCatching { Log.w(TAG, line) }
+        appendRotated(ctx, NAME, line)
+    }
+
+    /** 链接标题解析失败一行：时间、第几次、笔记 id、域名、是否还会自动重试、原因。 */
+    fun linkFail(ctx: Context, id: String, host: String, attempt: Int, reason: String, retryable: Boolean) {
+        val line = buildString {
+            append(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()))
+            append(" #").append(attempt)
+            if (id.isNotBlank()) append(" id=").append(id.take(12))
+            append(" host=").append(host.ifBlank { "-" })
+            append(" retry=").append(if (retryable) "yes" else "no")
+            append(' ').append(reason.replace('\n', ' ').take(160))
+        }
+        runCatching { Log.w(TAG_LINK, line) }
+        appendRotated(ctx, LINK_NAME, line)
+    }
+
+    private fun appendRotated(ctx: Context, name: String, line: String) {
         synchronized(lock) {
             runCatching {
                 val dir = File(ctx.filesDir, "log").also { it.mkdirs() }
-                val f = File(dir, NAME)
+                val f = File(dir, name)
                 if (f.length() > MAX_BYTES) {
-                    val old = File(dir, "$NAME.1")
+                    val old = File(dir, "$name.1")
                     old.delete()
                     f.renameTo(old)
                 }
