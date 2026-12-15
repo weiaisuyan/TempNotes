@@ -6092,7 +6092,8 @@ private fun AttTile(
             // 右下角：没下过的文件格给一个下载入口。
             // 「下载中 → 取消」不再挤在这个位置（和下载键同一个坑，容易点错），
             // 已经挪到右上角那颗贴角扇形上，和删除键共用同一套形状。
-            if (isFileTile && !cached && dl == null) {
+            // 本地临时卡（分享/新建上传中）的格子还没有云端副本可下，别显示下载角标。
+            if (isFileTile && !cached && dl == null && !uploadPending && !note.itemId.startsWith("local-")) {
                 DownloadPill(onDownload, Modifier.align(Alignment.BottomEnd).padding(3.dp))
             }
             // 已经下载好的附件：管理态右下角把「下载」那颗位置让给「存到手机」。

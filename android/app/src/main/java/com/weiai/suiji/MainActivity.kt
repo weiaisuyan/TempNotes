@@ -271,7 +271,9 @@ class MainActivity : ComponentActivity() {
     private data class SharedPayload(
         val text: String,
         val uris: List<Uri>,
-        val link: LinkInfo? = null
+        val link: LinkInfo? = null,
+        /** 超过 9 个上限被忽略的附件数（要明确告诉用户，不静默丢）。 */
+        val dropped: Int = 0
     )
 
     /** 目录 ID 的缓存失效（404）后最多自愈一次，避免死循环重试。 */
@@ -631,7 +633,37 @@ class MainActivity : ComponentActivity() {
             maybeApplyShare()
             maybeCheckClipboard()
         }
-        consumeShareIntent(intent)
+        // 旋屏/配置变化重建时同一份分享 Intent 还在 getIntent() 里，
+        // 再消费一次就会重复建一条笔记；首次创建才读 Intent，未落地完的分享从 savedInstanceState 恢复。
+        if (savedInstanceState == null) {
+            consumeShareIntent(intent)
+        } else {
+            runCatching {
+                val text = savedInstanceState.getString("share_text") ?: ""
+                @Suppress("DEPRECATION")
+                val uris = savedInstanceState.getParcelableArrayList<Uri>("share_uris").orEmpty()
+                val linkUrl = savedInstanceState.getString("share_link_url").orEmpty()
+                val linkTitle = savedInstanceState.getString("share_link_title").orEmpty()
+                val linkAuthor = savedInstanceState.getString("share_link_author").orEmpty()
+                val dropped = savedInstanceState.getInt("share_dropped", 0)
+                if (text.isNotBlank() || uris.isNotEmpty()) {
+                    val link = if (linkUrl.isNotBlank()) LinkInfo(linkUrl, linkTitle, linkAuthor) else null
+                    sharedPayload = SharedPayload(text, uris, link, dropped)
+                }
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        sharedPayload?.let { p ->
+            outState.putString("share_text", p.text)
+            outState.putParcelableArrayList("share_uris", ArrayList(p.uris))
+            outState.putString("share_link_url", p.link?.url.orEmpty())
+            outState.putString("share_link_title", p.link?.title.orEmpty())
+            outState.putString("share_link_author", p.link?.author.orEmpty())
+            outState.putInt("share_dropped", p.dropped)
+        }
     }
 
     override fun onDestroy() {
@@ -1102,13 +1134,15 @@ class MainActivity : ComponentActivity() {
         val result = NotesRepo.load(g, fid, noteCache(), notes + trashNotes) { partial, loaded, total ->
             if (live) {
                 // 首屏/收件箱首次加载才边到边显示
-                notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(partial.filter { it.status < 2 })))
+                val fresh = partial.filter { it.status < 2 }
+                notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(withPendingNew(fresh))))
                 trashNotes = withPendingTrash(partial.filter { it.status >= 2 }.sortedWith(trashOrder))
                 syncLoaded = loaded
                 syncTotal = total
             }
         }
-        notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(result.notes.filter { it.status < 2 })))
+        val freshAll = result.notes.filter { it.status < 2 }
+        notes = applyQueuedSorts(hidePendingClean(applyLocalEdits(withPendingNew(freshAll))))
         trashNotes = withPendingTrash(result.notes.filter { it.status >= 2 }.sortedWith(trashOrder))
         backfillLinkTitles()
         // 记下这次服务器真实返回的 id 集合：下次冷启动只铺这些缓存，
@@ -1404,6 +1438,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
+                if (localEdits.containsKey(saved.itemId)) markLocalEdit(saved, 30_000L)
                 editor?.let { st -> if (st.note?.itemId == saved.itemId) editor = st.copy(note = saved) }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -1455,6 +1490,32 @@ class MainActivity : ComponentActivity() {
         localEdits.entries.removeAll { it.value.second < now }
         if (localEdits.isEmpty()) return list
         return list.map { n -> localEdits[n.itemId]?.first ?: n }.sortedWith(noteOrder)
+    }
+
+    /**
+     * 分享/乐观新建正在上传的卡片 id：列表刷新回来时如果还是分享前的旧快照，
+     * 结果里没有这张卡，就把它补回去，别让卡片闪没（本地临时卡不受服务器 id 集合约束）。
+     */
+    private val pendingNewIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun withPendingNew(list: List<Note>): List<Note> {
+        if (pendingNewIds.isEmpty()) return list
+        val have = list.mapTo(HashSet()) { it.itemId }
+        val extra = notes.filter { it.itemId in pendingNewIds && it.itemId !in have }
+        return if (extra.isEmpty()) list else list + extra
+    }
+
+    /** 新一轮刷新回来前先别撤掉保护；等正在跑的那轮刷新结束（它回来时还能把新卡补上）再撤。 */
+    private fun releasePendingNew(id: String) {
+        val job = loadJob
+        if (job == null || !job.isActive) {
+            pendingNewIds.remove(id)
+            return
+        }
+        scope.launch {
+            runCatching { job.join() }
+            pendingNewIds.remove(id)
+        }
     }
 
     private fun togglePin(n: Note) {
@@ -2540,24 +2601,22 @@ class MainActivity : ComponentActivity() {
     /**
      * 浏览器 / 相册 / 别的 App「分享 → 随记」的入口（ACTION_SEND / SEND_MULTIPLE）。
      *
-     * 分两种：
-     * - 只有文字（浏览器分享网页最常见）：塞进顶部输入框，用户看一眼再点 ＋；
-     *   不直接落库，避免把分享面板里的标题/副标题一起当笔记存下来。
-     * - 带文件（图片、PDF、音频…）：直接新建一条笔记再把它们当附件传上去，
-     *   否则「分享一张图」等于什么都没发生。
+     * 纯文字（常见于浏览器分享网页）：塞进顶部输入框，用户看一眼再点 ＋；
+     * 带链接或文件：先本地乐观插一张临时卡（图片立刻有本地缩略图、文件立刻有类型格），
+     * 云端建笔记/复制/上传都在后台跑，不再先建出一条空待办再慢慢长图。
      */
     private fun consumeShareIntent(intent: Intent?) {
-        val act = intent?.action ?: return
+        val i = intent ?: return
+        val act = i.action ?: return
         if (act != Intent.ACTION_SEND && act != Intent.ACTION_SEND_MULTIPLE) return
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val text = runCatching { i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() }.getOrNull()
+            ?.trim().orEmpty()
         // 浏览器有时只给 HTML
-        val html = intent.getStringExtra(Intent.EXTRA_HTML_TEXT).orEmpty()
+        val html = runCatching { i.getStringExtra(Intent.EXTRA_HTML_TEXT) }.getOrNull().orEmpty()
         val body = if (text.isNotBlank()) text else html.trim()
-        @Suppress("DEPRECATION")
-        val uris: List<Uri> = when (act) {
-            Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
-            else -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.take(9) ?: emptyList()
-        }
+        val allUris = shareUrisFrom(i)
+        val uris = allUris.take(9)
+        val dropped = (allUris.size - uris.size).coerceAtLeast(0)
         if (body.isBlank() && uris.isEmpty()) {
             showTip("这次分享没带内容")
             return
@@ -2571,23 +2630,70 @@ class MainActivity : ComponentActivity() {
         sharedPayload = SharedPayload(
             text = if (link != null) parts.body else body,
             uris = uris,
-            link = link
+            link = link,
+            dropped = dropped
         )
         maybeApplyShare()
     }
 
-    /** 有分享内容、并且已经登录 + 拿到目录 id 时，才真正落地。 */
+    /**
+     * 不同分享来源对 EXTRA_STREAM / ClipData 的打包方式不一致：
+     * Uri、Uri 数组/列表、字符串路径都接；只认本地文件 scheme（content/file/android.resource），
+     * 避免把浏览器 ClipData 里的 http 网址误当附件。
+     */
+    private fun shareUrisFrom(intent: Intent): List<Uri> {
+        val out = ArrayList<Uri>()
+        fun add(x: Any?) {
+            when (x) {
+                null -> {}
+                is Uri -> {
+                    when (x.scheme?.lowercase()) {
+                        "content", "file", "android.resource" -> out.add(x)
+                        null -> {
+                            val path = x.path.orEmpty()
+                            if (path.isNotBlank() && java.io.File(path).isFile) {
+                                runCatching { out.add(Uri.fromFile(java.io.File(path))) }
+                            }
+                        }
+                    }
+                }
+                is String -> {
+                    val t = x.trim()
+                    if (t.isNotEmpty()) {
+                        val u = runCatching { Uri.parse(t) }.getOrNull()
+                        if (u != null) {
+                            if (u.scheme == null) {
+                                val f = java.io.File(t)
+                                if (f.isFile) runCatching { out.add(Uri.fromFile(f)) }
+                            } else add(u)
+                        }
+                    }
+                }
+                is Array<*> -> x.forEach { add(it) }
+                is Iterable<*> -> x.forEach { add(it) }
+            }
+        }
+        runCatching { intent.extras?.get(Intent.EXTRA_STREAM) }.getOrNull()?.let { add(it) }
+        // EXTRA_STREAM 没给时才读 ClipData：有些浏览器把页面文本也塞进 ClipData，不能当附件收。
+        if (out.isEmpty()) {
+            runCatching {
+                val clip = intent.clipData
+                if (clip != null) for (k in 0 until clip.itemCount) add(clip.getItemAt(k).uri)
+            }
+        }
+        return out.filter { it.toString().isNotBlank() }.distinctBy { it.toString() }
+    }
+
+    /** 有分享内容、并且已经登录时，才真正落地。 */
     private fun maybeApplyShare() {
         val p = sharedPayload ?: return
         if (phase != Phase.READY) return
-        // 纯文字：有链接直接建卡片（后台解析），没链接仍放进输入框。
+        // 纯文字：有链接直接建卡片（乐观卡 + 后台解析），没链接仍放进输入框。
         if (p.uris.isEmpty()) {
-            val g = graph
-            val fid = folderId
-            if (p.link != null && g != null && fid != null) {
+            if (p.link != null) {
                 sharedPayload = null
-                shareLinkOnly(g, fid, p)
-            } else if (p.link == null) {
+                shareLinkOptimistic(p)
+            } else {
                 sharedPayload = null
                 composerPrefill = p.text
                 composerPrefillToken = System.nanoTime()
@@ -2603,94 +2709,424 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        val g = graph ?: return
         sharedPayload = null
-        shareWithAttachments(g, p)
+        shareFilesOptimistic(p)
     }
 
-    /** 纯链接分享：直接落一条卡片，标题作者后台补，用户不用再点保存。 */
-    private fun shareLinkOnly(g: GraphClient, fid: String, p: SharedPayload) {
+    /** 冷启动分享不必等首屏 refresh 把 graph 建出来。 */
+    private fun ensureGraph(): GraphClient = graph ?: GraphClient(
+        tokenProvider = { oauth.accessToken() },
+        forceRefresh = { oauth.forceRefresh() }
+    ).also { graph = it }
+
+    /** notes 目录 id：优先用上次缓存的 id；没有才现查，同样不等整轮列表同步。 */
+    private suspend fun ensureFolderId(g: GraphClient): String {
+        folderId?.let { return it }
+        val ids = getSharedPreferences("suiji_ids", MODE_PRIVATE)
+        ids.getString("notes", null)?.takeIf { it.isNotBlank() }?.let {
+            folderId = it
+            return it
+        }
+        val id = withContext(Dispatchers.IO) { NotesRepo.resolveFolderId(g) }
+        folderId = id
+        ids.edit().putString("notes", id).apply()
+        return id
+    }
+
+    /** 一条带本地占位附件的分享卡片状态：还没传完的显示本地文件，传完换成云端附件。 */
+    private class ShareItem(
+        val id: String,
+        val uri: Uri,
+        val name: String,
+        val mime: String,
+        var size: Long,
+        var pick: DraftPick? = null,
+        var uploaded: Att? = null,
+        var failed: Boolean = false
+    )
+
+    private fun localAttOf(item: ShareItem): Att = Att(
+        id = item.id,
+        kind = if (item.mime.startsWith("image/")) "image" else "file",
+        name = item.name,
+        size = item.pick?.size ?: item.size,
+        stored = item.pick?.file?.absolutePath.orEmpty()
+    )
+
+    private fun localShareNote(
+        localId: String,
+        now: Long,
+        text: String,
+        link: LinkInfo?,
+        atts: List<Att>,
+        rev: Int
+    ): Note {
+        val summary = atts.joinToString(" · ") { it.name }
+        return Note(
+            id = localId,
+            itemId = localId,
+            name = "",
+            text = text,
+            display = "",
+            status = 0,
+            pinned = false,
+            created = now,
+            updated = now,
+            sort = now,
+            color = "",
+            eTag = "local-$now-$rev",
+            rawJson = "",
+            attSummary = summary,
+            imageAtt = atts.firstOrNull { it.isImage }?.name,
+            link = link,
+            atts = atts
+        )
+    }
+
+    /** 云端卡 + 还没传完的本地占位格，按原分享顺序合并；失败的直接不显示。 */
+    private fun mergedShareNote(base: Note, items: List<ShareItem>): Note {
+        val uiAtts = items.mapNotNull { item ->
+            item.uploaded ?: if (!item.failed) localAttOf(item) else null
+        }
+        return base.copy(
+            atts = uiAtts,
+            attSummary = uiAtts.joinToString(" · ") { it.name },
+            imageAtt = uiAtts.firstOrNull { it.isImage }?.name
+        )
+    }
+
+    /** 用新卡片替换指定 id（本地临时卡换成云端真身时连 localId 一起清掉），保持排序。 */
+    private fun publishNote(note: Note, dropId: String? = null) {
+        notes = (notes.filterNot { it.itemId == note.itemId || (dropId != null && it.itemId == dropId) } + note)
+            .sortedWith(noteOrder)
+    }
+
+    private fun safeShareMeta(uri: Uri): PendingPick =
+        runCatching { readPickedMeta(uri) }.getOrElse {
+            val raw = uri.lastPathSegment?.substringAfterLast('/').orEmpty().trim()
+            val name = raw.ifBlank { "随记-${System.currentTimeMillis()}.bin" }
+            PendingPick(uri, name, "application/octet-stream", -1L)
+        }
+
+    /** 多选里可能有两个同名文件（不同目录的 image.jpg）：先各自加序号，本地缩略图和云端附件才对得上。 */
+    private fun uniqueShareName(raw: String, used: Set<String>): String {
+        val name = raw.trim().ifBlank { "附件" }
+        if (name !in used) return name
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 2
+        while ("$base ($i)$ext" in used) i++
+        return "$base ($i)$ext"
+    }
+
+    /** 纯链接分享：先本地乐观卡，再后台建云端链接卡；标题作者照旧后台补。 */
+    private fun shareLinkOptimistic(p: SharedPayload) {
         val lk = p.link ?: return
+        val now = System.currentTimeMillis()
+        val localId = "local-$now"
+        val local = localShareNote(localId, now, p.text, lk, emptyList(), 0)
+        pendingNewIds.add(localId)
+        notes = (notes + local).sortedWith(noteOrder)
+        newNoteSignal = localId to System.nanoTime()
+        if (editor == null) {
+            trashOpen = false
+            viewer = null
+        }
         scope.launch {
             try {
+                val g = ensureGraph()
+                val fid = ensureFolderId(g)
                 val saved = withContext(Dispatchers.IO) {
                     NotesRepo.createLink(g, fid, p.text, lk, noteCache())
                 }
-                notes = (notes + saved).sortedWith(noteOrder)
-                // 分享建卡：让列表滚到新卡并闪一下，用户才知道落点了
-                newNoteSignal = saved.itemId to System.nanoTime()
-                trashOpen = false
-                viewer = null
+                pendingNewIds.remove(localId)
+                pendingNewIds.add(saved.itemId)
+                publishNote(saved, dropId = localId)
+                markLocalEdit(saved, 30_000L)
+                newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
+                applyPendingStatus(localId, saved)
+                if (p.dropped > 0) banner = "另有 ${p.dropped} 个附件超过 9 个上限未接收"
                 showTip("已从分享建好一条链接笔记")
                 resolveLinkAsync(saved)
+                releasePendingNew(saved.itemId)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                report(t)
-                composerPrefill = p.text
+                pendingStatus.remove(localId)
+                pendingNewIds.remove(localId)
+                notes = notes.filterNot { it.itemId == localId }
+                val back = p.text.ifBlank { lk.url }
+                composerPrefill = back
+                composerPrefillFocus = true
                 composerPrefillToken = System.nanoTime()
+                draftText = back
+                persistDraftNow()
+                report(t)
             }
         }
     }
 
-    /** 分享带文件：先建一条笔记，再把文件逐个传成附件（串行，别互相覆盖 atts）。 */
-    private fun shareWithAttachments(g: GraphClient, p: SharedPayload) {
-        val fid = folderId ?: run {
-            // 目录还没解析好（极少见）：退回只处理文字，别把附件悄悄丢掉
-            composerPrefill = p.text
-            composerPrefillToken = System.nanoTime()
-            banner = "还在同步，文件先没接收；文字已放进输入框。"
-            return
-        }
+    /**
+     * 分享带文件：立刻插入带本地占位格的临时卡（图片马上显示本地缩略图、视频/文件显示类型格），
+     * 后台上传：云端建笔记与复制文件并行，再逐个传成附件；每传完一个替换一格，不再先出空卡。
+     */
+    private fun shareFilesOptimistic(p: SharedPayload) {
         scope.launch {
+            val metas = withContext(Dispatchers.IO) { p.uris.map { safeShareMeta(it) } }
+            if (metas.isEmpty()) {
+                if (p.text.isBlank() && p.link == null) showTip("这次分享没带内容")
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            val localId = "local-$now"
+            val usedNames = HashSet<String>()
+            val items = metas.map { m ->
+                val nm = uniqueShareName(m.name, usedNames)
+                usedNames.add(nm)
+                ShareItem(
+                    id = DraftStore.newId(),
+                    uri = m.uri,
+                    name = nm,
+                    mime = m.mime,
+                    size = m.size
+                )
+            }
+            var rev = 0
+            fun currentLocal(): Note {
+                val base = localShareNote(
+                    localId, now, p.text, p.link,
+                    items.filterNot { it.failed }.map { localAttOf(it) }, rev
+                )
+                // 上传/复制期间用户可能已经左滑了临时卡：保留当前乐观状态，别被重画打回未完成
+                val cur = notes.firstOrNull { it.itemId == localId } ?: return base
+                return if (cur.status != base.status || cur.pinned != base.pinned || cur.sort != base.sort) {
+                    base.copy(status = cur.status, pinned = cur.pinned, sort = cur.sort, updated = cur.updated)
+                } else base
+            }
+            pendingNewIds.add(localId)
+            publishNote(currentLocal())
+            newNoteSignal = localId to System.nanoTime()
+            if (editor == null) {
+                trashOpen = false
+                viewer = null
+            }
+
             uploadLock.withLock {
                 uploading = true
-                var cur: Note
+                val pendingIds = items.map { it.id }.toSet()
+                UploadBus.pending = pendingIds
+                UploadBus.uploading = null
                 var ok = 0
                 var fail = 0
                 var firstErr = ""
+                val copied = ArrayList<DraftPick>()
+                var cloud: Note? = null
+                var wantedStatus: Int? = null
+                var statusErrMsg: String? = null
                 try {
-                    cur = withContext(Dispatchers.IO) {
-                        if (p.link != null) NotesRepo.createLink(g, fid, p.text, p.link, noteCache())
-                        else NotesRepo.create(g, fid, p.text, noteCache())
-                    }
-                    notes = (notes + cur).sortedWith(noteOrder)
-                    newNoteSignal = cur.itemId to System.nanoTime()
-                    if (p.link != null) resolveLinkAsync(cur)
-                    val b = blobsFolder(g)
-                    for (u in p.uris) {
-                        var picked: Picked? = null
+                    val g = ensureGraph()
+                    val createErr = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val createJob = async {
                         try {
-                            picked = withContext(Dispatchers.IO) { readPicked(u) }
-                            val p = picked!!
+                            val fid = ensureFolderId(g)
+                            withContext(Dispatchers.IO) {
+                                if (p.link != null) NotesRepo.createLink(g, fid, p.text, p.link, noteCache())
+                                else NotesRepo.create(g, fid, p.text, noteCache())
+                            }
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            createErr.set(t)
+                            null
+                        }
+                    }
+
+                    fun displayCloud(base: Note): Note {
+                        val m = mergedShareNote(base, items)
+                        val st = wantedStatus ?: return m
+                        return if (m.status == st) m else m.copy(
+                            status = st,
+                            pinned = false,
+                            sort = System.currentTimeMillis(),
+                            updated = System.currentTimeMillis()
+                        )
+                    }
+
+                    // 云端建笔记和本地复制并行：复制完一张，本地缩略图/文件格立刻可用
+                    for (item in items) {
+                        if (createErr.get() != null) break
+                        val pick = withContext(Dispatchers.IO) {
+                            runCatching {
+                                DraftStore.copyIn(this@MainActivity, item.id, item.uri, item.name, item.mime)
+                            }.getOrNull()
+                        }
+                        if (pick != null) {
+                            item.pick = pick
+                            item.size = pick.size
+                            copied.add(pick)
+                            rev++
+                            if (cloud == null) {
+                                publishNote(currentLocal())
+                            } else {
+                                val m = displayCloud(cloud!!)
+                                publishNote(m)
+                                markLocalEdit(m, 600_000L)
+                            }
+                        } else {
+                            item.failed = true
+                            fail++
+                            UploadBus.pending = UploadBus.pending - item.id
+                            if (firstErr.isBlank()) firstErr = "读不到「${item.name}」"
+                            rev++
+                            if (cloud == null) {
+                                publishNote(currentLocal())
+                            } else {
+                                val m = displayCloud(cloud!!)
+                                publishNote(m)
+                                markLocalEdit(m, 600_000L)
+                            }
+                        }
+                    }
+
+                    val saved = createJob.await() ?: throw (createErr.get() ?: GraphException("新建笔记失败"))
+                    cloud = saved
+                    wantedStatus = pendingStatus.remove(localId)
+                    pendingNewIds.remove(localId)
+                    pendingNewIds.add(saved.itemId)
+                    val firstMerge = displayCloud(saved)
+                    publishNote(firstMerge, dropId = localId)
+                    markLocalEdit(firstMerge, 600_000L)
+                    newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
+
+                    val b = withContext(Dispatchers.IO) { blobsFolder(g) }
+                    var base = saved
+                    for (item in items) {
+                        val pick = item.pick
+                        if (item.failed || pick == null) continue
+                        UploadBus.uploading = item.id
+                        try {
                             if (b == null) throw GraphException("云端没找到 blobs 附件目录")
-                            val saved = withContext(Dispatchers.IO) {
+                            val before = base
+                            val addedNote = withContext(Dispatchers.IO) {
                                 NotesRepo.addAttachment(
-                                    g, b, cur, p.name, p.mime, p.file,
+                                    g, b, base, item.name, item.mime, pick.file,
                                     noteCache(), thumbCache()
                                 )
                             }
-                            cur = saved
-                            notes = notes.map { if (it.itemId == saved.itemId) saved else it }
-                                .sortedWith(noteOrder)
+                            val added = addedNote.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
+                                ?: throw GraphException("云端没有返回新附件")
+                            base = addedNote
+                            cloud = addedNote
+                            item.uploaded = added
                             ok++
+                            copied.remove(pick)
+                            runCatching { cacheSharedOriginal(addedNote.id, added, pick) }
+                            UploadBus.pending = UploadBus.pending - item.id
+                            UploadBus.uploading = null
+                            DraftStore.removePick(pick)
+                            val m = displayCloud(addedNote)
+                            publishNote(m)
+                            markLocalEdit(m, 600_000L)
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            item.failed = true
                             fail++
+                            copied.remove(pick)
+                            UploadBus.pending = UploadBus.pending - item.id
+                            UploadBus.uploading = null
+                            DraftStore.removePick(pick)
                             if (firstErr.isBlank()) firstErr = t.message ?: t.javaClass.simpleName
-                        } finally {
-                            picked?.file?.delete()
+                            val m = displayCloud(base)
+                            publishNote(m)
+                            markLocalEdit(m, 600_000L)
                         }
                     }
+
+                    // 临时卡期间用户点过完成：等附件传完再写状态，避免这中间的网络回包把本地占位格盖掉
+                    val want = wantedStatus
+                    if (want != null && base.status != want) {
+                        val statusErr = try {
+                            val stSaved = withContext(Dispatchers.IO) {
+                                NotesRepo.setStatus(g, base, want, noteCache())
+                            }
+                            base = stSaved
+                            cloud = stSaved
+                            wantedStatus = null
+                            null
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            t
+                        }
+                        if (statusErr != null) {
+                            statusErrMsg = "完成状态没写进云端：${statusErr.message ?: statusErr.javaClass.simpleName}"
+                        }
+                    }
+
+                    val droppedNote = if (p.dropped > 0) "；另有 ${p.dropped} 个附件超过 9 个上限未接收" else ""
+                    val isEmptyNote = ok == 0 && p.text.isBlank() && p.link == null
+                    if (isEmptyNote) {
+                        // 空壳不留：正文/链接都没有、附件全失败时把云端空笔记移入回收站
+                        val trashed = runCatching {
+                            withContext(Dispatchers.IO) { NotesRepo.moveToTrash(g, base, noteCache()) }
+                        }.getOrNull()
+                        notes = notes.filterNot { it.itemId == base.itemId || it.itemId == localId }
+                        pendingNewIds.remove(base.itemId)
+                        if (trashed != null) {
+                            trashNotes = (trashNotes + trashed).sortedWith(trashOrder)
+                            clearLocalEdit(trashed.itemId)
+                        }
+                    } else {
+                        val last = displayCloud(base)
+                        publishNote(last)
+                        markLocalEdit(last, 30_000L)
+                        pendingNewIds.remove(localId)
+                        releasePendingNew(base.itemId)
+                        // 等附件都挂完再解析链接标题：避免解析回包用「还没附件」的旧 json 把卡片盖空
+                        if (p.link != null) resolveLinkAsync(base)
+                    }
+                    val tail = if (statusErrMsg != null) "；$statusErrMsg" else ""
                     when {
-                        ok == 0 && fail == 0 -> showTip("已新建笔记")
-                        fail == 0 -> showTip("已存为笔记，附带 $ok 个附件")
-                        ok == 0 -> banner = "笔记已建好，附件没传上去：$firstErr"
-                        else -> banner = "笔记已建好，$ok 个附件成功、$fail 个失败：$firstErr"
+                        ok == 0 && fail == 0 -> {
+                            showTip("已新建笔记$droppedNote")
+                            if (statusErrMsg != null) banner = "附件已传完，但$statusErrMsg"
+                        }
+                        fail == 0 -> {
+                            showTip("已存为笔记，附带 $ok 个附件$droppedNote")
+                            if (statusErrMsg != null) banner = "附件已传完，但$statusErrMsg"
+                        }
+                        ok == 0 -> banner = (if (isEmptyNote) "附件没传上去，已撤回空笔记：$firstErr$droppedNote"
+                                             else "笔记已建好，附件没传上去：$firstErr$droppedNote") + tail
+                        else -> banner = "笔记已建好，$ok 个附件成功、$fail 个失败：$firstErr$droppedNote$tail"
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
+                    // 建笔记失败：撤掉本地卡，已复制的文件退回输入框草稿（有空间的话），文字也退回
+                    pendingStatus.remove(localId)
+                    pendingNewIds.remove(localId)
+                    cloud?.let { pendingNewIds.remove(it.itemId) }
+                    notes = notes.filterNot { it.itemId == localId || (cloud != null && it.itemId == cloud!!.itemId) }
+                    val room = (DraftStore.MAX - draftPicks.size).coerceAtLeast(0)
+                    val back = copied.take(room)
+                    if (back.isNotEmpty()) {
+                        draftPicks = draftPicks + back
+                        persistDraftNow()
+                    }
+                    copied.drop(back.size).forEach { DraftStore.removePick(it) }
+                    val fallback = p.text.ifBlank { p.link?.url.orEmpty() }
+                    if (fallback.isNotBlank()) {
+                        composerPrefill = fallback
+                        composerPrefillFocus = true
+                        composerPrefillToken = System.nanoTime()
+                        draftText = fallback
+                        persistDraftNow()
+                    }
+                    if (editor == null) {
+                        trashOpen = false
+                        viewer = null
+                    }
                     report(t)
                 } finally {
+                    UploadBus.pending = UploadBus.pending - pendingIds
+                    UploadBus.uploading = null
                     uploading = false
                 }
             }
@@ -2722,8 +3158,6 @@ class MainActivity : ComponentActivity() {
         // 按 Enter 的这一刻输入框和草稿立刻清空：附件已经复制进 filesDir/draft，
         // 上传用的是这些文件；草稿 JSON 不再引用它们，失败时再把未传的还回输入框。
         val remaining = picks.toMutableList()
-        UploadBus.pending = picks.map { it.id }.toSet()
-        UploadBus.uploading = null
         draftText = ""
         draftPicks = emptyList()
         persistDraftNow()
@@ -2759,6 +3193,9 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             uploadLock.withLock {
                 uploading = true
+                // 进锁后再占 UploadBus：和分享上传共用同一把锁，不会互相冲掉「等待/上传中」状态
+                UploadBus.pending = picks.map { it.id }.toSet()
+                UploadBus.uploading = null
                 try {
                     var saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, body, noteCache()) }
                     // 云端附件刚挂上时缩略图还要等；先把本地原图字节按「云端 noteId|文件名」存一份，
@@ -3160,6 +3597,8 @@ class MainActivity : ComponentActivity() {
             val f = java.io.File(localPath)
             if (f.isFile && f.length() > 0) return runCatching { f.readBytes() }.getOrNull()
         }
+        // 本地临时卡还没复制完：直接返回空，别拿 local- id 去云端找一个不存在的缩略图。
+        if (isLocalNote(n)) return null
         // 刚上传的云端附件：先用本地原图字节顶上，等云端缩略图回来再自然替换。
         LocalThumb.map[n.itemId + "|" + name]?.let { return it }
         val g = graph ?: return null
@@ -3335,6 +3774,35 @@ class MainActivity : ComponentActivity() {
                 f.parentFile?.mkdirs()
                 if (f.exists()) f.delete()
                 f.writeBytes(bytes)
+            }
+        }
+        attVersion++
+    }
+
+    /**
+     * 分享上传成功后立刻铺本地缓存：图片给缩略图字节（LocalThumb）+ 原图缓存，
+     * 其它文件（视频/PDF…）在 64MB 内也写进附件缓存，点开/点播放不用再等下载。
+     * 超过上限的不复制，仍按需下载。
+     */
+    private suspend fun cacheSharedOriginal(noteId: String, att: Att, pick: DraftPick) {
+        val size = pick.file.length()
+        if (size <= 0L || size > CACHE_ORIGINAL_MAX) return
+        if (att.isImage) {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { pick.file.readBytes() }.getOrNull()
+            }
+            if (bytes != null && bytes.isNotEmpty()) {
+                LocalThumb.map[noteId + "|" + att.name] = bytes
+                cacheOriginal(noteId, att, bytes)
+                return
+            }
+        }
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val f = java.io.File(attDir(noteId), att.name)
+                f.parentFile?.mkdirs()
+                if (f.exists()) f.delete()
+                pick.file.copyTo(f, overwrite = true)
             }
         }
         attVersion++
