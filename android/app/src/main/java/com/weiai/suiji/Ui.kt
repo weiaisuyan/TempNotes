@@ -5965,6 +5965,32 @@ private fun AttachmentDropPlaceholder(
 private fun attThumbKey(note: Note, att: Att): String =
     note.itemId + "|" + att.kind + "|" + att.name
 
+/** 全局缩略图位图缓存：键 = attThumbKey。滚动/重建时首帧直接命中，不再重新解码转圈。
+ * internal：数据层（MainActivity.publishNote）在 local→cloud 换笔记 id 时调用 migrateNoteAtts。 */
+internal object GlobalThumbCache {
+    private val map = java.util.concurrent.ConcurrentHashMap<String, ImageBitmap>()
+    private const val MAX = 96L
+    fun get(key: String): ImageBitmap? = map[key]
+    fun put(key: String, bmp: ImageBitmap) {
+        if (map.size.toLong() > MAX) {
+            // 简单清空兜底：超过 96 张时丢弃全部（解码成本低，避免维护 LRU）
+            map.clear()
+        }
+        map[key] = bmp
+    }
+    /** local→cloud 换笔记 id 时把旧键位图搬过去，避免整批重新解码。 */
+    fun migrate(fromKey: String, toKey: String) {
+        if (fromKey == toKey) return
+        map[toKey]?.let { return }
+        map.remove(fromKey)?.let { map[toKey] = it }
+    }
+    /** 数据层专用：本地临时卡换成云端真身时，把整条笔记的附件位图键批量迁移。 */
+    fun migrateNoteAtts(fromItemId: String, toItemId: String, atts: List<Att>) {
+        if (fromItemId == toItemId || !fromItemId.startsWith("local-")) return
+        atts.forEach { a -> migrate(fromItemId + "|" + a.kind + "|" + a.name, toItemId + "|" + a.kind + "|" + a.name) }
+    }
+}
+
 @Composable
 private fun AttTile(
     note: Note,
@@ -6012,22 +6038,30 @@ private fun AttTile(
     // 缩略图缓存键只跟这一个附件自己的字段走：别带 note.eTag，
     // 否则每传完一个附件、整条笔记 eTag 一变，所有附件格都会重新解码/重拉一遍缩略图。
     val thumbKey = attThumbKey(note, att)
-    var bmp by remember(thumbKey) { mutableStateOf(thumbCache[thumbKey]) }
+    // 全局位图缓存优先：滚动回来/重建首帧直接命中，不再重新解码转圈。
+    var bmp by remember(thumbKey) { mutableStateOf(GlobalThumbCache.get(thumbKey) ?: thumbCache[thumbKey]) }
     var failed by remember(thumbKey) { mutableStateOf(false) }
     // 坐标只给手势回调读；不要用 mutableStateOf，否则管理态下每次布局都会触发重组。
     val tile = remember { object { var pos: Offset = Offset.Zero } }
-    LaunchedEffect(thumbKey) {
+    // 加载触发键：note.itemId（local→cloud 换 id，缓存已在 publishNote 迁移）或本地草稿复制完成
+    // （att.stored 从空变路径）时重新取缩略图；缓存键本身精简，单张传完不会让整批失效。
+    LaunchedEffect(note.itemId, att.stored, att.id) {
         if (isFileTile) return@LaunchedEffect
-        // 冷启动时 blobs 目录 id 可能还没就绪，失败后再试一次，别把「图片」占位钉死
+        val cached = GlobalThumbCache.get(thumbKey) ?: thumbCache[thumbKey]
+        if (cached != null) { bmp = cached; return@LaunchedEffect }
+        // 还没复制完成（stored 为空）：静态占位，等 stored 变化再触发，不转圈
+        if (att.stored.isBlank()) { failed = true; return@LaunchedEffect }
+        // 还没缓存：后台解码本地小图（本地草稿 stored 就绪或云端已替换）
         repeat(2) { attempt ->
             val decoded = withContext(Dispatchers.IO) {
                 runCatching { loadThumb(note, att.name)?.let { decode(it) } }.getOrNull()
             }
             if (decoded != null) {
-                // 降采样后每张约 1MB（512px ARGB），按条数封顶比按原尺寸解码安全得多
-                if (thumbCache.size > 48) thumbCache.clear()
+                // 降采样后每张约 1MB（512px ARGB），全局缓存按张数封顶
+                GlobalThumbCache.put(thumbKey, decoded)
                 thumbCache[thumbKey] = decoded
                 bmp = decoded
+                failed = false
                 return@LaunchedEffect
             }
             if (attempt == 0) delay(350)
@@ -6086,14 +6120,15 @@ private fun AttTile(
                     contentScale = ContentScale.Crop
                 )
                 failed -> Text("图片", fontSize = 11.sp, color = Faint)
-                else -> CircularProgressIndicator(Modifier.size(14.dp), Sub, strokeWidth = 1.6.dp)
+                // 等待中/还没解出缩略图：静态占位而不是转圈——等待与滚动时不再反复转圈。
+                else -> if (uploadPending) Text("图片", fontSize = 11.sp, color = Faint) else CircularProgressIndicator(Modifier.size(14.dp), Sub, strokeWidth = 1.6.dp)
             }
             // 上传和下载共用同一套「中心细环 + 百分比」图形：只盖当前正在传的那一格；
             // 排队中的格子不盖蒙版，缩略图保持清晰，底部只放一个小胶囊提示「等待 / 准备中」。
             if (uploadNow) {
                 UploadOverlay(
                     pct = uploadPct,
-                    dim = if (isFileTile) 0.46f else 0.55f
+                    dim = if (isFileTile) 0.4f else 0.3f
                 )
             } else if (uploadPending) {
                 val label = if (note.itemId.startsWith("local-") && att.stored.isBlank()) "准备中" else "等待"
@@ -6490,7 +6525,7 @@ private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
 }
 
 @Composable
-private fun UploadOverlay(pct: Float?, dim: Float = 0.55f) {
+private fun UploadOverlay(pct: Float?, dim: Float = 0.3f) {
     val frac = if (pct != null && pct > 0f) pct.coerceIn(0f, 1f) else null
     val label = if (pct != null && pct > 0f) "${(pct * 100f).toInt().coerceAtMost(99)}%" else "…"
     AttProgressOverlay(frac = frac, label = label, dim = dim)

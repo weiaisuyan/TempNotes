@@ -2829,6 +2829,11 @@ class MainActivity : ComponentActivity() {
 
     /** 用新卡片替换指定 id（本地临时卡换成云端真身时连 localId 一起清掉），保持排序。 */
     private fun publishNote(note: Note, dropId: String? = null) {
+        val old = notes.firstOrNull { it.itemId == dropId }
+        if (old != null && old.itemId.startsWith("local-") && old.itemId != note.itemId) {
+            // 本地临时卡→云端真身：把缩略图位图缓存键从 local-… 迁到云端 itemId，避免整批重新解码
+            GlobalThumbCache.migrateNoteAtts(old.itemId, note.itemId, old.atts)
+        }
         notes = (notes.filterNot { it.itemId == note.itemId || (dropId != null && it.itemId == dropId) } + note)
             .sortedWith(noteOrder)
     }
