@@ -347,16 +347,16 @@ class H
         var d3 = new DraftStore(dir);
         Check("草稿: 实体丢失自动剔除", d3.Count == 0, "count=" + d3.Count);
 
-        // 上限
+        // 不再限制附件个数：一次加 15 个都要成功
         var d4 = new DraftStore(dir);
         int added = 0;
-        for (int i = 0; i < DraftStore.MaxAtts + 3; i++)
+        for (int i = 0; i < 15; i++)
         {
             string tp = Path.Combine(dir, "t" + i + ".bin");
             File.WriteAllText(tp, "x");
             if (d4.AddFile("f" + i + ".txt", "file", 1, tp) != null) added++;
         }
-        Check("草稿: 上限 " + DraftStore.MaxAtts + " 个", added == DraftStore.MaxAtts && d4.Count == DraftStore.MaxAtts,
+        Check("草稿: 附件不设上限（15 个都能加）", added == 15 && d4.Count == 15,
               "added=" + added + " count=" + d4.Count);
 
         // 文件名清洗：路径分隔符不能穿透草稿目录

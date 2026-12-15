@@ -41,9 +41,6 @@ namespace TempNotes2
     /// </summary>
     public class DraftStore
     {
-        /// <summary>占位附件上限。和 Android 输入框的 9 格保持一致。</summary>
-        public const int MaxAtts = 9;
-
         private readonly object _lock = new object();
 
         public string Dir { get; private set; }
@@ -164,12 +161,11 @@ namespace TempNotes2
             }
         }
 
-        /// <summary>拖进来的文件先落到草稿目录。返回 null 表示被上限挡住或搬运失败。</summary>
+        /// <summary>拖进来的文件先落到草稿目录。返回 null 表示搬运失败。</summary>
         public DraftAtt AddFile(string name, string kind, long size, string tempPath)
         {
             lock (_lock)
             {
-                if (State.Atts.Count >= MaxAtts) return null;
                 string id = Guid.NewGuid().ToString("N");
                 string dir = Path.Combine(FilesDir, id);
                 try

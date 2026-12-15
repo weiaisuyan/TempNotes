@@ -275,9 +275,7 @@ class MainActivity : ComponentActivity() {
     private data class SharedPayload(
         val text: String,
         val uris: List<Uri>,
-        val link: LinkInfo? = null,
-        /** 超过 9 个上限被忽略的附件数（要明确告诉用户，不静默丢）。 */
-        val dropped: Int = 0
+        val link: LinkInfo? = null
     )
 
     /** 目录 ID 的缓存失效（404）后最多自愈一次，避免死循环重试。 */
@@ -649,10 +647,9 @@ class MainActivity : ComponentActivity() {
                 val linkUrl = savedInstanceState.getString("share_link_url").orEmpty()
                 val linkTitle = savedInstanceState.getString("share_link_title").orEmpty()
                 val linkAuthor = savedInstanceState.getString("share_link_author").orEmpty()
-                val dropped = savedInstanceState.getInt("share_dropped", 0)
                 if (text.isNotBlank() || uris.isNotEmpty()) {
                     val link = if (linkUrl.isNotBlank()) LinkInfo(linkUrl, linkTitle, linkAuthor) else null
-                    sharedPayload = SharedPayload(text, uris, link, dropped)
+                    sharedPayload = SharedPayload(text, uris, link)
                 }
             }
         }
@@ -666,7 +663,6 @@ class MainActivity : ComponentActivity() {
             outState.putString("share_link_url", p.link?.url.orEmpty())
             outState.putString("share_link_title", p.link?.title.orEmpty())
             outState.putString("share_link_author", p.link?.author.orEmpty())
-            outState.putInt("share_dropped", p.dropped)
         }
     }
 
@@ -2646,9 +2642,7 @@ class MainActivity : ComponentActivity() {
         // 浏览器有时只给 HTML
         val html = runCatching { i.getStringExtra(Intent.EXTRA_HTML_TEXT) }.getOrNull().orEmpty()
         val body = if (text.isNotBlank()) text else html.trim()
-        val allUris = shareUrisFrom(i)
-        val uris = allUris.take(9)
-        val dropped = (allUris.size - uris.size).coerceAtLeast(0)
+        val uris = shareUrisFrom(i)
         if (body.isBlank() && uris.isEmpty()) {
             showTip("这次分享没带内容")
             return
@@ -2662,8 +2656,7 @@ class MainActivity : ComponentActivity() {
         sharedPayload = SharedPayload(
             text = if (link != null) parts.body else body,
             uris = uris,
-            link = link,
-            dropped = dropped
+            link = link
         )
         maybeApplyShare()
     }
@@ -2886,7 +2879,6 @@ class MainActivity : ComponentActivity() {
                 markLocalEdit(saved, 30_000L)
                 newNoteSignal = saved.itemId to (newNoteSignal?.second ?: System.nanoTime())
                 applyPendingStatus(localId, saved)
-                if (p.dropped > 0) banner = "另有 ${p.dropped} 个附件超过 9 个上限未接收"
                 showTip("已从分享建好一条链接笔记")
                 resolveLinkAsync(saved)
                 releasePendingNew(saved.itemId)
@@ -3113,7 +3105,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    val droppedNote = if (p.dropped > 0) "；另有 ${p.dropped} 个附件超过 9 个上限未接收" else ""
                     val isEmptyNote = ok == 0 && p.text.isBlank() && p.link == null
                     if (isEmptyNote) {
                         // 空壳不留：正文/链接都没有、附件全失败时把云端空笔记移入回收站
@@ -3138,31 +3129,28 @@ class MainActivity : ComponentActivity() {
                     val tail = if (statusErrMsg != null) "；$statusErrMsg" else ""
                     when {
                         ok == 0 && fail == 0 -> {
-                            showTip("已新建笔记$droppedNote")
+                            showTip("已新建笔记")
                             if (statusErrMsg != null) banner = "附件已传完，但$statusErrMsg"
                         }
                         fail == 0 -> {
-                            showTip("已存为笔记，附带 $ok 个附件$droppedNote")
+                            showTip("已存为笔记，附带 $ok 个附件")
                             if (statusErrMsg != null) banner = "附件已传完，但$statusErrMsg"
                         }
-                        ok == 0 -> banner = (if (isEmptyNote) "附件没传上去，已撤回空笔记：$firstErr$droppedNote"
-                                             else "笔记已建好，附件没传上去：$firstErr$droppedNote") + tail
-                        else -> banner = "笔记已建好，$ok 个附件成功、$fail 个失败：$firstErr$droppedNote$tail"
+                        ok == 0 -> banner = (if (isEmptyNote) "附件没传上去，已撤回空笔记：$firstErr"
+                                             else "笔记已建好，附件没传上去：$firstErr") + tail
+                        else -> banner = "笔记已建好，$ok 个附件成功、$fail 个失败：$firstErr$tail"
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    // 建笔记失败：撤掉本地卡，已复制的文件退回输入框草稿（有空间的话），文字也退回
+                    // 建笔记失败：撤掉本地卡，已复制的文件全部退回输入框草稿，文字也退回
                     pendingStatus.remove(localId)
                     pendingNewIds.remove(localId)
                     cloud?.let { pendingNewIds.remove(it.itemId) }
                     notes = notes.filterNot { it.itemId == localId || (cloud != null && it.itemId == cloud!!.itemId) }
-                    val room = (DraftStore.MAX - draftPicks.size).coerceAtLeast(0)
-                    val back = copied.take(room)
-                    if (back.isNotEmpty()) {
-                        draftPicks = draftPicks + back
+                    if (copied.isNotEmpty()) {
+                        draftPicks = draftPicks + copied
                         persistDraftNow()
                     }
-                    copied.drop(back.size).forEach { DraftStore.removePick(it) }
                     val fallback = p.text.ifBlank { p.link?.url.orEmpty() }
                     if (fallback.isNotBlank()) {
                         composerPrefill = fallback
@@ -3353,10 +3341,6 @@ class MainActivity : ComponentActivity() {
         if (uris.isEmpty()) return
         scope.launch {
             for (uri in uris) {
-                if (draftPicks.size >= DraftStore.MAX) {
-                    showTip("输入框里最多放 ${DraftStore.MAX} 个附件")
-                    break
-                }
                 val (name, mime) = withContext(Dispatchers.IO) { DraftStore.metaOf(this@MainActivity, uri) }
                 val id = DraftStore.newId()
                 val ghost = java.io.File(DraftStore.filesDir(this@MainActivity), "${id}_$name")

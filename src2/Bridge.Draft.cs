@@ -158,9 +158,7 @@ namespace TempNotes2
             if (a == null)
             {
                 try { if (File.Exists(u.TempPath)) File.Delete(u.TempPath); } catch { }
-                string why = _draft.Count >= DraftStore.MaxAtts
-                    ? ("输入框里最多放 " + DraftStore.MaxAtts + " 个附件")
-                    : "加入草稿失败";
+                string why = "加入草稿失败";
                 _log("草稿附件失败 " + u.Name + " : " + why);
                 try { _eval("window.api.upFail&&window.api.upFail('" + Js(u.Token) + "','" + Js(why) + "');"); } catch { }
                 PushDraft(true);

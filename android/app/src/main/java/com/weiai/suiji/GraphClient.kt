@@ -403,44 +403,15 @@ class GraphClient(
      * 附件走这条：`PUT /items/{blobsId}:/{noteId}/{文件名}:/content`。
      * 单步写入，不存在「建了空文件却没内容」的中间态。
      */
-    fun uploadBinary(
-        parentId: String,
-        relativePath: String,
-        bytes: ByteArray,
-        mime: String,
-        onProgress: ((done: Long) -> Unit)? = null
-    ): JSONObject {
+    fun uploadBinary(parentId: String, relativePath: String, bytes: ByteArray, mime: String): JSONObject {
         val encoded = relativePath.split("/").joinToString("/") { seg ->
             java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
         }
         val media = runCatching { mime.toMediaType() }
             .getOrElse { "application/octet-stream".toMediaType() }
-        // 小文件一步 PUT；大文件走 uploadBinaryFile 的分片会话，不再整份读进内存。
-        // 有进度回调时按 256KB 写块并 flush 到 socket：flush 会被真实网络发送速度顶住，
-        // 这样 done/total 和下载读数一样能反映实际发送进度（100% 留给服务端返回）。
-        // 块别太小：HTTP/2 流控窗口下每块 flush 太碎会多等 RTT，256KB 对几 MB 图片也有十几步百分比。
-        val body = if (onProgress == null) {
-            bytes.toRequestBody(media)
-        } else {
-            val total = bytes.size.toLong()
-            object : okhttp3.RequestBody() {
-                override fun contentType() = media
-                override fun contentLength(): Long = total
-                override fun writeTo(sink: okio.BufferedSink) {
-                    var off = 0
-                    val step = 256 * 1024
-                    while (off < bytes.size) {
-                        val n = minOf(step, bytes.size - off)
-                        sink.write(bytes, off, n)
-                        sink.flush()
-                        off += n
-                        onProgress(off.toLong())
-                    }
-                }
-            }
-        }
+        // 极小文件一步 PUT；其余走 uploadBinaryFile 的分片会话，每片等服务端确认后再推进百分比。
         val req = builder("https://graph.microsoft.com/v1.0/me/drive/items/$parentId:/$encoded:/content")
-            .put(body)
+            .put(bytes.toRequestBody(media))
             .build()
         return JSONObject(execute(req))
     }
@@ -470,16 +441,17 @@ class GraphClient(
         if (total <= SIMPLE_UPLOAD_BYTES) {
             onProgress?.invoke(0, total)
             val bytes = file.readBytes()
-            // 发送阶段最多报 99%，服务器返回成功后才报 100%（随后还有 JSON 挂附件）
-            val progressCb: ((Long) -> Unit)? = onProgress?.let { cb ->
-                { done: Long ->
-                    val capped = if (total > 1L) minOf(done, total - 1L) else 0L
-                    cb(capped, total)
-                }
-            }
-            val res = uploadBinary(parentId, relativePath, bytes, mime, progressCb)
-            onProgress?.invoke(total, total)
-            return res
+            // 极小文件一步 PUT 很快完成，不硬报百分比（进度环显示 …），完成后格子直接收掉
+            return uploadBinary(parentId, relativePath, bytes, mime)
+        }
+
+        // 分片大小自适应：每片都是 320KiB 的整数倍；每片收到服务端 2xx 才推进进度，
+        // 这样照片/视频的百分比是真实服务端确认的进度，不会一下子跳到 99%。
+        val chunkSize = when {
+            total <= 2L * 1024 * 1024 -> 320 * 1024
+            total <= 10L * 1024 * 1024 -> 640 * 1024
+            total <= 50L * 1024 * 1024 -> 1280 * 1024
+            else -> UPLOAD_CHUNK_BYTES.toInt()
         }
 
         val encoded = relativePath.split("/").joinToString("/") { seg ->
@@ -504,7 +476,7 @@ class GraphClient(
         onProgress?.invoke(0, total)
         RandomAccessFile(file, "r").use { raf ->
             while (offset < total) {
-                val len = minOf(UPLOAD_CHUNK_BYTES, total - offset).toInt()
+                val len = minOf(chunkSize.toLong(), total - offset).toInt()
                 val chunk = ByteArray(len)
                 raf.seek(offset)
                 raf.readFully(chunk)
@@ -526,11 +498,13 @@ class GraphClient(
                                 code in 200..299 -> {
                                     offset += len
                                     chunkDone = true
-                                    onProgress?.invoke(offset, total)
                                     if (offset >= total) {
+                                        // 最后一片也最多显示 99%，随后还要写 json 挂附件；进度环会在挂完时直接消失
+                                        onProgress?.invoke((total - 1).coerceAtLeast(0L), total)
                                         if (text.isBlank()) throw GraphException("上传完成但云端没有返回文件信息")
                                         return JSONObject(text)
                                     }
+                                    onProgress?.invoke(offset, total)
                                 }
                                 code == 404 || code == 416 -> throw UploadSessionGone()
                                 code == 429 || code in 500..599 -> {
@@ -564,8 +538,8 @@ class GraphClient(
     }
 
     private companion object {
-        /** 不超过 10MiB 的文件用一步 PUT，省掉建会话的两次往返。 */
-        const val SIMPLE_UPLOAD_BYTES = 10L * 1024 * 1024
+        /** 不超过 320KiB 的文件用一步 PUT；稍大一点就走分片会话拿真实服务端进度。 */
+        const val SIMPLE_UPLOAD_BYTES = 320L * 1024
         /** Graph 要求分片是 320KiB 的整数倍；10MiB = 32 × 320KiB。 */
         const val UPLOAD_CHUNK_BYTES = 10L * 1024 * 1024
     }

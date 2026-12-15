@@ -27,9 +27,6 @@ data class DraftPick(
 )
 
 object DraftStore {
-    /** 和桌面端输入框保持一致的上限 */
-    const val MAX = 9
-
     fun dir(ctx: Context): File = File(ctx.filesDir, "draft")
     fun filesDir(ctx: Context): File = File(dir(ctx), "files")
     private fun jsonFile(ctx: Context): File = File(dir(ctx), "draft.json")
@@ -67,7 +64,7 @@ object DraftStore {
             runCatching {
                 filesDir(ctx).listFiles()?.forEach { if (it.name.endsWith(".part")) it.delete() }
             }
-            State(o.optString("text", ""), list.take(MAX))
+            State(o.optString("text", ""), list)
         }.getOrDefault(State())
     }
 

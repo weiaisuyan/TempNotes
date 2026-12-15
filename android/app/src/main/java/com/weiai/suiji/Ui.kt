@@ -4066,7 +4066,7 @@ private fun Composer(
     }
 
     val mediaPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(9)
+        ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris -> if (uris.isNotEmpty()) onPickFiles(uris) }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -4200,7 +4200,7 @@ private fun Composer(
                         Column(Modifier.padding(6.dp)) {
                             AddMenuRow(
                                 title = "图片 / 视频",
-                                subtitle = "从相册选，最多 9 个",
+                                subtitle = "从相册选，可多选",
                                 accent = Accent,
                                 onClick = {
                                     addMenu = false
@@ -5721,7 +5721,7 @@ private fun PendingTile(
     onConfirmRemove: () -> Unit
 ) {
     // 缩略图读本地文件（选完就复制进草稿目录了）；还没复制完时先摆类型角标。
-    // 解码放 IO：草稿最多 9 张，大图在 UI 线程解码会卡顿甚至 OOM。
+    // 解码放 IO：草稿图片多了在 UI 线程解码会卡顿甚至 OOM。
     // 解码结果进全局缓存：删除别的格子导致这里重组/重建时，第一帧就能拿到图，
     // 不会先闪一下「类型角标」再变回缩略图。
     val cacheKey = pick.id + "|" + pick.file.absolutePath + "|" + pick.size
@@ -6066,7 +6066,6 @@ private fun AttTile(
             if (uploadNow) {
                 UploadOverlay(
                     pct = uploadPct,
-                    saving = uploadPct != null && uploadPct >= 1f,
                     dim = if (isFileTile) 0.46f else 0.55f
                 )
             } else if (uploadPending) {
@@ -6464,17 +6463,9 @@ private fun DownloadOverlay(dl: AttDl, dim: Float = 0.55f) {
 }
 
 @Composable
-private fun UploadOverlay(pct: Float?, saving: Boolean, dim: Float = 0.55f) {
-    val frac = when {
-        saving -> 1f
-        pct != null && pct > 0f -> pct.coerceIn(0f, 1f)
-        else -> null
-    }
-    val label = when {
-        saving -> "保存"
-        pct != null && pct > 0f -> "${(pct * 100f).toInt().coerceAtMost(99)}%"
-        else -> "…"
-    }
+private fun UploadOverlay(pct: Float?, dim: Float = 0.55f) {
+    val frac = if (pct != null && pct > 0f) pct.coerceIn(0f, 1f) else null
+    val label = if (pct != null && pct > 0f) "${(pct * 100f).toInt().coerceAtMost(99)}%" else "…"
     AttProgressOverlay(frac = frac, label = label, dim = dim)
 }
 
@@ -6692,10 +6683,10 @@ private fun EditorPage(
 
     // 图片/视频同一入口；文件走系统文档选择器。选完只占位，不在这里上传。
     val imagePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(9)
+        ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris -> uris.forEach { onAddPicked(it) } }
-    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let { onAddPicked(it) }
+    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        uris.forEach { onAddPicked(it) }
     }
 
     BackHandler(enabled = true) {

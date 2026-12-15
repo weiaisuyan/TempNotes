@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-14-2853.2";
+var APPJS_VER = "2026-12-15-2853.3";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -4067,12 +4067,6 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   var _draftTextSent = "";
   var _draftSig = "";
   var _draftCommitting = false;
-  var DRAFT_MAX = 9;
-
-  function draftRoom() {
-    var uping = draftAttsEl ? draftAttsEl.querySelectorAll(".att.uping").length : 0;
-    return Math.max(0, DRAFT_MAX - draft.atts.length - uping);
-  }
 
   /* 只重建正式格，上传中的进度格原地保留（它们由 startUpload 管） */
   function renderDraftAtts(force) {
@@ -4109,15 +4103,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   /* 拖进来的文件 → 草稿。走和卡片附件同一条分片管线，只是目标标记成 __draft__。 */
   function draftAddFiles(files) {
     if (!files || !files.length) return;
-    var room = draftRoom();
-    if (room <= 0) { showHint("输入框里最多放 " + DRAFT_MAX + " 个附件", 3200); return; }
-    var use = files.slice(0, room);
-    if (use.length < files.length)
-      showHint("最多 " + DRAFT_MAX + " 个，多出的 " + (files.length - use.length) + " 个没加进来", 3600);
-    _upCount = (_upCount || 0) + use.length;
+    _upCount = (_upCount || 0) + files.length;
     _upChatZip = false; _upCanceled = false; _upDraft = true;
-    for (var i = 0; i < use.length; i++) {
-      var f = use[i];
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i];
       var tile = draftUpTile(f.name);
       startUpload(f, "__draft__", tile);
     }
