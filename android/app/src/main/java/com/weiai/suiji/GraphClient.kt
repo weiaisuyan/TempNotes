@@ -403,15 +403,41 @@ class GraphClient(
      * 附件走这条：`PUT /items/{blobsId}:/{noteId}/{文件名}:/content`。
      * 单步写入，不存在「建了空文件却没内容」的中间态。
      */
-    fun uploadBinary(parentId: String, relativePath: String, bytes: ByteArray, mime: String): JSONObject {
+    fun uploadBinary(
+        parentId: String,
+        relativePath: String,
+        bytes: ByteArray,
+        mime: String,
+        onProgress: ((done: Long, total: Long) -> Unit)? = null
+    ): JSONObject {
         val encoded = relativePath.split("/").joinToString("/") { seg ->
             java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
         }
         val media = runCatching { mime.toMediaType() }
             .getOrElse { "application/octet-stream".toMediaType() }
-        // 小文件一步 PUT；大文件走 uploadBinaryFile 的分片会话，不再整份读进内存
+        // 小文件一步 PUT；大文件走 uploadBinaryFile 的分片会话，不再整份读进内存。
+        // 一步 PUT 也按 64KB 写块回调进度，几 MB 的图片也能看到百分比，而不是 0→100 跳变。
+        val body = if (onProgress == null) {
+            bytes.toRequestBody(media)
+        } else {
+            val total = bytes.size.toLong()
+            object : okhttp3.RequestBody() {
+                override fun contentType() = media
+                override fun contentLength(): Long = total
+                override fun writeTo(sink: okio.BufferedSink) {
+                    var off = 0
+                    val step = 64 * 1024
+                    while (off < bytes.size) {
+                        val n = minOf(step, bytes.size - off)
+                        sink.write(bytes, off, n)
+                        off += n
+                        onProgress(off.toLong(), total)
+                    }
+                }
+            }
+        }
         val req = builder("https://graph.microsoft.com/v1.0/me/drive/items/$parentId:/$encoded:/content")
-            .put(bytes.toRequestBody(media))
+            .put(body)
             .build()
         return JSONObject(execute(req))
     }
@@ -441,7 +467,7 @@ class GraphClient(
         if (total <= SIMPLE_UPLOAD_BYTES) {
             onProgress?.invoke(0, total)
             val bytes = file.readBytes()
-            val res = uploadBinary(parentId, relativePath, bytes, mime)
+            val res = uploadBinary(parentId, relativePath, bytes, mime, onProgress)
             onProgress?.invoke(total, total)
             return res
         }

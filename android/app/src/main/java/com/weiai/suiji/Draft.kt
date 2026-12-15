@@ -101,17 +101,24 @@ object DraftStore {
 
     /** 选完就知道名字/类型：用来先把占位格画出来（读名字不需要复制文件） */
     fun metaOf(ctx: Context, uri: Uri): Pair<String, String> {
-        val mime = ctx.contentResolver.getType(uri)
-            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                uri.lastPathSegment?.substringAfterLast('.', "").orEmpty()
-            )
-            ?: "application/octet-stream"
         var name = ""
         runCatching {
             ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { c -> if (c.moveToFirst()) name = c.getString(0).orEmpty() }
         }
         if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+        val rawMime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()?.trim().orEmpty()
+        val extName = name.substringAfterLast('.', "").lowercase()
+        val extUri = uri.lastPathSegment?.substringAfterLast('.', "").orEmpty().lowercase()
+        val fromExt = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(extName.ifBlank { extUri })
+        val generic = rawMime.isBlank() || rawMime == "*/*" || rawMime == "application/octet-stream"
+        val mime = when {
+            !generic -> rawMime
+            !fromExt.isNullOrBlank() -> fromExt
+            rawMime.isNotBlank() -> rawMime
+            else -> "application/octet-stream"
+        }
         if (name.isBlank()) {
             val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
             name = "随记-${System.currentTimeMillis()}.$ext"

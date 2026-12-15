@@ -327,10 +327,11 @@ internal var SwipeToDone by mutableStateOf(true)
 /** 设置项：<10MB 的附件自动下载。 */
 internal var AutoDownloadSmall by mutableStateOf(true)
 
-/** 新建待办里附件上传的三态：pending=等待/上传中，uploading=当前这一张。 */
+/** 新建待办里附件上传的三态：pending=等待/上传中，uploading=当前这一张，progress=当前上传的 0..1 进度。 */
 internal object UploadBus {
     var pending by mutableStateOf<Set<String>>(emptySet())
     var uploading by mutableStateOf<String?>(null)
+    val progress = androidx.compose.runtime.mutableStateMapOf<String, Float>()
 }
 
 /** 刚选进待办的原图字节：云端附件还没回缩略图时先拿它显示，避免整格转圈。 */
@@ -5972,6 +5973,7 @@ private fun AttTile(
 ) {
     val uploadPending = att.id in UploadBus.pending
     val uploadNow = att.id == UploadBus.uploading
+    val uploadPct = UploadBus.progress[att.id]
     val thumbKey = note.itemId + "|" + att.id + "|" + note.eTag
     var bmp by remember(thumbKey) { mutableStateOf(thumbCache[thumbKey]) }
     var failed by remember(thumbKey) { mutableStateOf(false) }
@@ -6038,7 +6040,7 @@ private fun AttTile(
             when {
                 // 下载中不再额外压暗类型图标：暗蒙版已经由 DownloadOverlay 统一盖一层，
                 // 这里再乘 0.55 会叠成一片死黑。只有「没下过也没在下」才弱化。
-                isFileTile -> FileBadge(att.name, dim = if (!cached && dl == null) 0.55f else 1f)
+                isFileTile -> FileBadge(att.name, dim = if (!cached && dl == null && !uploadPending) 0.55f else 1f)
                 bmp != null -> Image(
                     bitmap = bmp!!,
                     contentDescription = att.name,
@@ -6048,19 +6050,44 @@ private fun AttTile(
                 failed -> Text("图片", fontSize = 11.sp, color = Faint)
                 else -> CircularProgressIndicator(Modifier.size(14.dp), Sub, strokeWidth = 1.6.dp)
             }
-            // 进度只在下的时候画。下载到 100% 但任务还没收尾（还要落盘、清状态）的那一两帧，
-            // 不要把「100%」和一个已经不存在的取消键留在格子上 —— 那正是用户看到
-            // 「退出来还挂着 100% 和一粒减号」的来源。
-            // 新建待办：还没传完的附件显示「等待 / 上传中」，传完才走正常缩略图。
+            // 上传中不再盖全格灰色蒙版：缩略图/类型图标保持清晰，底部只留一条细状态条。
+            // 只有当前正在传的那一格显示百分比进度，其余显示等待/准备中。
             if (uploadPending) {
-                Box(
-                    Modifier.matchParentSize().background(Color(0x66000000)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (uploadNow) {
-                        CircularProgressIndicator(Modifier.size(18.dp), Accent, strokeWidth = 2.dp)
+                val label = when {
+                    uploadNow -> if (uploadPct != null && uploadPct > 0f) {
+                        "上传 ${(uploadPct * 100f).toInt().coerceIn(0, 100)}%"
                     } else {
-                        Text("等待", fontSize = 9.sp, color = Fg)
+                        "上传中"
+                    }
+                    note.itemId.startsWith("local-") && att.stored.isBlank() -> "准备中"
+                    else -> "等待"
+                }
+                Box(Modifier.matchParentSize()) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(16.dp)
+                            .background(Color(0xB3000000)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 8.sp,
+                            lineHeight = 9.sp,
+                            color = Color(0xFFEAF3EF),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    if (uploadNow && uploadPct != null && uploadPct > 0f) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth(uploadPct.coerceIn(0f, 1f))
+                                .height(2.dp)
+                                .background(Accent)
+                        )
                     }
                 }
             }

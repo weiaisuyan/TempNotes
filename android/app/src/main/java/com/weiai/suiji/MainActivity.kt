@@ -2738,7 +2738,7 @@ class MainActivity : ComponentActivity() {
         val id: String,
         val uri: Uri,
         val name: String,
-        val mime: String,
+        var mime: String,
         var size: Long,
         var pick: DraftPick? = null,
         var uploaded: Att? = null,
@@ -2807,6 +2807,14 @@ class MainActivity : ComponentActivity() {
             val name = raw.ifBlank { "随记-${System.currentTimeMillis()}.bin" }
             PendingPick(uri, name, "application/octet-stream", -1L)
         }
+
+    /** 上传回调在 IO 线程：回主线程更新进度；只写仍属于上传批次的格子，避免收尾后残留。 */
+    private fun uploadProgressFor(attId: String): (Long, Long) -> Unit = { done, total ->
+        val pct = if (total > 0L) (done.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+        runOnUiThread {
+            if (attId in UploadBus.pending) UploadBus.progress[attId] = pct
+        }
+    }
 
     /** 多选里可能有两个同名文件（不同目录的 image.jpg）：先各自加序号，本地缩略图和云端附件才对得上。 */
     private fun uniqueShareName(raw: String, used: Set<String>): String {
@@ -2916,6 +2924,7 @@ class MainActivity : ComponentActivity() {
                 val pendingIds = items.map { it.id }.toSet()
                 UploadBus.pending = pendingIds
                 UploadBus.uploading = null
+                UploadBus.progress.clear()
                 var ok = 0
                 var fail = 0
                 var firstErr = ""
@@ -2956,7 +2965,14 @@ class MainActivity : ComponentActivity() {
                         if (createErr.get() != null) break
                         val pick = withContext(Dispatchers.IO) {
                             runCatching {
-                                DraftStore.copyIn(this@MainActivity, item.id, item.uri, item.name, item.mime)
+                                val p = DraftStore.copyIn(this@MainActivity, item.id, item.uri, item.name, item.mime)
+                                if (p != null) {
+                                    val sniffed = sniffMime(p.file, item.mime, item.name)
+                                    if (sniffed != item.mime) {
+                                        item.mime = sniffed
+                                        p.copy(mime = sniffed)
+                                    } else p
+                                } else null
                             }.getOrNull()
                         }
                         if (pick != null) {
@@ -2975,6 +2991,7 @@ class MainActivity : ComponentActivity() {
                             item.failed = true
                             fail++
                             UploadBus.pending = UploadBus.pending - item.id
+                            UploadBus.progress.remove(item.id)
                             if (firstErr.isBlank()) firstErr = "读不到「${item.name}」"
                             rev++
                             if (cloud == null) {
@@ -3003,13 +3020,14 @@ class MainActivity : ComponentActivity() {
                         val pick = item.pick
                         if (item.failed || pick == null) continue
                         UploadBus.uploading = item.id
+                        UploadBus.progress.remove(item.id)
                         try {
                             if (b == null) throw GraphException("云端没找到 blobs 附件目录")
                             val before = base
                             val addedNote = withContext(Dispatchers.IO) {
                                 NotesRepo.addAttachment(
                                     g, b, base, item.name, item.mime, pick.file,
-                                    noteCache(), thumbCache()
+                                    noteCache(), thumbCache(), onProgress = uploadProgressFor(item.id)
                                 )
                             }
                             val added = addedNote.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
@@ -3021,6 +3039,7 @@ class MainActivity : ComponentActivity() {
                             copied.remove(pick)
                             runCatching { cacheSharedOriginal(addedNote.id, added, pick) }
                             UploadBus.pending = UploadBus.pending - item.id
+                            UploadBus.progress.remove(item.id)
                             UploadBus.uploading = null
                             DraftStore.removePick(pick)
                             val m = displayCloud(addedNote)
@@ -3032,6 +3051,7 @@ class MainActivity : ComponentActivity() {
                             fail++
                             copied.remove(pick)
                             UploadBus.pending = UploadBus.pending - item.id
+                            UploadBus.progress.remove(item.id)
                             UploadBus.uploading = null
                             DraftStore.removePick(pick)
                             if (firstErr.isBlank()) firstErr = t.message ?: t.javaClass.simpleName
@@ -3125,6 +3145,7 @@ class MainActivity : ComponentActivity() {
                     }
                     report(t)
                 } finally {
+                    pendingIds.forEach { UploadBus.progress.remove(it) }
                     UploadBus.pending = UploadBus.pending - pendingIds
                     UploadBus.uploading = null
                     uploading = false
@@ -3196,6 +3217,7 @@ class MainActivity : ComponentActivity() {
                 // 进锁后再占 UploadBus：和分享上传共用同一把锁，不会互相冲掉「等待/上传中」状态
                 UploadBus.pending = picks.map { it.id }.toSet()
                 UploadBus.uploading = null
+                UploadBus.progress.clear()
                 try {
                     var saved = withContext(Dispatchers.IO) { NotesRepo.create(g, fid, body, noteCache()) }
                     // 云端附件刚挂上时缩略图还要等；先把本地原图字节按「云端 noteId|文件名」存一份，
@@ -3225,11 +3247,16 @@ class MainActivity : ComponentActivity() {
                         ?: throw GraphException("云端没找到 blobs 附件目录，先到桌面端确认「随记」已同步。")
                     for (p in picks) {
                         UploadBus.uploading = p.id
+                        UploadBus.progress.remove(p.id)
                         val before = saved
                         saved = withContext(Dispatchers.IO) {
-                            NotesRepo.addAttachment(g, b, saved, p.name, p.mime, p.file, noteCache(), thumbCache())
+                            NotesRepo.addAttachment(
+                                g, b, saved, p.name, p.mime, p.file, noteCache(), thumbCache(),
+                                onProgress = uploadProgressFor(p.id)
+                            )
                         }
                         UploadBus.pending = UploadBus.pending - p.id
+                        UploadBus.progress.remove(p.id)
                         UploadBus.uploading = null
                         remaining.remove(p)
                         val added = saved.atts.firstOrNull { a -> before.atts.none { it.id == a.id } }
@@ -3250,6 +3277,7 @@ class MainActivity : ComponentActivity() {
                     // 失败：已传的留在卡片里，没传的退回输入框，文件还在，用户点一下就能重试。
                     UploadBus.pending = emptySet()
                     UploadBus.uploading = null
+                    UploadBus.progress.clear()
                     draftText = body
                     draftPicks = remaining
                     persistDraftNow()
@@ -3258,6 +3286,7 @@ class MainActivity : ComponentActivity() {
                 } finally {
                     UploadBus.pending = emptySet()
                     UploadBus.uploading = null
+                    UploadBus.progress.clear()
                     uploading = false
                 }
             }
@@ -3385,10 +3414,6 @@ class MainActivity : ComponentActivity() {
 
     /** 只取元数据；不打开输入流，所以选完不会“先读一遍再上传”。 */
     private fun readPickedMeta(uri: Uri): PendingPick {
-        val mime = contentResolver.getType(uri)
-            ?: MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(uri.lastPathSegment?.substringAfterLast('.', "").orEmpty())
-            ?: "application/octet-stream"
         var name = ""
         var size = -1L
         runCatching {
@@ -3401,11 +3426,57 @@ class MainActivity : ComponentActivity() {
                 }
         }
         if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+        val rawMime = runCatching { contentResolver.getType(uri) }.getOrNull()?.trim().orEmpty()
+        val extName = name.substringAfterLast('.', "").lowercase()
+        val extUri = uri.lastPathSegment?.substringAfterLast('.', "").orEmpty().lowercase()
+        val fromExt = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(extName.ifBlank { extUri })
+        val generic = rawMime.isBlank() || rawMime == "*/*" || rawMime == "application/octet-stream"
+        val mime = when {
+            !generic -> rawMime
+            !fromExt.isNullOrBlank() -> fromExt
+            rawMime.isNotBlank() -> rawMime
+            else -> "application/octet-stream"
+        }
         if (name.isBlank()) {
             val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
             name = "随记-${System.currentTimeMillis()}.$ext"
         }
         return PendingPick(uri, name, mime, size)
+    }
+
+    /** 分享来源偶尔不给 MIME 或只给 application/octet-stream：复制完后按文件头补判常见类型。 */
+    private fun sniffMime(file: java.io.File, fallback: String, displayName: String): String {
+        if (fallback.startsWith("image/") || fallback.startsWith("video/") ||
+            fallback.startsWith("audio/") || fallback == "application/pdf") {
+            return fallback
+        }
+        val head = ByteArray(16)
+        val n = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        if (n >= 4) {
+            val b0 = head[0].toInt() and 0xFF
+            val b1 = head[1].toInt() and 0xFF
+            val b2 = head[2].toInt() and 0xFF
+            val b3 = head[3].toInt() and 0xFF
+            if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return "image/jpeg"
+            if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return "image/png"
+            if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return "image/gif"
+            if (b0 == 0x25 && b1 == 0x50 && b2 == 0x44 && b3 == 0x46) return "application/pdf"
+            if (n >= 12 && b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+                head[8].toInt() == 0x57 && head[9].toInt() == 0x45 &&
+                head[10].toInt() == 0x42 && head[11].toInt() == 0x50) return "image/webp"
+            if (n >= 12 && head[4].toInt() == 'f'.code && head[5].toInt() == 't'.code &&
+                head[6].toInt() == 'y'.code && head[7].toInt() == 'p'.code) {
+                val brand = String(head, 8, 4)
+                return when (brand) {
+                    "heic", "heix", "hevc", "hevx", "mif1", "msf1" -> "image/heic"
+                    "avif", "avis" -> "image/avif"
+                    else -> "video/mp4"
+                }
+            }
+        }
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: fallback
     }
 
     /**

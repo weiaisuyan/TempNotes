@@ -415,11 +415,12 @@ object NotesRepo {
         mime: String,
         file: File,
         cacheDir: File? = null,
-        thumbDir: File? = null
+        thumbDir: File? = null,
+        onProgress: ((done: Long, total: Long) -> Unit)? = null
     ): Note {
         val kind = if (mime.startsWith("image/")) "image" else "file"
         val name = uniqueName(safeName(displayName, if (kind == "image") "图片" else "附件"), note.atts.map { it.name })
-        g.uploadBinaryFile(blobsId, "${note.id}/$name", file, mime)
+        g.uploadBinaryFile(blobsId, "${note.id}/$name", file, mime, onProgress)
         val size = file.length()
         val saved = mutate(g, note, cacheDir, force = true) { o ->
             val atts = o.optJSONArray("atts") ?: JSONArray()
