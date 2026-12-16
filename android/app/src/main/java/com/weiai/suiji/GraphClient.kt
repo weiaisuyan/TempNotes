@@ -97,7 +97,7 @@ class GraphClient(
                 throw AuthExpiredException()
             }
 
-            if ((code == 429 || code == 503) && throttled < 2) {
+            if ((code == 429 || code == 500 || code == 502 || code == 503 || code == 504) && throttled < 2) {
                 val wait = resp.header("Retry-After")?.toIntOrNull()?.coerceIn(0, 20)
                     ?: (1 shl throttled) // 1s, 2s
                 Thread.sleep(wait * 1000L)

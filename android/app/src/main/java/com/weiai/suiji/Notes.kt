@@ -98,7 +98,14 @@ data class Note(
     val removed: List<Att> = emptyList()
 )
 
-data class LoadResult(val notes: List<Note>, val failed: Int)
+data class LoadResult(
+    val notes: List<Note>,
+    val failed: Int,
+    /** 这次真的没读到的笔记 id（网络重试 + 旧缓存兜底之后仍失败）。 */
+    val failedIds: List<String> = emptyList(),
+    /** 用旧缓存顶上、等下次刷新再更新的条数。卡片不会掉，只是可能不是最新。 */
+    val stale: Int = 0
+)
 
 /**
  * 与桌面端 app.js 的排序保持一致（置顶区 / 待办区 / 已完成区三段 + 区内倒序）：
@@ -813,7 +820,10 @@ object NotesRepo {
         }
         if (acc.isNotEmpty() || misses.isEmpty()) emit()
 
-        // 2) 网络补全：24 路并发，边回来边吐给界面
+        // 2) 网络补全：第一轮 24 路并发（快取），失败的降为 6 路并发再补一轮；
+        //    两轮都失败且没有旧缓存可顶的才计入 failed。
+        //    以前失败直接 failed++ 跳过、卡片整条消失并弹「有 N 条读取失败」，
+        //    弱网/限流下一次刷新就红一次（用户 12-17 反馈「太容易报错」）。
         fun fetchNote(o: JSONObject): Note? {
             val itemId = o.optString("id")
             val eTag = o.optString("eTag")
@@ -822,35 +832,77 @@ object NotesRepo {
                 val json = g.downloadText(itemId)
                 writeCache(cacheDir, itemId, eTag, json)
                 parseNote(json, itemId, name, eTag)
+            }.onFailure { e ->
+                android.util.Log.w(
+                    "SuijiLoad",
+                    "条目读取失败（$itemId）：${e.javaClass.simpleName}: ${e.message?.take(140)}"
+                )
             }.getOrNull()
         }
 
-        val sem = Semaphore(24)
-        val ch = Channel<Note?>(Channel.UNLIMITED)
-        val producers = misses.map { o ->
-            launch(Dispatchers.IO) {
-                sem.withPermit { ch.send(fetchNote(o)) }
-            }
+        /** 两轮都失败后，还有旧缓存的条目用旧缓存顶上（stale-while-revalidate），卡片不掉。 */
+        fun staleJson(itemId: String): String? {
+            if (cacheDir == null) return null
+            val f = File(cacheDir, "$itemId.json")
+            return if (f.exists()) runCatching { f.readText() }.getOrNull() else null
         }
-        var pending = 0
-        var lastEmit = System.currentTimeMillis()
-        val consumer = launch {
-            // 这里跑在调用方上下文（主线程），所以可以直接把结果交给 UI 状态
-            for (note in ch) {
-                served++
-                if (note == null) failed++ else acc[note.itemId] = note
-                pending++
-                val now = System.currentTimeMillis()
-                if (pending >= 20 || now - lastEmit >= 250) {
-                    emit()
-                    pending = 0
-                    lastEmit = now
+
+        /** 一轮并发抓取：成功进 acc 并边回来边吐给界面；失败的返回给下一轮。 */
+        suspend fun fetchRound(list: List<JSONObject>, concurrency: Int): List<JSONObject> {
+            val sem = Semaphore(concurrency)
+            val ch = Channel<Pair<JSONObject, Note?>>(Channel.UNLIMITED)
+            val producers = list.map { o ->
+                launch(Dispatchers.IO) {
+                    ch.send(o to sem.withPermit { fetchNote(o) })
                 }
             }
+            val still = ArrayList<JSONObject>()
+            var emitted = 0
+            var lastEmit = System.currentTimeMillis()
+            val consumer = launch {
+                for ((o, note) in ch) {
+                    served++
+                    val itemId = o.optString("id")
+                    if (note != null) acc[itemId] = note else still.add(o)
+                    emitted++
+                    val now = System.currentTimeMillis()
+                    if (emitted >= 20 || now - lastEmit >= 250) {
+                        emit()
+                        emitted = 0
+                        lastEmit = now
+                    }
+                }
+            }
+            producers.forEach { it.join() }
+            ch.close()
+            consumer.join()
+            if (still.isNotEmpty()) emit()
+            return still
         }
-        producers.forEach { it.join() }
-        ch.close()
-        consumer.join()
+
+        var remaining = fetchRound(misses, 24)
+        if (remaining.isNotEmpty()) {
+            // 降并发补一轮：限流/抖动往往在低并发下就能过
+            remaining = fetchRound(remaining, 6)
+        }
+        val stillFail = ArrayList<String>()
+        var staleCount = 0
+        for (o in remaining) {
+            val itemId = o.optString("id")
+            val cached = staleJson(itemId)
+            if (cached != null) {
+                val n = runCatching {
+                    parseNote(cached, itemId, o.optString("name"), o.optString("eTag"))
+                }.getOrNull()
+                if (n != null) {
+                    acc[itemId] = n
+                    staleCount++
+                } else stillFail.add(itemId)
+            } else {
+                stillFail.add(itemId)
+            }
+        }
+        failed = stillFail.size
         emit()
 
         // 本次服务端 entries 里已经没有的笔记（例如在桌面端删掉了）不能靠 seed 留在列表里。
@@ -861,9 +913,9 @@ object NotesRepo {
         pruneCache(cacheDir, serverIds)
         android.util.Log.i(
             "SuijiLoad",
-            "共 $total 条 · 命中缓存 $hits · 走网络 ${total - hits} · 失败 $failed · 用时 ${System.currentTimeMillis() - t0}ms"
+            "共 $total 条 · 命中缓存 $hits · 走网络 ${total - hits} · 失败 $failed · 旧缓存顶上 $staleCount · 用时 ${System.currentTimeMillis() - t0}ms"
         )
-        LoadResult(ok, failed)
+        LoadResult(ok, failed, stillFail, staleCount)
     }
 
     private fun cacheFiles(cacheDir: File?, itemId: String, eTag: String): Pair<File, File>? {

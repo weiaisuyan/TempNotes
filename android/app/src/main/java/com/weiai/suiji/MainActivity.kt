@@ -1188,7 +1188,12 @@ class MainActivity : ComponentActivity() {
         autoDownloadSmall(notes.filter { it.status == 0 })
         syncLoaded = 0
         syncTotal = 0
-        if (result.failed > 0) banner = "有 ${result.failed} 条笔记读取失败，已跳过"
+        // 真失败（两轮网络 + 旧缓存兜底后仍读不到的）才提示：下拉刷新能补齐，不弹吓人的红条。
+        // 有旧缓存顶上的（stale）不提示：卡片在，只是可能不是最新，等下次刷新自然更新。
+        if (result.failed > 0) {
+            val missing = result.failedIds.take(3).joinToString { it.take(8) }
+            showTip("有 ${result.failed} 条没同步到，下拉重试（$missing…）")
+        }
 
         if (email.isBlank()) {
             val label = withContext(Dispatchers.IO) {
