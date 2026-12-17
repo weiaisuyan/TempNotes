@@ -904,28 +904,25 @@ class MainActivity : ComponentActivity() {
         // 先把上次缓存的笔记铺出来（毫秒级），网络同步在后台接着跑；离线也能看。
         // 但不能无脑铺：缓存里可能有服务器上已经删掉的旧笔记（墓碑/外部写入留下的），
         // 冷启动会先闪出来，刷新才消失。这里按「上次成功同步的服务器 id 集合」过滤，
-        // 并把不在集合里的缓存文件直接删掉；刚升级到新版本的那一次干脆不铺缓存，
-        // 等网络结果一次到位（避免升级后第一次打开看到旧残影）。
+        // 并把不在集合里的缓存文件直接删掉。
+        // 0.9.152 起升级后第一次打开同样先铺缓存：以前特判 `upgraded` 不铺，结果每次
+        // 装新版后打开都是几秒空骨架屏（用户 12-17 反馈「数据不是都在吗，为什么是空的」）。
+        // 0.9.151 的读取兜底（24 并发→降 6 并发→旧缓存顶上+按服务端 id 裁剪）已经让
+        // 显示旧内容很安全：别处删掉的笔记最多闪几秒，网络回包后自然被裁掉。
         val idsPrefs = getSharedPreferences("suiji_ids", MODE_PRIVATE)
-        val lastVer = idsPrefs.getInt("cache_ver", 0)
-        val upgraded = lastVer != 0 && lastVer != BuildConfig.VERSION_CODE
         idsPrefs.edit().putInt("cache_ver", BuildConfig.VERSION_CODE).apply()
         val knownIds = idsPrefs.getStringSet("cache_ids", null)
         val cached = withContext(Dispatchers.IO) {
-            if (upgraded) {
-                emptyList()
+            val all = runCatching { NotesRepo.loadFromCache(noteCache()) }.getOrNull().orEmpty()
+            if (knownIds.isNullOrEmpty()) {
+                all
             } else {
-                val all = runCatching { NotesRepo.loadFromCache(noteCache()) }.getOrNull().orEmpty()
-                if (knownIds.isNullOrEmpty()) {
-                    all
-                } else {
-                    val dir = noteCache()
-                    all.filter { it.itemId !in knownIds }.forEach { n ->
-                        java.io.File(dir, "${n.itemId}.json").delete()
-                        java.io.File(dir, "${n.itemId}.etag").delete()
-                    }
-                    all.filter { it.itemId in knownIds }
+                val dir = noteCache()
+                all.filter { it.itemId !in knownIds }.forEach { n ->
+                    java.io.File(dir, "${n.itemId}.json").delete()
+                    java.io.File(dir, "${n.itemId}.etag").delete()
                 }
+                all.filter { it.itemId in knownIds }
             }
         }
         cached.filter { it.status < 2 }.takeIf { it.isNotEmpty() }?.let { notes = hidePendingClean(it) }
