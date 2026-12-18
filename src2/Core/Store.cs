@@ -55,6 +55,15 @@ namespace TempNotes
         private bool _cloudSkipPending;         // 本次 Load/合并碰到过云端占位文件（等它落地后要补一次合并）
         private static readonly HashSet<string> _cloudSkipLogged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // —— v2853.4：墓碑缓存 ——
+        // _tombStamp = 与内存 Db.Deleted 对齐时 deleted\ 的目录指纹（与 ProbeDiskStamp 的 deleted 段同一算法）。
+        // 每次 Save 的回读先比它：没变就沿用内存里的 Db.Deleted，不再重开那 355 个墓碑文件逐个反序列化（实测 75~90ms）；
+        // 变了（另一台删过东西）才重读。指纹在「读之前」取，读期间又落地的改动下次一定不一致、不会漏。
+        private string _tombStamp;
+        private int _tombScans;                 // 全量读墓碑文件的次数（诊断 / 回归测试断言用）
+        /// <summary>本 Store 实例累计全量读墓碑文件的次数（回归测试用来确认「没变就不重读」）。</summary>
+        public int TombstoneScans { get { return _tombScans; } }
+
         private static readonly DataContractJsonSerializer DbSer =
             new DataContractJsonSerializer(typeof(Database));
         private static readonly DataContractJsonSerializer SetSer =
@@ -424,8 +433,12 @@ namespace TempNotes
 
             var byId = new Dictionary<string, Note>(StringComparer.OrdinalIgnoreCase);
             // v2851.10：先读墓碑，再扫笔记文件。已删笔记的文件不再打开 —— 12:33 卡死就卡在这里。
+            // v2853.4：读之前先取 deleted\ 指纹（和 ProbeDiskStamp 同一套算法），作为之后 Save 判断
+            // 「墓碑变没变」的基准：没变就直接沿用内存里的 Db.Deleted，不必每次存盘重读几百个墓碑。
+            string tombStampBeforeRead = StampOfDir(DeletedDir);
             var tombstones = ReadTombstoneFiles();
             Db.Deleted = tombstones;
+            _tombStamp = tombStampBeforeRead;
             var tombIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var t in tombstones)
                 if (t != null && !string.IsNullOrEmpty(t.Id)) tombIds.Add(t.Id);
@@ -803,7 +816,7 @@ namespace TempNotes
             return list;
         }
 
-        private List<Tombstone> ReadTombstoneFiles() { return ReadTombstoneFiles(DeletedDir); }
+        private List<Tombstone> ReadTombstoneFiles() { _tombScans++; return ReadTombstoneFiles(DeletedDir); }
 
         /// <summary>内存里的墓碑落到笔记列表上：更新时间早于删除时间的条目直接消失。</summary>
         private void ApplyTombstones()
@@ -844,7 +857,9 @@ namespace TempNotes
             foreach (var t in Db.Deleted)
                 if (t != null && string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase)) { t.At = Math.Max(t.At, at); found = true; break; }
             if (!found) Db.Deleted.Add(new Tombstone { Id = id, At = at });
-            try { WriteTombstoneFile(id, at); } catch { }
+            // v2853.4：自己刚写的墓碑已经在内存里（上一行），把指纹对齐到写完后的磁盘状态，
+            // 免得下一次 Save 因为「指纹变了」又全量重读一遍。
+            try { WriteTombstoneFile(id, at); _tombStamp = StampOfDir(DeletedDir); } catch { }
         }
 
         /// <summary>
@@ -860,10 +875,13 @@ namespace TempNotes
                 long cutoff = Note.NowMs() - 180L * 24 * 3600 * 1000;
                 Db.Deleted.RemoveAll(t => t == null || t.At < cutoff);
                 if (!Directory.Exists(DeletedDir)) return;
+                int filesDeleted = 0;
                 foreach (var f in Directory.GetFiles(DeletedDir, "*.json"))
                 {
-                    try { if (File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-180)) File.Delete(f); } catch { }
+                    try { if (File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-180)) { File.Delete(f); filesDeleted++; } } catch { }
                 }
+                // v2853.4：删过过期墓碑，目录指纹跟着变 —— 对齐一下，免得下一次 Save 白重读一遍
+                if (filesDeleted > 0) _tombStamp = StampOfDir(DeletedDir);
             }
             catch { }
         }
@@ -1015,7 +1033,11 @@ namespace TempNotes
                 _saving = true;
                 // 回读失败不能静默：说明磁盘上有读不动的文件，继续用内存数据写盘有可能把对方的改动盖掉。
                 // 这里不阻断保存（否则一个坏文件就让整次保存失败），但必须在日志里留痕。
-                try { PullFromDiskCore(false); }
+                // v2853.4：墓碑只在 deleted\ 指纹变了（另一台删过东西）时才重读；没变就沿用内存里的
+                // Db.Deleted 做「已删不复活」判断 —— 判据和每秒探针同一套指纹，不留一致性空窗。
+                bool tombChanged = true;
+                try { tombChanged = TombstonesChanged(); } catch { }
+                try { PullFromDiskCore(false, false, tombChanged); }
                 catch (Exception ex) { try { Log("保存前回读失败（仍按内存数据写盘）：" + ex.Message); } catch { } }
                 finally { _saving = false; }
             }
@@ -1120,7 +1142,12 @@ namespace TempNotes
                 // 1) 墓碑：另一台永久删除的，本机也要消失（这是旧版做不到的）。
                 //    deleted\ 没变时（includeTombstones=false）不重开那几百个墓碑文件，
                 //    直接用内存里已应用的墓碑做「已删不复活」的判断。
+                // v2853.4：要重读时指纹在「读之前」取，读完记成新的对齐基准；读期间又落地的改动
+                // 会让下次比对不一致 → 下次再读一遍，不会漏。
+                string tombStampBeforeRead = includeTombstones ? StampOfDir(DeletedDir) : null;
                 var diskTomb = includeTombstones ? ReadTombstoneFiles() : new List<Tombstone>();
+                if (includeTombstones && !string.Equals(tombStampBeforeRead, "err", StringComparison.Ordinal))
+                    _tombStamp = tombStampBeforeRead;
                 var tombIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (!includeTombstones && Db.Deleted != null)
                     foreach (var t in Db.Deleted)
@@ -1269,6 +1296,18 @@ namespace TempNotes
                 return files.Length + ":" + h.ToString("x16");
             }
             catch { return "err"; }
+        }
+
+        /// <summary>
+        /// v2853.4：deleted\ 的指纹（StampOfDir，与 ProbeDiskStamp 的 deleted 段同一算法）
+        /// 和内存 Db.Deleted 对齐的那次读数不一样 = 有别的机器写了墓碑（或本机刚删过），
+        /// Save 前的回读需要重读墓碑文件。指纹读不到（"err"）一律按「变了」处理，不赌。
+        /// </summary>
+        private bool TombstonesChanged()
+        {
+            string cur = StampOfDir(DeletedDir);
+            if (string.Equals(cur, "err", StringComparison.Ordinal)) return true;
+            return !string.Equals(cur, _tombStamp, StringComparison.Ordinal);
         }
 
         public void SaveSettings()

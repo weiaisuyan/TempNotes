@@ -180,7 +180,11 @@ namespace TempNotes2
                         if (n != null)
                         {
                             bool toTodo = (n.Status == 1);
-                            _store.SetStatus(n, toTodo ? 0 : 1);
+                            // v2853.4：SetStatus 内部是 Touch→Save，下面 SaveAfterPrune 又存一次 ——
+                            // 一次 toggle 两次全量回读+写盘（实测 277~314ms，全压在 UI 线程上）。
+                            // 改用 SetStatusQuiet 只改字段（UpdatedAt / Pinned 口径与 SetStatus 完全一致），
+                            // 排序也先改好，整轮只由 SaveAfterPrune 落一次盘。
+                            _store.SetStatusQuiet(n, toTodo ? 0 : 1);
                             // 两边都排到这个区的第一位：刚完成的那条应该出现在已完成区最上面，
                             // 刚取消完成的回到待办区最上面（用户 2026-11-09 明确要求）。
                             if (toTodo) SortToTop(n, false);

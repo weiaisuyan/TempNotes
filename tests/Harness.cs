@@ -88,6 +88,7 @@ class H
         TestRepairAttachmentPaths();
         TestDraftStore();
         TestDiskStamp();
+        TestTombstoneCache();
 
         Console.WriteLine(fail == 0 ? "ALL PASS" : ("FAILED=" + fail));
         return fail == 0 ? 0 : 1;
@@ -304,6 +305,63 @@ class H
         File.SetLastWriteTimeUtc(pa, DateTime.UtcNow.AddDays(-2));
         string s2 = s.ProbeDiskStamp();
         Check("指纹: 非最新文件的 mtime 变化也能发现", s1 != s2, s1 + " vs " + s2);
+    }
+
+    static readonly DataContractJsonSerializer TombSer = new DataContractJsonSerializer(typeof(Tombstone));
+
+    static void WriteTombFile(string root, string id, long at)
+    {
+        var t = new Tombstone { Id = id, At = at };
+        string dir = Path.Combine(root, "deleted");
+        Directory.CreateDirectory(dir);
+        using (var fs = File.Create(Path.Combine(dir, id + ".json"))) TombSer.WriteObject(fs, t);
+    }
+
+    // ---------------- 6. 墓碑缓存：deleted\ 没变时 Save 不重读 ----------------
+    // v2853.4：每次存盘前的回读以前无条件重读全部墓碑文件（实测 75~90ms/次）。
+    // 现在按 deleted\ 目录指纹判断：没变就沿用内存里的 Db.Deleted，变了才重读。
+    // 这里既要证明「没变时真的没重读」，也要证明「另一台删了笔记时照样能发现、不会复活」。
+    static void TestTombstoneCache()
+    {
+        string dir = CaseDir("tombstone-cache");
+        var s = new Store();
+        var a = s.AddNote("留着", "");
+        var b = s.AddNote("另一台要删它", "");
+        s.Save(true);
+        string pb = Path.Combine(dir, "notes", b.Id + ".json");
+
+        int c0 = s.TombstoneScans;
+        a.Text = "改一下";
+        s.Save();
+        Check("墓碑缓存: deleted\\ 没变时 Save 不重读墓碑", s.TombstoneScans == c0,
+              "scans=" + s.TombstoneScans + " 基线=" + c0);
+
+        // 模拟另一台永久删除 b：墓碑落进 deleted\，笔记文件被同步删掉（都不经本 Store）
+        WriteTombFile(dir, b.Id, Note.NowMs() + 60000);
+        File.Delete(pb);
+        a.Text = "再改一下";
+        s.Save();
+        Check("墓碑缓存: deleted\\ 变了 → Save 重读到墓碑并删掉已删笔记", FindIn(s, b.Id) == null,
+              "b 还在内存里（会被写回复活）");
+        Check("墓碑缓存: 这次确实重读了一遍", s.TombstoneScans == c0 + 1,
+              "scans=" + s.TombstoneScans + " 期望=" + (c0 + 1));
+        Check("墓碑缓存: 已删笔记文件没被写回", !File.Exists(pb), pb);
+
+        int c1 = s.TombstoneScans;
+        a.Text = "第三次改";
+        s.Save();
+        Check("墓碑缓存: 对齐后再 Save 不再重读", s.TombstoneScans == c1, "scans=" + s.TombstoneScans);
+
+        // 本机自己写墓碑（剪掉一条空笔记）后指纹随即对齐：下一次 Save 不该因为它变过又重读
+        var empty = s.AddNote("", "");
+        s.PruneEmptyNotes();
+        s.Save(true);                      // 同 SaveAfterPrune：剪过就跳过合并
+        int c2 = s.TombstoneScans;
+        a.Text = "第四次改";
+        s.Save();
+        Check("墓碑缓存: 本机写墓碑后下一次 Save 不白重读", s.TombstoneScans == c2,
+              "scans=" + s.TombstoneScans + " 期望=" + c2);
+        Check("墓碑缓存: 空笔记墓碑已写、笔记已消失", FindIn(s, empty.Id) == null, "空笔记还在");
     }
 
     static void TestDraftStore()
