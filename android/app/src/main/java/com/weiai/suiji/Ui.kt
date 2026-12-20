@@ -4554,10 +4554,10 @@ private fun trimLinkAuthor(s: String): String {
     return if (t.length > 26) t.take(25) + "…" else t
 }
 
-/** 正文只取用户写的 text；链接笔记不再把 display 当正文。 */
+/** 正文只取用户写的 text；display 只给没有 text 的老数据兜底。 */
 private fun noteBody(note: Note): String {
     val lk = note.link
-    if (lk == null) return note.display.ifBlank { note.text }
+    if (lk == null) return note.text.ifBlank { note.display }
     var t = note.text
     if (lk.url.isNotBlank()) t = t.replace(lk.url, "")
     t = t.replace('\u00a0', ' ').trim()
@@ -5054,6 +5054,10 @@ private fun NoteRow(
                     .padding(start = 40.dp, end = 13.dp, top = 11.dp, bottom = 11.dp)
             ) {
                 val bodyText = noteBody(note)
+                // 正文超过 15 行被折叠时，页脚出「预览」→ 只读预览页看全文（对齐桌面端的 预览 按钮）。
+                var bodyOverflow by remember(note.itemId, bodyText, query, ThemeEpoch) {
+                    mutableStateOf(false)
+                }
                 if (bodyText.isNotBlank()) {
                     val body = remember(note.itemId, note.text, note.display, note.link, query, ThemeEpoch) {
                         mdCached(bodyText, query)
@@ -5065,6 +5069,9 @@ private fun NoteRow(
                         color = if (done) Fg.copy(alpha = 0.48f) else Fg,
                         maxLines = 15,
                         overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { r ->
+                            if (bodyOverflow != r.hasVisualOverflow) bodyOverflow = r.hasVisualOverflow
+                        },
                         modifier = Modifier.padding(end = 20.dp) // 给右上角置顶角标让位
                     )
                 }
@@ -5481,6 +5488,7 @@ private fun NoteRow(
                     // 批量模式把每卡的「编辑/删除」整排收起：否则看起来还是普通列表，
                     // 而且这两个按钮在批量模式里只变成「选择」，语义更混乱。整卡点按即可选。
                     if (!dragMode && !batchMode) {
+                        if (bodyOverflow) FootAction("预览") { onOpen() }
                         FootAction("编辑") { onEdit() }
                         FootAction("删除", danger = true) { onDelete() }
                     }

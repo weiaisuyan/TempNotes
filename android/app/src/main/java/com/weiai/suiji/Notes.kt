@@ -1156,19 +1156,17 @@ object NotesRepo {
                 val old = o.optJSONObject("link")?.optString("url").orEmpty()
                 if (linkUrl.isBlank()) {
                     o.remove("link")
-                    o.put("display", preview(newText))
                 } else if (linkUrl.trim() != old) {
                     o.put("link", JSONObject()
                         .put("url", linkUrl.trim())
                         .put("title", "")
                         .put("author", ""))
-                    o.put("display", "")
                 }
             }
-            // 链接笔记不再用 display 拼展示文本；正文就是 text。
-            if (o.optJSONObject("link")?.optString("url").orEmpty().isNotBlank()) {
-                o.put("display", "")
-            }
+            // display 只做旧数据兼容：新写入一律清空（对齐桌面 update 的 DisplayText=""）。
+            // 以前无链接分支把 display 写成 preview(newText)（200 字 + …），两端读正文又都是
+            // display 优先，长文在卡片/编辑页都只剩前 200 字，一保存还会把整篇覆写掉。
+            o.put("display", "")
         }
     }
 
@@ -1420,7 +1418,9 @@ object NotesRepo {
             .put("atts", JSONArray())
             .put("sort", now)
             .put("pinned", false)
-            .put("display", preview(text))
+            // display 只做旧数据兼容：新建一律留空（与桌面 AddNote 一致）。
+            // 以前写 preview(text) 会把 200 字预览存进 display，两端读正文都优先 display → 长文只剩 200 字。
+            .put("display", "")
         val payload = o.toString()
         val meta = g.createText(folderId, name, payload)
         val itemId = meta.optString("id").takeIf { it.isNotBlank() }

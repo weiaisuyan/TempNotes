@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-18-2853.4";
+var APPJS_VER = "2026-12-20-2853.5";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -2603,7 +2603,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       }
       return t;
     }
-    return String(n.display || n.text || "");
+    // text 才是正文真源；display 只给没有 text 的老数据兜底。
+    // 以前 display 优先，Android 0.9.153 之前新建的长笔记 display=前 200 字 + 「…」，
+    // 桌面卡片和编辑页都会只读/只存这 201 字。
+    return String(n.text || n.display || "");
   }
   function linkCardHtml(lk, query) {
     if (!lk) return "";
