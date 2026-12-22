@@ -41,6 +41,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -113,6 +114,17 @@ class MainActivity : ComponentActivity() {
         if (granted && p != null) saveAttToPhone(p.first, p.second)
         else if (!granted) notifySave("没拿到存储权限，存不到手机")
     }
+    /** Android 13+ 显示下载进度通知要的权限；不授权也能继续下（前台服务照常保活），只是通知栏不显示。 */
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+    /** 后台下完、回前台再补做的「自动打开 / 分享」。 */
+    private val pendingDlOpen = mutableMapOf<String, Pair<Att, java.io.File>>()
+    private val pendingDlShare = mutableMapOf<String, Pair<Att, java.io.File>>()
+    /** 前台轻量轮询（只在列表页前台跑，退后台/进编辑页就停）。 */
+    private var pollJob: Job? = null
+    /** DownloadCenter 回调：只清自己设的那份，避免 Activity 重建时误清掉新实例的。 */
+    private val dlOnChanged: () -> Unit = { attVersion++ }
+    private val dlOnError: (Throwable) -> Unit = { t -> handleDownloadError(t) }
+    private val dlOnDone: (String, Att, java.io.File) -> Unit = { noteId, att, file -> handleDownloadDone(noteId, att, file) }
 
     /** 回收站（status ≥ 2）。列表页只铺 status<2，所以这里单独存一份。 */
     private var trashNotes by mutableStateOf<List<Note>>(emptyList())
@@ -174,15 +186,14 @@ class MainActivity : ComponentActivity() {
 
     /**
      * 附件下载：一律在文件格里显示（进度环 / 下载按钮），不再占用顶部。
-     * key 是附件 id；离开表就是「没在下」。
+     * key 是附件 id；离开表就是「没在下」。真正的状态在进程级 DownloadCenter，
+     * Activity 重建/退后台都不会把下载任务带走。
      */
-    private val dlProgress = androidx.compose.runtime.mutableStateMapOf<String, AttDl>()
+    private val dlProgress: Map<String, AttDl> get() = DownloadCenter.progress
     /** 用户主动点开的、还没下完的附件：下载完成后才自动用外部 App 打开。预取/预览不碰它。 */
     private val openAfterDownload = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     /** 用户点了「分享」但原件还没在本地：下完再弹分享面板（和上面的自动打开同一条通道）。 */
     private val shareAfterDownload = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-    private val dlJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
-    private val dlCancelled = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     /** 本次会话已经自动下过（成功或失败）的附件，避免每次刷新都重来一遍。 */
     private val autoTried = java.util.HashSet<String>()
     /** 缓存是否变化（下完 / 取消 / 删掉）：读它的组合会重算「已下载」 */
@@ -249,8 +260,10 @@ class MainActivity : ComponentActivity() {
     private var lastStopAt = 0L
     /** 最近一次完整同步成功的时间：编辑页返回时用它决定要不要补刷。 */
     private var lastSyncAt = 0L
-    /** 回前台自动刷新阈值：后台待满 5 分钟，回来静默拉一次。 */
-    private val autoRefreshTtlMs = 30_000L
+    /** 回前台自动刷新阈值：离开 5 秒以上回来就静默拉一次（以前 30 秒，切出去回来看不到最新）。 */
+    private val autoRefreshTtlMs = 5_000L
+    /** 前台轻量轮询间隔：列表页每 20 秒比一次云端 eTag，没变化不下载内容。 */
+    private val foregroundPollMs = 20_000L
     /** 网络恢复监听：网络一回来就静默补刷，不用用户下拉。 */
     private var netWatch: ConnectivityManager.NetworkCallback? = null
     private var lastNetRetryAt = 0L
@@ -310,6 +323,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         oauth = OAuthManager(this)
+        DownloadCenter.init(applicationContext)
+        DownloadCenter.onChanged = dlOnChanged
+        DownloadCenter.onError = dlOnError
+        DownloadCenter.onDone = dlOnDone
 
         // 输入框草稿：上次没提交的文字 + 占位附件先回到界面（不聚焦、不弹键盘）
         runCatching {
@@ -671,6 +688,9 @@ class MainActivity : ComponentActivity() {
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
         }
         netWatch = null
+        if (DownloadCenter.onChanged === dlOnChanged) DownloadCenter.onChanged = null
+        if (DownloadCenter.onError === dlOnError) DownloadCenter.onError = null
+        if (DownloadCenter.onDone === dlOnDone) DownloadCenter.onDone = null
         scope.cancel()
         super.onDestroy()
     }
@@ -698,6 +718,8 @@ class MainActivity : ComponentActivity() {
             maybeCheckClipboard()
         }
         maybeAutoRefresh()
+        if (phase == Phase.READY) DownloadCenter.resumePending(this)
+        startForegroundPoll()
         if (phase == Phase.READY) kickLinkRetries()
         // 清理队列只要还非空就继续补（断网时这里失败也无所谓，队列还在）
         if (phase == Phase.READY && lastSyncAt > 0L) {
@@ -707,10 +729,12 @@ class MainActivity : ComponentActivity() {
             }
         }
         maybeApplyShare()
+        flushPendingDownloadUi()
     }
 
     override fun onStart() {
         super.onStart()
+        AppForeground.isForeground = true
         clipboardCheckedThisForeground = false
         // 冷启动和从后台回来都检查一次；刚切出去又马上切回来（<1.2s）不读，
         // 避免窗口一失焦就触发 Android 系统的「已读取剪贴板」提示。
@@ -730,6 +754,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         lastStopAt = System.currentTimeMillis()
+        AppForeground.isForeground = false
+        pollJob?.cancel()
+        pollJob = null
         super.onStop()
         // 退到后台/被系统收走前一定收键盘、清焦点：Compose 的输入框状态不能跨进程/任务恢复，
         // 否则再进来光标还会在闪（用户报的就是这个）。
@@ -753,6 +780,8 @@ class MainActivity : ComponentActivity() {
                     if (now - lastNetRetryAt < 5_000L) return
                     lastNetRetryAt = now
                     runOnUiThread {
+                        // 网络一恢复就把正在退避的附件下载叫醒，不用等 30 秒退避
+                        DownloadCenter.kickRetries()
                         if (phase != Phase.READY) return@runOnUiThread
                         if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                             // 断网恢复：上一轮临时失败的链接重新给一轮
@@ -929,8 +958,12 @@ class MainActivity : ComponentActivity() {
         trashNotes = withPendingTrash(cached.filter { it.status >= 2 }.sortedWith(trashOrder))
         phase = Phase.READY
         refresh(clearBanner = false)
-        // 残片清理不挡首屏；0 字节的 .part 没有续传价值，有内容的保留
-        scope.launch(Dispatchers.IO) { cleanPartialDownloads() }
+        // 残片清理不挡首屏；0 字节的 .part 没有续传价值，有内容的保留。
+        // 清理完再把上次没下完的队列接上（先清再续，避免把刚落盘的 0 字节残片删掉）。
+        scope.launch {
+            withContext(Dispatchers.IO) { cleanPartialDownloads() }
+            DownloadCenter.resumePending(this@MainActivity)
+        }
     }
 
     private fun login() {
@@ -4007,11 +4040,8 @@ class MainActivity : ComponentActivity() {
 
     /** 清空本地附件缓存（含未下完的 .part）；云端原件和笔记数据都不动，需要时会重新下。 */
     private fun clearAttCache() {
-        // 先停掉在飞的下载，否则删完目录它们又写回来；等它们自己从 dlJobs 退场，
-        // 这中间再点下载会提示稍等，避免两个协程同时写一个 .part
-        dlCancelled.keys.toList().forEach { dlCancelled[it] = true }
-        dlJobs.values.toList().forEach { it.cancel() }
-        dlProgress.clear()
+        // 先停掉在飞的下载并清空「还要下」的队列（否则删完目录它们又写回来）。
+        DownloadCenter.pauseAll()
         scope.launch {
             withContext(Dispatchers.IO) {
                 runCatching { java.io.File(cacheDir, "attachments").deleteRecursively() }
@@ -4128,102 +4158,74 @@ class MainActivity : ComponentActivity() {
         out.toByteArray()
     }.getOrNull()
 
+    /**
+     * 下载入口：真正的排队、断点续传、退避重试在进程级 DownloadCenter；
+     * 这里只做「缓存过就不重复下 + 通知权限 + 交给 DownloadCenter」。
+     */
     private fun startDownload(n: Note, att: Att, silent: Boolean = false) {
-        val g = graph ?: return
-        val b = blobsId ?: return
-        if (dlJobs.containsKey(att.id)) {
-            if (dlCancelled[att.id] == true) showTip("正在暂停上一次下载，稍等一下再点")
-            return
-        }
+        if (graph == null || blobsId == null) return
         if (isAttCached(n, att)) return
-        dlCancelled[att.id] = false
-        // 有 .part 就从断点开始显示，不再从 0 转
-        val part = java.io.File(attDir(n.id), att.name + ".part")
-        val already = if (part.exists()) part.length() else 0L
-        val shown = if (att.size > 0L) already.coerceAtMost(att.size) else already
-        dlProgress[att.id] = AttDl(shown, att.size)
-        val job = scope.launch {
-            try {
-                var retried = false
-                while (true) {
-                    try {
-                        val file = withContext(Dispatchers.IO) {
-                            NotesRepo.downloadAttachment(
-                                g, b, n.id, att, attDir(n.id),
-                                onProgress = { done, total ->
-                                    // 回调在 IO 线程，写 Compose 状态要回主线程
-                                    runOnUiThread {
-                                        if (dlCancelled[att.id] != true) {
-                                            dlProgress[att.id] = AttDl(done, if (total > 0) total else att.size)
-                                        }
-                                    }
-                                },
-                                isCancelled = { dlCancelled[att.id] == true }
-                            )
-                        }
-                        // 暂停只是止损，不删已经下完的文件；没下完的异常在下面处理
-                        if (openAfterDownload.remove(att.id) == true) {
-                            // 只有「用户点了这个文件」才在下载完之后自动打开。
-                            // 预取/预览触发的下载绝不能自己弹一个外部 App —— 那正是「退出预览后
-                            // 莫名其妙跳出别的应用、格子上还挂着 100%」的根源。
-                            openLocalFile(file)
-                        } else if (shareAfterDownload.remove(att.id) == true) {
-                            // 同理：只有用户按了分享键才弹分享面板，预取不算
-                            shareFile(file, att)
-                        }
-                        break
-                    } catch (t: Throwable) {
-                        if (t is CancellationException) throw t
-                        // 网络抖一下（切 Wi-Fi/5G、后台被系统掐连接）自动续一次；
-                        // downloadToFile 会从 .part 断点接着下，不会从头来。
-                        if (!retried && dlCancelled[att.id] != true && isTransientDownload(t)) {
-                            retried = true
-                            delay(1000)
-                            continue
-                        }
-                        throw t
-                    }
-                }
-            } catch (t: Throwable) {
-                if (t is CancellationException) return@launch
-                if (dlCancelled[att.id] != true) {
-                    // 退到桌面/切后台时系统会掐断连接，这是预期内的断流：
-                    // .part 已保留，附件格上还能再点续传；不要回到前台后弹一条全局错误。
-                    val part = java.io.File(attDir(n.id), att.name + ".part")
-                    val kept = part.exists() && part.length() > 0L
-                    // 预取/自动下载（silent）失败：静默重试，不弹红条——刚分享上传完的附件
-                    // 云端索引可能还没同步（Graph 最终一致性），一查就 404，弹「云端找不到」是噪音。
-                    if (!silent && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                        banner = (t.message ?: "附件下载失败").take(140) +
-                            if (kept) " · 已保留进度，再点继续" else ""
-                    }
-                }
-            } finally {
-                dlProgress.remove(att.id)
-                dlJobs.remove(att.id)
-                dlCancelled.remove(att.id)
-                attVersion++
-            }
-        }
-        dlJobs[att.id] = job
+        if (!silent) ensureNotifPermission()
+        DownloadCenter.start(this, n.id, att, silent = silent)
     }
 
     /** 暂停：保留 .part，下次点下载从断点接着下；要清掉用设置里的「清空缓存」。 */
     private fun cancelDownload(n: Note, att: Att) {
-        dlCancelled[att.id] = true
-        dlProgress.remove(att.id)
-        // 不从 dlJobs 里立刻移除：等协程真正停下来，避免新旧两路同时写同一个 .part
-        dlJobs[att.id]?.cancel()
-        attVersion++
+        DownloadCenter.pause(att.id)
         showTip("已暂停「${att.name}」，再点下载继续")
     }
 
-    /** 下载值不值得自动续一次：网络类 IOException；取消/找不到/权限类不算。 */
-    private fun isTransientDownload(t: Throwable): Boolean {
-        if (t is AuthExpiredException || t is ApiException || t is ConflictException) return false
-        val m = (t.message ?: "").lowercase()
-        if (m.contains("已取消") || m.contains("云端找不到") || m.contains("没有能打开")) return false
-        return t is java.io.IOException
+    private fun ensureNotifPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
+    }
+
+    /** 下载完成（主线程）：只有用户主动点开/点分享的附件才自动弹；退后台时等回前台再弹。 */
+    private fun handleDownloadDone(noteId: String, att: Att, file: java.io.File) {
+        val open = openAfterDownload.remove(att.id) == true
+        val share = !open && shareAfterDownload.remove(att.id) == true
+        if (!open && !share) return
+        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            if (open) openLocalFile(file) else shareFile(file, att)
+        } else {
+            if (open) pendingDlOpen[att.id] = att to file else pendingDlShare[att.id] = att to file
+        }
+    }
+
+    private fun flushPendingDownloadUi() {
+        pendingDlOpen.values.firstOrNull()?.let { (_, file) ->
+            pendingDlOpen.clear()
+            openLocalFile(file)
+        }
+        pendingDlShare.values.firstOrNull()?.let { (att, file) ->
+            pendingDlShare.clear()
+            shareFile(file, att)
+        }
+    }
+
+    /** 下载遇到不可重试错误（404/无权限/登录失效）：走统一错误出口，文案交给 friendly()。 */
+    private fun handleDownloadError(t: Throwable) {
+        report(t, toBanner = true)
+    }
+
+    /**
+     * 前台轻量轮询：只在列表页、屏幕开着、没有编辑/设置/回收站/预览/批量/排序时跑。
+     * NotesRepo.load 只列一次 notes 目录比 eTag，内容没变不会重新下载 json；有变化才静默更新。
+     */
+    private fun startForegroundPoll() {
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            while (isActive) {
+                delay(foregroundPollMs)
+                if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) continue
+                if (phase != Phase.READY) continue
+                if (System.currentTimeMillis() - lastSyncAt < foregroundPollMs) continue
+                autoRefresh()
+            }
+        }
     }
 
     /** 小于 10MB 且未完成的附件：进列表后自动下，省一次点击。 */
@@ -4296,12 +4298,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         shareAfterDownload.add(att.id)
-        if (dlJobs.containsKey(att.id)) {
-            banner = "正在下载「${att.name}」，完成后自动弹出分享"
-        } else {
-            startDownload(n, att)
-            banner = "正在下载「${att.name}」，完成后自动弹出分享"
-        }
+        startDownload(n, att)
+        banner = "正在下载「${att.name}」，完成后自动弹出分享"
     }
 
     private fun shareFile(file: java.io.File, att: Att) {
@@ -4494,6 +4492,8 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             loadJob?.cancel()
             loadJob = null
+            // 换账号/退出登录：上一账号没下完的附件队列不能留
+            DownloadCenter.pauseAll()
             withContext(Dispatchers.IO) {
                 oauth.logout()
                 // 不清缓存的话，换账号登录会先把上一个账号的笔记铺在屏幕上

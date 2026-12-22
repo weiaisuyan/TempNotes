@@ -9,6 +9,13 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- 附件后台续传：dataSync 前台服务 + 通知栏进度 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Android 13+ 显示下载进度通知（不授权也能继续下，只是通知栏不显示） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- JobScheduler 持久化周期任务（重启后仍保留）需要 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:name=".SuijiApp"
@@ -78,6 +85,18 @@
                     android:pathPrefix="/" />
             </intent-filter>
         </activity>
+
+        <!-- 附件下载保活：用户没点暂停就一直下，断网自动续传；下完自动退场 -->
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 后台定时刷新兜底：系统 JobScheduler，每 15 分钟有网时只更新笔记缓存 -->
+        <service
+            android:name=".BackgroundSyncService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- 附件下载到 cacheDir/attachments，再通过 FileProvider 交给其它 App 打开 -->
         <provider
