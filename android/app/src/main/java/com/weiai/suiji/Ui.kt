@@ -2899,7 +2899,11 @@ private fun LabelStrip(
 ) {
     // 官方 reorderableItem + LazyRow：长按约 500ms 才提起，横向滑动优先滚动；
     // 边缘自动滚、让位/落位动画都由 compose-dnd 负责。手写拖动已经全部删掉。
-    val dnd = rememberDragAndDropState<Pair<String, String>>(dragAfterLongPress = true)
+    // requireFirstDownUnconsumed = false：chip 自己的点击会消费 down，不能因此把长按拖动挡掉
+    val dnd = rememberDragAndDropState<Pair<String, String>>(
+        dragAfterLongPress = true,
+        requireFirstDownUnconsumed = false
+    )
     val listState = rememberLazyListState()
     var rows by remember(strip) { mutableStateOf(strip) }
     val haptic = LocalHapticFeedback.current
@@ -3059,7 +3063,7 @@ private fun FilterChip(
                 RoundedCornerShape(8.dp)
             )
             .alpha(if (count == 0 && !on) 0.45f else 1f)
-            // 点击由外层行的手势统一处理（chip 各自挂 clickable 会消费 down，把行的长按拖挤掉）
+            .combinedClickable(onClick = onClick)
             .padding(horizontal = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

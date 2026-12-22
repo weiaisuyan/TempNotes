@@ -1,5 +1,15 @@
 # 变更记录
 
+## 0.9.154（2026-12-22）— 优先级分类胶囊点不了（点击处理被删掉了）
+
+### 改了什么
+
+- **首页优先级筛选条整排点不动**：全部 / 各命名分类 / 未设，点上去没有任何反应，筛选不变。
+  - 根因：0.9.113 把分类条拖拽换成 compose-dnd 时，`FilterChip` 上的 `.combinedClickable(onClick = onClick)` 被删掉了，注释写着「点击由外层行的手势统一处理」，但外层并没有写点击处理。`onClick` 参数一直传了却没人调用。
+  - 修法：`FilterChip` 补回 `.combinedClickable(onClick = onClick)`；`LabelStrip` 的 `rememberDragAndDropState` 加 `requireFirstDownUnconsumed = false`，让 chip 的点击消费 down 后长按拖动仍能启动（不互抢）。
+  - 桌面端无改动。
+- 版本 0.9.154 / versionCode 178。
+
 ## 0.9.153（2026-12-20）— 长文只显示前 200 字被截断（display 字段优先读）+ 补「预览」入口
 
 ### 改了什么
