@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Runtime.Serialization.Json;
 using System.Text;
@@ -89,6 +89,8 @@ class H
         TestDraftStore();
         TestDiskStamp();
         TestTombstoneCache();
+        TestLinkCore();
+        TestMultiLinks();
 
         Console.WriteLine(fail == 0 ? "ALL PASS" : ("FAILED=" + fail));
         return fail == 0 ? 0 : 1;
@@ -473,5 +475,83 @@ class H
         Check("草稿: 清空后 files 目录已空",
               Directory.GetDirectories(d5.FilesDir).Length == 0,
               "dirs=" + Directory.GetDirectories(d5.FilesDir).Length);
+    }
+
+    // ---------------- 链接判据 LinkCore（2026-12 多链接卡） ----------------
+    static void TestLinkCore()
+    {
+        var r1 = LinkCore.Analyze("https://www.douyin.com/video/12345");
+        Check("链接判据: 纯链接成卡", r1 != null && r1.Urls.Count == 1, r1 == null ? "null" : "urls=" + r1.Urls.Count);
+
+        var r2 = LinkCore.Analyze("6.10 复制打开抖音，看看【某作者】的作品 https://v.douyin.com/iAbCdEf/ 复制此链接，打开Dou音搜索");
+        Check("链接判据: 抖音分享文案成卡", r2 != null && r2.Urls.Count == 1 && r2.Urls[0].Contains("v.douyin.com"), r2 == null ? "null" : string.Join(",", r2.Urls.ToArray()));
+        Check("链接判据: 抖音分享 seed 取【作者】作品", r2 != null && r2.Seed == "【某作者】的作品", r2 == null ? "null" : "seed=" + r2.Seed);
+
+        var r3 = LinkCore.Analyze("92 【标题】 😆 http://xhslink.com/a/bcd 复制本条信息，打开【小红书】App查看精彩内容！");
+        Check("链接判据: 小红书分享文案成卡", r3 != null && r3.Urls.Count == 1 && r3.Urls[0].Contains("xhslink.com"), r3 == null ? "null" : string.Join(",", r3.Urls.ToArray()));
+
+        var r4 = LinkCore.Analyze("明天看这个文档 https://docs.qq.com/doc/abc 有问题问我");
+        Check("链接判据: 正文夹普通链接不成卡", r4 == null, r4 == null ? "" : "urls=" + r4.Urls.Count);
+
+        var r5 = LinkCore.Analyze("今天聊的 https://b23.tv/xyz 挺好");
+        Check("链接判据: 正文夹分享站链接不成卡", r5 == null, r5 == null ? "" : "urls=" + r5.Urls.Count);
+
+        var r6 = LinkCore.Analyze("https://b23.tv/aaa\nhttps://v.douyin.com/bbb/");
+        Check("链接判据: 多行两个分享链接出 2 张卡", r6 != null && r6.Urls.Count == 2, r6 == null ? "null" : "urls=" + r6.Urls.Count);
+
+        var r7 = LinkCore.Analyze("[标题](https://www.douyin.com/video/1)");
+        Check("链接判据: Markdown 链接不成卡", r7 == null, r7 == null ? "" : "urls=" + r7.Urls.Count);
+
+        string oldT = "买菜";
+        string newT = "买菜\n6.10 复制打开抖音，看看【某作者】的作品 https://v.douyin.com/iAbCdEf/ 复制此链接";
+        string added = LinkCore.AddedPart(oldT, newT);
+        Check("链接判据: AddedPart 夹出新增段", added.Contains("v.douyin.com") && !added.Contains("买菜"), added);
+        string left = LinkCore.RemoveAdded(oldT, newT);
+        Check("链接判据: RemoveAdded 去新增段留原文", left == "买菜", "left=" + left);
+    }
+
+    // ---------------- 一条待办多张链接卡（NoteLinks + 落盘） ----------------
+    static void TestMultiLinks()
+    {
+        var n = new Note();
+        NoteLinks.Set(n, new System.Collections.Generic.List<NoteLink> {
+            new NoteLink { Url = "https://www.douyin.com/video/111" },
+            new NoteLink { Url = "https://v.douyin.com/abc/" },
+            new NoteLink { Url = "https://www.douyin.com/video/111" }
+        });
+        var g = NoteLinks.Get(n);
+        Check("多卡: 去重后 2 张", g.Count == 2, "count=" + g.Count);
+        Check("多卡: link 镜像第一张", n.Link != null && n.Link.Url == g[0].Url, n.Link == null ? "null" : n.Link.Url);
+
+        NoteLinks.Set(n, new System.Collections.Generic.List<NoteLink> {
+            new NoteLink { Url = "https://v.douyin.com/abc/", Title = "已解析标题", Author = "作者甲" }
+        });
+        Check("多卡: 同 URL 重设保留旧标题", n.Links != null && n.Links.Count == 1 && n.Links[0].Title == "已解析标题" && n.Links[0].Author == "作者甲",
+              n.Links == null || n.Links.Count == 0 ? "empty" : n.Links[0].Title);
+
+        // 旧数据只有 link 单卡 → Get 回退能读到、Normalize 提成 links
+        var legacy = new Note { Link = new NoteLink { Url = "https://b23.tv/legacy", Title = "旧卡" } };
+        Check("多卡: 旧单卡数据 Get 回退可读", NoteLinks.Get(legacy).Count == 1, "count=" + NoteLinks.Get(legacy).Count);
+        NoteLinks.Normalize(legacy);
+        Check("多卡: Normalize 把旧 link 提到 links", legacy.Links != null && legacy.Links.Count == 1 && legacy.Link == legacy.Links[0], "links=" + (legacy.Links == null ? "null" : legacy.Links.Count.ToString()));
+
+        // 落盘再重读：links 数组 + link 镜像都在
+        string dir = CaseDir("multilinks");
+        var s = new Store();
+        var note = s.AddNote("带两张卡", "");
+        NoteLinks.Set(note, new System.Collections.Generic.List<NoteLink> {
+            new NoteLink { Url = "https://v.douyin.com/aaa/", Title = "视频一", Author = "甲" },
+            new NoteLink { Url = "https://b23.tv/bbb", Title = "视频二", Author = "乙" }
+        });
+        s.Save(true);
+        string np = Path.Combine(s.Root, "notes", note.Id + ".json");
+        string raw = Read(np);
+        Check("多卡: 落盘文件含 links 数组", raw.Contains("\"links\""), raw.Length > 200 ? raw.Substring(0, 200) : raw);
+
+        var s2 = new Store();
+        var back = FindIn(s2, note.Id);
+        var bg = NoteLinks.Get(back);
+        Check("多卡: 重读仍有 2 张卡且顺序保持", bg.Count == 2 && bg[0].Url.Contains("v.douyin.com") && bg[1].Url.Contains("b23.tv"), "count=" + bg.Count);
+        Check("多卡: 重读后 link 镜像=第一张", back.Link != null && back.Link.Url == bg[0].Url, back.Link == null ? "null" : back.Link.Url);
     }
 }

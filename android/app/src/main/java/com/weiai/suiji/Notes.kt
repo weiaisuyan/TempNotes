@@ -89,6 +89,8 @@ data class Note(
     val imageAtt: String? = null,
     /** 链接与解析结果：text 只放用户正文，link 只放只读内容。 */
     val link: LinkInfo? = null,
+    /** 全部链接卡片（2860 多卡）；link 保留为第一张的镜像，兼容旧代码。 */
+    val links: List<LinkInfo> = emptyList(),
     /** 全部附件，按 json 里的原顺序。 */
     val atts: List<Att> = emptyList(),
     /**
@@ -652,7 +654,7 @@ object NotesRepo {
         //  · 还有 removed 附件：整条进回收站，别让那些附件失去宿主；
         //  · 什么都没有：删掉这张空卡（写墓碑，但保留 blobs 目录，里面还有刚移走的附件）。
         val noText = fromSaved.text.isBlank() && fromSaved.display.isBlank() &&
-            fromSaved.link?.url.isNullOrBlank()
+            fromSaved.links.isEmpty() && fromSaved.link?.url.isNullOrBlank()
         if (noText && fromSaved.atts.isEmpty() && fromSaved.status != 2) {
             if (fromSaved.removed.isNotEmpty()) {
                 val trashed = mutate(g, fromSaved, cacheDir) { o ->
@@ -1028,10 +1030,25 @@ object NotesRepo {
             rawJson = json,
             attSummary = summary(atts),
             imageAtt = atts.firstOrNull { it.isImage }?.name,
-            link = parseLink(o.optJSONObject("link")),
+            link = parseLinks(o).firstOrNull(),
+            links = parseLinks(o),
             atts = atts,
             removed = parseAtts(o.optJSONArray("removed"))
         )
+    }
+
+    /** 多张链接卡：links 数组优先，空了回退旧的单个 link。 */
+    private fun parseLinks(o: JSONObject): List<LinkInfo> {
+        val out = ArrayList<LinkInfo>()
+        val arr = o.optJSONArray("links")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val lk = parseLink(arr.optJSONObject(i)) ?: continue
+                if (out.none { it.url.equals(lk.url, true) }) out.add(lk)
+            }
+        }
+        if (out.isEmpty()) parseLink(o.optJSONObject("link"))?.let { out.add(it) }
+        return out
     }
 
     /** 链接对象。没有 url 就当没有链接，避免渲染一个空块。 */
@@ -1147,20 +1164,39 @@ object NotesRepo {
     /* ---------------------------- 写入 ---------------------------- */
 
     fun update(g: GraphClient, note: Note, newText: String, cacheDir: File? = null,
-               linkUrl: String? = null): Note {
+               linkUrls: List<String>? = null): Note {
         val now = System.currentTimeMillis()
         return writeEdit(g, note, cacheDir) { o ->
             o.put("text", newText)
             o.put("updated", now)
-            if (linkUrl != null) {
-                val old = o.optJSONObject("link")?.optString("url").orEmpty()
-                if (linkUrl.isBlank()) {
+            if (linkUrls != null) {
+                // 整份替换：编辑页提交整张链接列表（顺序/增删/改地址）；同 URL 的旧卡保留解析好的 title/author。
+                val old = LinkedHashMap<String, LinkInfo>()
+                val oldArr = o.optJSONArray("links")
+                if (oldArr != null) for (i in 0 until oldArr.length()) {
+                    val lk = parseLink(oldArr.optJSONObject(i)) ?: continue
+                    old[lk.url.lowercase()] = lk
+                }
+                parseLink(o.optJSONObject("link"))?.let { val k = it.url.lowercase(); if (!old.containsKey(k)) old[k] = it }
+                val cleaned = ArrayList<String>()
+                for (u in linkUrls) {
+                    val t = u.trim()
+                    if (t.isNotEmpty() && cleaned.none { it.equals(t, true) }) cleaned.add(t)
+                }
+                if (cleaned.isEmpty()) {
+                    o.remove("links")
                     o.remove("link")
-                } else if (linkUrl.trim() != old) {
-                    o.put("link", JSONObject()
-                        .put("url", linkUrl.trim())
-                        .put("title", "")
-                        .put("author", ""))
+                } else {
+                    val arr = JSONArray()
+                    for (u in cleaned) {
+                        val prev = old[u.lowercase()]
+                        arr.put(JSONObject()
+                            .put("url", u)
+                            .put("title", prev?.title.orEmpty())
+                            .put("author", prev?.author.orEmpty()))
+                    }
+                    o.put("links", arr)
+                    o.put("link", arr.getJSONObject(0))   // 旧版只认 link：镜像第一张
                 }
             }
             // display 只做旧数据兼容：新写入一律清空（对齐桌面 update 的 DisplayText=""）。
@@ -1172,12 +1208,28 @@ object NotesRepo {
 
     /** 链接解析完成后只回填 title/author，正文一个字不动。 */
     fun updateLinkMeta(g: GraphClient, note: Note, title: String, author: String,
-                       cacheDir: File? = null): Note = mutate(g, note, cacheDir) { o ->
-        val link = o.optJSONObject("link") ?: return@mutate
-        if (link.optString("url").orEmpty().isBlank()) return@mutate
-        link.put("title", title)
-        link.put("author", author)
-        o.put("link", link)
+                       cacheDir: File? = null, url: String = ""): Note = mutate(g, note, cacheDir) { o ->
+        val target = url.ifBlank { note.link?.url.orEmpty() }
+        var hit = false
+        val arr = o.optJSONArray("links")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val l = arr.optJSONObject(i) ?: continue
+                if (l.optString("url").equals(target, true)) {
+                    l.put("title", title)
+                    l.put("author", author)
+                    hit = true
+                }
+            }
+            if (arr.length() > 0) o.put("link", arr.optJSONObject(0))
+        }
+        if (!hit) {
+            val link = o.optJSONObject("link") ?: return@mutate
+            if (link.optString("url").orEmpty().isBlank()) return@mutate
+            link.put("title", title)
+            link.put("author", author)
+            o.put("link", link)
+        }
         o.put("display", "")
     }
 
@@ -1228,7 +1280,10 @@ object NotesRepo {
             edits(o)
             val payload = o.toString()
             try {
-                val tag = g.uploadText(note.itemId, payload, eTag).etag().ifBlank { eTag.orEmpty() }
+                var tag = g.uploadText(note.itemId, payload, eTag).etag()
+                // PUT /content 的响应体偶尔没有 eTag：不能直接回退旧值，否则下一次写入必然 412。
+                if (tag.isBlank()) tag = runCatching { g.eTagOf(note.itemId) }.getOrNull().orEmpty()
+                if (tag.isBlank()) tag = eTag.orEmpty()
                 val n = parseNote(payload, note.itemId, note.name, tag)
                 // 关键：写回磁盘缓存。上一版只改内存，编辑后杀进程离线打开会看到旧文本。
                 writeCache(cacheDir, n.itemId, n.eTag, payload)
@@ -1405,6 +1460,23 @@ object NotesRepo {
      * 桌面端把它当一条空笔记列出来，用户还不知道为什么。
      */
     fun create(g: GraphClient, folderId: String, text: String, cacheDir: File? = null): Note {
+        // 2860：新文本里链接是「核心主体」（纯链接 / 分享文案）才自动成卡；普通正文里的链接留在正文。
+        val scan = CoreLinks.analyze(text)
+        if (scan != null) {
+            val body = CoreLinks.removeAdded("", text)
+            val links = scan.urls.mapIndexed { i, u -> LinkInfo(url = u, title = if (i == 0) scan.seed else "", author = "") }
+            return createWithLinks(g, folderId, body, links, cacheDir)
+        }
+        return createWithLinks(g, folderId, text, emptyList(), cacheDir)
+    }
+
+    /** 分享进来的链接：正文 + 只读 link 一起建，display 不再拼接。 */
+    fun createLink(g: GraphClient, folderId: String, text: String, link: LinkInfo,
+                   cacheDir: File? = null): Note = createWithLinks(g, folderId, text, listOf(link), cacheDir)
+
+    /** 新建（可带多张链接卡）：links 数组 + link 镜像第一张。 */
+    fun createWithLinks(g: GraphClient, folderId: String, text: String, links: List<LinkInfo>,
+                        cacheDir: File? = null): Note {
         val id = UUID.randomUUID().toString().replace("-", "")
         val name = "$id.json"
         val now = System.currentTimeMillis()
@@ -1421,37 +1493,16 @@ object NotesRepo {
             // display 只做旧数据兼容：新建一律留空（与桌面 AddNote 一致）。
             // 以前写 preview(text) 会把 200 字预览存进 display，两端读正文都优先 display → 长文只剩 200 字。
             .put("display", "")
-        val payload = o.toString()
-        val meta = g.createText(folderId, name, payload)
-        val itemId = meta.optString("id").takeIf { it.isNotBlank() }
-            ?: throw GraphException("云端没有返回新笔记的 id")
-        val tag = meta.optString("eTag").takeIf { it.isNotBlank() }.orEmpty()
-        val saved = parseNote(payload, itemId, name, tag)
-        writeCache(cacheDir, saved.itemId, saved.eTag, payload)
-        return saved
-    }
-
-    /** 分享进来的链接：正文 + 只读 link 一起建，display 不再拼接。 */
-    fun createLink(g: GraphClient, folderId: String, text: String, link: LinkInfo,
-                   cacheDir: File? = null): Note {
-        val id = UUID.randomUUID().toString().replace("-", "")
-        val name = "$id.json"
-        val now = System.currentTimeMillis()
-        val o = JSONObject()
-            .put("id", id)
-            .put("text", text)
-            .put("color", "")
-            .put("status", 0)
-            .put("created", now)
-            .put("updated", now)
-            .put("atts", JSONArray())
-            .put("sort", now)
-            .put("pinned", false)
-            .put("display", "")
-            .put("link", JSONObject()
-                .put("url", link.url)
-                .put("title", link.title)
-                .put("author", link.author))
+        val valid = links.filter { it.url.isNotBlank() }
+        if (valid.isNotEmpty()) {
+            val arr = JSONArray()
+            for (l in valid) arr.put(JSONObject()
+                .put("url", l.url)
+                .put("title", l.title)
+                .put("author", l.author))
+            o.put("links", arr)
+            o.put("link", arr.getJSONObject(0))   // 旧版只认 link：镜像第一张
+        }
         val payload = o.toString()
         val meta = g.createText(folderId, name, payload)
         val itemId = meta.optString("id").takeIf { it.isNotBlank() }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Runtime.Serialization;
 
@@ -67,6 +67,13 @@ namespace TempNotes
         /// </summary>
         [DataMember(Name = "link", Order = 11, EmitDefaultValue = false)] public NoteLink Link { get; set; }
 
+        /// <summary>
+        /// 多张链接卡（v2860）。数组里每项同 link 对象（url/title/author）。
+        /// 旧版只认 link：写的时候 NoteLinks 会把 link 同步成 links[0]，老版本仍能看到第一张。
+        /// 读的时候 links 为空就回退读 link。
+        /// </summary>
+        [DataMember(Name = "links", Order = 12, EmitDefaultValue = false)] public List<NoteLink> Links { get; set; }
+
         /// <summary>置顶：只有 status=0（未完成）时有效。完成/进回收站都会清掉（Store.SetStatus 统一处理）。</summary>
         [DataMember(Name = "pinned", Order = 8)] public bool Pinned { get; set; }
 
@@ -108,6 +115,73 @@ namespace TempNotes
         [DataMember(Name = "author", Order = 2, EmitDefaultValue = false)] public string Author { get; set; }
 
         public NoteLink() { Url = ""; Title = ""; Author = ""; }
+    }
+
+    /// <summary>
+    /// 一条待办的多张链接卡的统一读写口。磁盘上 links 是数组、link 是旧的单卡镜像（= links[0]）。
+    /// 读：links 有内容用 links，否则回退 link；写：只写 links + 同步 link 镜像，空数组 = 没有链接。
+    /// </summary>
+    public static class NoteLinks
+    {
+        /// <summary>现有链接卡（返回的是原对象引用，改 Title/Author 会直接落到笔记上）。</summary>
+        public static List<NoteLink> Get(Note n)
+        {
+            var outp = new List<NoteLink>();
+            if (n == null) return outp;
+            if (n.Links != null)
+            {
+                foreach (var l in n.Links)
+                    if (l != null && !string.IsNullOrEmpty((l.Url ?? "").Trim())) outp.Add(l);
+            }
+            if (outp.Count == 0 && n.Link != null && !string.IsNullOrEmpty((n.Link.Url ?? "").Trim()))
+                outp.Add(n.Link);
+            return outp;
+        }
+
+        public static bool HasAny(Note n) { return Get(n).Count > 0; }
+
+        /// <summary>整份替换链接列表（去空 / 去重，URL 按 CleanUrl 归一），同 URL 的旧卡保留已解析的 title/author。</summary>
+        public static void Set(Note n, List<NoteLink> list)
+        {
+            if (n == null) return;
+            var old = Get(n);
+            var outp = new List<NoteLink>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (list != null)
+            {
+                foreach (var l in list)
+                {
+                    if (l == null) continue;
+                    string u = LinkResolver.CleanUrl((l.Url ?? "").Trim());
+                    if (string.IsNullOrEmpty(u) || !seen.Add(u)) continue;
+                    NoteLink keep = null;
+                    foreach (var o in old)
+                        if (string.Equals(LinkResolver.CleanUrl((o.Url ?? "").Trim()), u, StringComparison.OrdinalIgnoreCase)) { keep = o; break; }
+                    // 同 URL：已解析好的旧标题/作者优先保留；旧的是空的才用这次传进来的（两处都空就空着等后台解析）。
+                    string ttl = keep != null && !string.IsNullOrEmpty(keep.Title) ? keep.Title : (l.Title ?? "");
+                    string aut = keep != null && !string.IsNullOrEmpty(keep.Author) ? keep.Author : (l.Author ?? "");
+                    outp.Add(new NoteLink { Url = u, Title = ttl, Author = aut });
+                }
+            }
+            n.Links = outp.Count > 0 ? outp : null;
+            n.Link = outp.Count > 0 ? outp[0] : null;
+        }
+
+        /// <summary>加载磁盘数据时归一：清掉空 URL、links 为空就把旧 link 提上来、同步镜像。</summary>
+        public static void Normalize(Note n)
+        {
+            if (n == null) return;
+            List<NoteLink> list = n.Links;
+            if (list != null)
+            {
+                list.RemoveAll(x => x == null || string.IsNullOrEmpty((x.Url ?? "").Trim()));
+                if (list.Count == 0) list = null;
+            }
+            if (list == null && n.Link != null && !string.IsNullOrEmpty((n.Link.Url ?? "").Trim()))
+                list = new List<NoteLink> { n.Link };
+            n.Links = list;
+            n.Link = list != null && list.Count > 0 ? list[0] : null;
+        }
     }
 
     /// <summary>

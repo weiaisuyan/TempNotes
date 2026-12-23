@@ -825,7 +825,7 @@ class MainActivity : ComponentActivity() {
         if (prefs.getString(ClipboardLink.PREF_LAST_HASH, "").orEmpty() == hash) return
         // 本次运行里已经提示过又被忽略的：先不重复打扰，下次启动还能再提醒。
         if (hash in clipboardDismissed) return
-        if (notes.any { n -> n.link?.url == url || n.text.contains(url) }) {
+        if (notes.any { n -> n.link?.url == url || n.links.any { it.url == url } || n.text.contains(url) }) {
             prefs.edit().putString(ClipboardLink.PREF_LAST_HASH, hash).apply()
             return
         }
@@ -1340,7 +1340,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun saveEditor(text: String, linkUrl: String? = null) {
+    private fun saveEditor(text: String, linkUrls: List<String>? = null) {
         val g = graph ?: return
         val fid = folderId
         if (fid == null) {
@@ -1348,11 +1348,22 @@ class MainActivity : ComponentActivity() {
             return
         }
         val st = editor ?: return
-        val trimmed = text.trim()
-        val link = linkUrl?.trim().orEmpty()
+        var trimmed = text.trim()
+        val oldText = st.note?.text.orEmpty()
+        val oldUrls = st.note?.links?.map { it.url } ?: listOfNotNull(st.note?.link?.url)
+        // linkUrls != null = 用户动了编辑页里的链接行（整份以用户为准）；
+        // null = 没动链接行，只审视「正文这次新加的那一段」是否以链接为主体（2860 规则）。
+        var finalUrls: List<String> = linkUrls ?: oldUrls
+        val auto = if (linkUrls == null) CoreLinks.fromEdit(oldText, trimmed) else null
+        if (auto != null) {
+            trimmed = auto.first
+            for (u in auto.second) if (finalUrls.none { it.equals(u, true) }) finalUrls = finalUrls + u
+        }
+        val linksChanged = finalUrls.size != oldUrls.size ||
+            finalUrls.zip(oldUrls).any { (x, y) -> !x.equals(y, true) }
         val pendingPicks = st.pending
         val removedAtts = st.removed
-        if (st.note == null && trimmed.isEmpty() && link.isEmpty() && pendingPicks.isEmpty()) return
+        if (st.note == null && trimmed.isEmpty() && finalUrls.isEmpty() && pendingPicks.isEmpty()) return
 
         // 保存前掐掉在飞的加载：否则那份「保存前的云端快照」回来会把刚改好的内容盖回去。
         loadJob?.cancel()
@@ -1363,13 +1374,13 @@ class MainActivity : ComponentActivity() {
             busy = true
             editor = editor?.copy(status = null)
             try {
-                val linkChanged = st.note?.link?.url.orEmpty() != link
                 var saved = withContext(Dispatchers.IO) {
                     when {
-                        st.note == null && link.isNotEmpty() ->
-                            NotesRepo.createLink(g, fid, trimmed, LinkInfo(url = link), noteCache())
+                        st.note == null && finalUrls.isNotEmpty() ->
+                            NotesRepo.createWithLinks(g, fid, trimmed, finalUrls.map { LinkInfo(url = it) }, noteCache())
                         st.note == null -> NotesRepo.create(g, fid, trimmed, noteCache())
-                        else -> NotesRepo.update(g, st.note, trimmed, noteCache(), linkUrl = link)
+                        else -> NotesRepo.update(g, st.note, trimmed, noteCache(),
+                            linkUrls = if (linksChanged) finalUrls else null)
                     }
                 }
                 if (st.note == null) {
@@ -1454,12 +1465,13 @@ class MainActivity : ComponentActivity() {
                         if (pendingPicks.isNotEmpty() || removedAtts.isNotEmpty()) "已保存，附件已更新"
                         else "已保存"
                     )
-                    // 链接改了要重新解析；没改但之前没解析出标题/作者，重新保存也算手动重试
-                    val savedLink = saved.link
-                    val linkBare = savedLink != null &&
-                        savedLink.title.isBlank() && savedLink.author.isBlank()
-                    if (link.isNotEmpty() && (linkChanged || linkBare)) {
-                        resolveLinkAsync(saved, fresh = true)
+                    // 新加/改过的链接要解析标题；没改但之前没解析出标题/作者，重新保存也算手动重试
+                    val savedLs = saved.links.ifEmpty { listOfNotNull(saved.link) }
+                    for (lk in savedLs) {
+                        if (lk.title.isBlank() && lk.author.isBlank() &&
+                            (linksChanged || savedLs.size == 1)) {
+                            resolveLinkAsync(saved, fresh = true, url = lk.url)
+                        }
                     }
                 } else {
                     editor = editor?.copy(
@@ -1472,9 +1484,13 @@ class MainActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 report(t)
-                editor = editor?.copy(status = "保存失败：${t.message ?: t.javaClass.simpleName}")
-                // 冲突时编辑器里是旧内容，留着只会反复 412，关掉让用户基于新内容重改
-                if (t is ConflictException) editor = null
+                // 冲突不能把整次编辑直接扔掉（用户看到的就是「保存完什么都没变」）：
+                // 保留编辑页 + 提示再点一次保存；writeEdit 会用最新 eTag 重试。
+                editor = editor?.copy(
+                    status = if (t is ConflictException)
+                        "云端刚有改动，再点一次保存"
+                    else "保存失败：${t.message ?: t.javaClass.simpleName}"
+                )
             } finally {
                 uploading = false
                 busy = false
@@ -1556,7 +1572,7 @@ class MainActivity : ComponentActivity() {
         var started = 0
         for ((n, _) in due) {
             if (started >= linkBackfillPerRun) break
-            if (n.itemId in linkInFlight) continue
+            if (linkInFlight.any { it.startsWith(n.itemId + "|") }) continue
             val cur = linkRetry[n.itemId]
             // 链接换了 / 冷却结束（24 小时）开新一轮：从第 1 次重新计数（只对真正本批启动的条目清）
             val cooldownOver = cur != null && !cur.permanent &&
@@ -1603,13 +1619,14 @@ class MainActivity : ComponentActivity() {
      * 解析一条链接的标题/作者并回填。fresh=true 表示用户刚建/刚改/重新保存的链接：
      * 清掉旧状态从第 1 次算起；fresh=false 走已有状态（失败后按退避记第 N 次）。
      */
-    private fun resolveLinkAsync(note: Note, fresh: Boolean = false) {
+    private fun resolveLinkAsync(note: Note, fresh: Boolean = false, url: String = "") {
         val g = graph ?: return
-        val lk = note.link ?: return
+        val lk = note.links.firstOrNull { url.isBlank() || it.url.equals(url, true) } ?: note.link ?: return
         val id = note.itemId
         if (id.startsWith("local-")) return
         if (fresh) clearLinkRetry(id)
-        if (!linkInFlight.add(id)) return
+        val flightKey = id + "|" + lk.url
+        if (!linkInFlight.add(flightKey)) return
         scope.launch {
             var attempt = LinkPreview.Attempt(retryable = true, reason = "cancelled")
             try {
@@ -1622,13 +1639,14 @@ class MainActivity : ComponentActivity() {
                 if (gotSomething) {
                     // 用户可能刚改了链接或删了这条：旧 URL 的结果不许盖回去
                     val cur = notes.firstOrNull { it.itemId == id }
-                    if (cur == null || cur.link?.url != lk.url) return@launch
+                    if (cur == null || (cur.link?.url != lk.url && cur.links.none { it.url.equals(lk.url, true) })) return@launch
                     val saved = withContext(Dispatchers.IO) {
                         NotesRepo.updateLinkMeta(
                             g, note,
                             title = attempt.title.ifBlank { lk.title },
                             author = attempt.author.ifBlank { lk.author },
-                            cacheDir = noteCache()
+                            cacheDir = noteCache(),
+                            url = lk.url
                         )
                     }
                     notes = notes.map { if (it.itemId == saved.itemId) saved else it }.sortedWith(noteOrder)
@@ -1643,7 +1661,7 @@ class MainActivity : ComponentActivity() {
                 // 包括「标题拿到了但写回云端失败」：按临时失败继续重试
                 recordLinkFail(id, lk, attempt, t)
             } finally {
-                linkInFlight.remove(id)
+                linkInFlight.remove(flightKey)
                 scheduleLinkRetryTick()
             }
         }

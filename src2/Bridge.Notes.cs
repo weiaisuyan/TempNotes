@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -100,25 +100,18 @@ namespace TempNotes2
                         if (n != null)
                         {
                             string newText = Uri.UnescapeDataString(p[2]);
-                            if (n.Link != null && !string.IsNullOrEmpty(n.Link.Url))
-                            {
-                                // 已有链接：正文只改正文，别把链接再当正文解析一遍。
-                                // 用户如果又把同一个 URL 打进正文，显示层会隐藏，数据层只保留 Link.Url。
-                                n.Text = RemoveUrl(newText, n.Link.Url).Trim();
-                            }
-                            else
-                            {
-                                n.Text = newText;
-                                // 没有 link 的老笔记/新粘链接：拆成正文 + Link；
-                                // 拆完 Text 里只留用户正文，URL 进 Link.Url。
-                                TryMakeLinkCard(n);
-                            }
+                            // 已经成卡的 URL 又被人工打进正文（从卡片复制回来等）：先摘掉。
+                            string incoming = newText;
+                            foreach (var lk0 in NoteLinks.Get(n))
+                                if (!string.IsNullOrEmpty(lk0.Url)) incoming = RemoveUrl(incoming, lk0.Url);
+                            // 只审视「这次新加的那一段」：纯链接 / 分享文案才成卡（可多张，2860）；
+                            // 普通正文里夹的链接原样留在正文里。
+                            ApplyCoreLinksOnEdit(n, incoming);
                             n.DisplayText = "";   // 新版本不再用 display 拼链接卡
                             _store.TouchQuiet(n); _store.Save(); PushAll();
                             // 页面只在「编辑结束（失焦 / Ctrl+Enter）」时发一次 update，
                             // 所以这里文字为空就是真的清空了 —— 直接判空，不用定时器兜。
-                            if (string.IsNullOrWhiteSpace(n.Text) &&
-                                (n.Link == null || string.IsNullOrEmpty(n.Link.Url))) PruneIfEmpty(n.Id);
+                            if (string.IsNullOrWhiteSpace(n.Text) && !NoteLinks.HasAny(n)) PruneIfEmpty(n.Id);
                         }
                     }
                 return true;
@@ -126,35 +119,45 @@ namespace TempNotes2
 
             if (cmd == "setlink")
             {
-                    // setlink|id|<urlencoded 新链接>（空 = 去掉解析块）。
-                    // 只改 Link.Url；title/author 由解析器写，绝不动正文。
+                    // 旧命令（兼容旧页面）：setlink|id|<urlencoded 新链接>，把整条待办换成这一张卡。
+                    // 空 = 全部去掉。多卡请走 setlinks。
                     if (p.Length > 2)
                     {
                         var n = Find(p[1]);
                         if (n != null)
                         {
                             string rawUrl = Uri.UnescapeDataString(p[2]).Trim();
-                            bool needResolve = false;
-                            if (string.IsNullOrEmpty(rawUrl))
+                            var urls = new List<string>();
+                            if (rawUrl.Length > 0) urls.Add(rawUrl);
+                            SetNoteLinksFromUrls(n, urls);
+                        }
+                    }
+                return true;
+            }
+
+            if (cmd == "setlinks")
+            {
+                    // setlinks|id|<urlencoded JSON: [{"url":"..."},...]>
+                    // 编辑页一次提交整份链接列表（顺序 / 增删 / 改地址都在这）。
+                    // 同一个 URL 的旧卡保留解析好的 title/author；新增的排后台解析。
+                    if (p.Length > 2)
+                    {
+                        var n = Find(p[1]);
+                        if (n != null)
+                        {
+                            try
                             {
-                                n.Link = null;
-                                n.DisplayText = "";
+                                string json = Uri.UnescapeDataString(p[2]);
+                                var ser = new DataContractJsonSerializer(typeof(List<NoteLink>));
+                                List<NoteLink> incoming;
+                                using (var ms = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+                                    incoming = (List<NoteLink>)ser.ReadObject(ms);
+                                var urls = new List<string>();
+                                if (incoming != null)
+                                    foreach (var it in incoming) if (it != null) urls.Add(it.Url ?? "");
+                                SetNoteLinksFromUrls(n, urls);
                             }
-                            else
-                            {
-                                string clean = LinkResolver.CleanUrl(rawUrl);
-                                if (n.Link == null ||
-                                    !string.Equals(n.Link.Url, clean, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    n.Link = new NoteLink { Url = clean, Title = "", Author = "" };
-                                    n.DisplayText = "";
-                                    needResolve = true;
-                                }
-                                else n.Link.Url = clean;
-                            }
-                            _store.TouchQuiet(n); _store.Save(); PushAll();
-                            if (needResolve) QueueLinkEnrich(n.Id, n.Link.Url, "");
-                            if (n.Link == null && string.IsNullOrWhiteSpace(n.Text)) PruneIfEmpty(n.Id);
+                            catch (Exception ex) { _log("setlinks 解析失败 " + ex.Message); }
                         }
                     }
                 return true;
@@ -255,6 +258,23 @@ namespace TempNotes2
             }
 
             return false;
+        }
+
+        /// <summary>整份替换一条待办的链接列表（URL 去空去重，同 URL 旧卡保留 title/author），新链排后台补标题。</summary>
+        private void SetNoteLinksFromUrls(Note n, List<string> urls)
+        {
+            if (n == null) return;
+            var list = new List<NoteLink>();
+            if (urls != null)
+                foreach (var u in urls)
+                    if (!string.IsNullOrWhiteSpace(u)) list.Add(new NoteLink { Url = u.Trim(), Title = "", Author = "" });
+            NoteLinks.Set(n, list);
+            foreach (var lk in NoteLinks.Get(n))
+                if (string.IsNullOrEmpty(lk.Title) && string.IsNullOrEmpty(lk.Author))
+                    QueueLinkEnrich(n.Id, lk.Url, "");
+            n.DisplayText = "";
+            _store.TouchQuiet(n); _store.Save(); PushAll();
+            if (!NoteLinks.HasAny(n) && string.IsNullOrWhiteSpace(n.Text)) PruneIfEmpty(n.Id);
         }
     }
 }

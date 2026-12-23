@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -534,6 +534,7 @@ namespace TempNotes
             if (n.Attachments == null) n.Attachments = new List<Attachment>();
             if (n.Text == null) n.Text = "";
             if (n.Sort == 0) n.Sort = n.CreatedAt;
+            NoteLinks.Normalize(n);
         }
 
         private Note TryReadNote(string path)
@@ -748,6 +749,7 @@ namespace TempNotes
 
         private void WriteNoteFile(Note n)
         {
+            NoteLinks.Normalize(n);   // 写盘前把 link 镜像 = links[0]，旧版也能看到第一张卡
             WriteAtomic(NotePath(n.Id), NoteSer, n);
             _seen[NotePath(n.Id)] = LastWriteUtc(NotePath(n.Id));
             _written[n.Id] = Signature(n);
@@ -896,9 +898,9 @@ namespace TempNotes
               .Append(n.Text == null ? "" : n.Text).Append('|').Append(n.DisplayText ?? "")
               // 链接块的 url/title/author 也是笔记内容；不算进来，
               // 后台补标题时 Save() 会误判“没变化”，界面看着好了、磁盘上还是旧空值。
-              .Append('|').Append(n.Link == null ? "" : n.Link.Url ?? "")
-              .Append('|').Append(n.Link == null ? "" : n.Link.Title ?? "")
-              .Append('|').Append(n.Link == null ? "" : n.Link.Author ?? "");
+              .Append("|L").Append(NoteLinks.Get(n).Count);
+            foreach (var lk in NoteLinks.Get(n))
+              sb.Append('|').Append(lk.Url ?? "").Append('\u0001').Append(lk.Title ?? "").Append('\u0001').Append(lk.Author ?? "");
             return sb.ToString();
         }
 
@@ -1104,7 +1106,7 @@ namespace TempNotes
                     var n = Db.Notes[i];
                     if (n == null) { Db.Notes.RemoveAt(i); removed++; continue; }
                     if (n.Status == 2) continue;                                  // 回收站保留
-                    if (n.Link != null && !string.IsNullOrEmpty(n.Link.Url)) continue; // 只有链接也算有内容
+                    if (NoteLinks.HasAny(n)) continue;                            // 只有链接（一张或多张）也算有内容
                     if (!string.IsNullOrWhiteSpace(n.Text)) continue;              // 有文字
                     if (n.Attachments != null && n.Attachments.Count > 0) continue; // 有附件
                     MarkDeleted(n.Id, Math.Max(Note.NowMs(), n.UpdatedAt));   // 空卡片也别让它从别的机器"复活"

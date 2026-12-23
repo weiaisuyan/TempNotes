@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -264,7 +264,8 @@ namespace TempNotes2
                 updated = n.UpdatedAt,
                 sort = n.SortKey,
                 pinned = n.Pinned,
-                link = n.Link,
+                link = NoteLinks.Get(n).Count>0 ? NoteLinks.Get(n)[0] : null,
+                links = NoteLinks.Get(n),
                 atts = (n.Attachments ?? new List<Attachment>()).Select(a =>
                 {
                     // 老数据里 HEIC/HEIF 曾被存成 "file"（当时扩展名表里没有它们），
@@ -1553,12 +1554,12 @@ namespace TempNotes2
                     {
                         string mu = messages[i].Url;
                         note.Text = RemoveUrl(note.Text, mu);
-                        note.Link = new NoteLink
+                        NoteLinks.Set(note, new List<NoteLink> { new NoteLink
                         {
                             Url = LinkResolver.CleanUrl(mu),
                             Title = messages[i].TitleSeed ?? "",
                             Author = ""
-                        };
+                        } });
                     }
                     else if (!hasMedia && string.IsNullOrEmpty(messages[i].Url))
                     {
@@ -1697,17 +1698,19 @@ namespace TempNotes2
                         Note note = Find(u.Item1);
                         if (note == null) continue;                     // 用户已经删掉了，别复活
 
-                        if (note.Link != null && !string.IsNullOrEmpty(u.Item2))
+                        if (!string.IsNullOrEmpty(u.Item2))
                         {
-                            if (!string.Equals(note.Link.Url, LinkResolver.CleanUrl(u.Item2), StringComparison.OrdinalIgnoreCase))
-                                continue;
-                            note.Link.Title = LooksLikeUrl(u.Item3) ? "" : u.Item3;
-                            note.Link.Author = u.Item4;
+                            NoteLink hit = null;
+                            foreach (var lk in NoteLinks.Get(note))
+                                if (string.Equals(lk.Url, LinkResolver.CleanUrl(u.Item2), StringComparison.OrdinalIgnoreCase)) { hit = lk; break; }
+                            if (hit == null) continue;
+                            hit.Title = LooksLikeUrl(u.Item3) ? "" : u.Item3;
+                            hit.Author = u.Item4;
                             note.DisplayText = "";
                             try
                             {
-                                _eval("window.api.setNoteLink&&window.api.setNoteLink('" +
-                                      Js(note.Id) + "'," + LinkJson(note.Link) + ");");
+                                _eval("window.api.setNoteLinks&&window.api.setNoteLinks('" +
+                                      Js(note.Id) + "'," + LinksJson(note) + ");");
                             }
                             catch { }
                             n++;
@@ -1745,50 +1748,57 @@ namespace TempNotes2
             if (n == null) return;
             string raw = n.Text ?? "";
             if (raw.Length == 0) return;
-            // 用户自己写的 markdown 链接：别抢
-            if (raw.IndexOf("](http", StringComparison.OrdinalIgnoreCase) >= 0) return;
-            // 超长正文里夹一个链接：不自动拆，避免把整篇文章的正文当成链接标题
-            if (raw.Length > 4000) return;
-
-            string url = WeChatRecord.FirstUrl(raw);
-            if (string.IsNullOrEmpty(url)) return;
-
-            int at = raw.IndexOf(url, StringComparison.Ordinal);
-            string before = at > 0 ? raw.Substring(0, at).Trim() : "";
-            string after = raw.Substring(at + url.Length).Trim();
-
-            // 社交平台分享出来的文字，链接前那段往往是平台自带的「标题/正文」，
-            // 不是用户自己写的。把它作为首屏标题种子，正文留空；
-            // 其它网页则把链接前的文字当用户正文，避免把用户自己的话吞进只读区。
-            string seed = "";
-            if (IsSocialShareHost(url) && before.Length > 0 && before.Length <= 600)
-            {
-                seed = WeChatRecord.CleanShareTitle(before, url);
-                if (LooksLikeUrl(seed)) seed = "";
-                before = "";
-            }
-
-            string body = (before + (before.Length > 0 && after.Length > 0 ? "\n" : "") + after).Trim();
-            n.Text = body;
-            n.Link = new NoteLink { Url = LinkResolver.CleanUrl(url), Title = seed, Author = "" };
+            // 新规则（2860）：只有「这段内容的核心就是链接」（纯链接 / 分享文案）才成卡；
+            // 正文里顺带一条链接，留在正文里。
+            LinkScan scan = LinkCore.Analyze(raw);
+            if (scan == null) return;
+            n.Text = LinkCore.RemoveAdded("", raw);
             n.DisplayText = "";
-            QueueLinkEnrich(n.Id, n.Link.Url, seed);
+            AddCoreLinks(n, scan);
         }
 
-        /// <summary>这些站点的分享文案是平台生成的，链接前那段应当只读，不能混进正文。</summary>
-        private static bool IsSocialShareHost(string url)
+        /// <summary>把一次扫描到的链接加进这条待办（已有的同 URL 跳过），新链排后台补标题。</summary>
+        private void AddCoreLinks(Note n, LinkScan scan)
         {
-            try
+            if (n == null || scan == null) return;
+            var cur = new List<NoteLink>(NoteLinks.Get(n));
+            bool first = true;
+            for (int i = 0; i < scan.Urls.Count; i++)
             {
-                string host = new Uri(url, UriKind.Absolute).Host.ToLowerInvariant();
-                return host == "x.com" || host.EndsWith("twitter.com") || host == "t.co"
-                    || host == "b23.tv" || host.EndsWith("bilibili.com")
-                    || host == "v.douyin.com" || host.EndsWith("douyin.com")
-                    || host.EndsWith("iesdouyin.com")
-                    || host.EndsWith("weibo.com") || host.EndsWith("weibo.cn")
-                    || host.EndsWith("youtube.com") || host == "youtu.be";
+                string clean = LinkResolver.CleanUrl(scan.Urls[i]);
+                if (string.IsNullOrEmpty(clean)) continue;
+                bool exists = false;
+                for (int j = 0; j < cur.Count; j++)
+                    if (string.Equals(cur[j].Url, clean, StringComparison.OrdinalIgnoreCase)) { exists = true; break; }
+                if (exists) continue;
+                string seed = first ? (scan.Seed ?? "") : "";
+                if (LooksLikeUrl(seed)) seed = "";
+                cur.Add(new NoteLink { Url = clean, Title = seed, Author = "" });
+                QueueLinkEnrich(n.Id, clean, seed);
+                first = false;
             }
-            catch { return false; }
+            NoteLinks.Set(n, cur);
+        }
+
+        /// <summary>
+        /// 编辑保存（update）：只看「这次新加的那一段」，是纯链接/分享文案就摘出来成卡（可多张），
+        /// 否则整段当普通正文。
+        /// </summary>
+        private void ApplyCoreLinksOnEdit(Note n, string newText)
+        {
+            if (n == null) return;
+            string oldText = n.Text ?? "";
+            string added = LinkCore.AddedPart(oldText, newText);
+            LinkScan scan = LinkCore.Analyze(added);
+            if (scan == null)
+            {
+                n.Text = newText;
+                return;
+            }
+            n.Text = LinkCore.RemoveAdded(oldText, newText);
+            n.DisplayText = "";
+            // 新加的这段里已经成卡的 URL 别重复留在正文里
+            AddCoreLinks(n, scan);
         }
 
         /// <summary>把正文里同一个 URL 去掉；只用于链接已经单独存进 Link 的场景。</summary>
@@ -1822,17 +1832,19 @@ namespace TempNotes2
                 {
                     Note note = Find(noteId);
                     if (note == null) return;                       // 已经被删掉了，别复活
-                    if (note.Link == null) return;
-                    if (!string.Equals(note.Link.Url, url, StringComparison.OrdinalIgnoreCase)) return;
-                    if (note.Link.Title == title && note.Link.Author == author) return;
-                    note.Link.Title = title;
-                    note.Link.Author = author;
+                    NoteLink hit = null;
+                    foreach (var lk in NoteLinks.Get(note))
+                        if (string.Equals(lk.Url, url, StringComparison.OrdinalIgnoreCase)) { hit = lk; break; }
+                    if (hit == null) return;
+                    if (hit.Title == title && hit.Author == author) return;
+                    hit.Title = title;
+                    hit.Author = author;
                     note.DisplayText = "";                          // 旧字段不再参与显示
                     _store.Save();
                     try
                     {
-                        _eval("window.api.setNoteLink&&window.api.setNoteLink('" +
-                              Js(note.Id) + "'," + LinkJson(note.Link) + ");");
+                        _eval("window.api.setNoteLinks&&window.api.setNoteLinks('" +
+                              Js(note.Id) + "'," + LinksJson(note) + ");");
                     }
                     catch { }
                     _log("单条链接标题补全 " + url);
@@ -1853,6 +1865,19 @@ namespace TempNotes2
             return "{\"url\":" + JsonStr(l.Url ?? "") +
                    ",\"title\":" + JsonStr(l.Title ?? "") +
                    ",\"author\":" + JsonStr(l.Author ?? "") + "}";
+        }
+
+        /// <summary>整份链接列表的 JS 字面量（给 window.api.setNoteLinks 用）。</summary>
+        private static string LinksJson(Note n)
+        {
+            var sb = new StringBuilder("[");
+            var list = NoteLinks.Get(n);
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(LinkJson(list[i]));
+            }
+            return sb.Append(']').ToString();
         }
 
         /// <summary>标题位上一旦是 URL，就当成没解析出标题，别在卡片里把链接画两遍。</summary>
@@ -1967,18 +1992,23 @@ namespace TempNotes2
                 if (note == null) continue;
                 // 已经迁过的也修一次：老 display 的第一行有时本身就是一条 URL
                 // （t.co 短链、带不同参数的同一链接），不能把它当标题再显示一遍。
-                if (note.Link != null)
+                var have = NoteLinks.Get(note);
+                if (have.Count > 0)
                 {
-                    if (LooksLikeUrl(note.Link.Title) ||
-                        string.Equals(note.Link.Title, note.Link.Url, StringComparison.OrdinalIgnoreCase))
+                    foreach (var lk in have)
                     {
-                        note.Link.Title = "";
-                        n++;
+                        if (LooksLikeUrl(lk.Title) ||
+                            string.Equals(lk.Title, lk.Url, StringComparison.OrdinalIgnoreCase))
+                        {
+                            lk.Title = "";
+                            n++;
+                        }
+                        if (string.IsNullOrEmpty(lk.Title) &&
+                            string.IsNullOrEmpty(lk.Author) &&
+                            LinkCore.IsShareHost(lk.Url))
+                            needEnrich.Add(note);
                     }
-                    if (string.IsNullOrEmpty(note.Link.Title) &&
-                        string.IsNullOrEmpty(note.Link.Author) &&
-                        IsSocialShareHost(note.Link.Url))
-                        needEnrich.Add(note);
+                    NoteLinks.Normalize(note);
                     continue;
                 }
                 string text = note.Text ?? "";
@@ -2015,12 +2045,12 @@ namespace TempNotes2
                     }
                 }
 
-                note.Link = new NoteLink
+                NoteLinks.Set(note, new List<NoteLink> { new NoteLink
                 {
                     Url = LinkResolver.CleanUrl(url),
                     Title = title,
                     Author = author
-                };
+                } });
                 note.Text = RemoveUrl(text, url).Trim();
                 // 微信导入会在正文前写「[链接]」，那是导入标记，不是用户正文；
                 // 标题已经进了 Link.Title，这里把标记和重复的标题一起去掉。
@@ -2051,8 +2081,12 @@ namespace TempNotes2
             {
                 if (q >= 12) break;
                 Note live = Find(note.Id);
-                if (live == null || live.Link == null) continue;
-                QueueLinkEnrich(live.Id, live.Link.Url, "");
+                if (live == null) continue;
+                foreach (var lk in NoteLinks.Get(live))
+                {
+                    if (string.IsNullOrEmpty(lk.Title) && string.IsNullOrEmpty(lk.Author))
+                        QueueLinkEnrich(live.Id, lk.Url, "");
+                }
                 q++;
             }
             if (q > 0) _log("链接补解析排队 n=" + q);
@@ -2858,7 +2892,7 @@ namespace TempNotes2
                 var n = Find(noteId);
                 if (n == null) return;
                 if (n.Status == 2) return;                       // 回收站里不自动删
-                if (n.Link != null && !string.IsNullOrEmpty(n.Link.Url)) return;  // 只有链接的卡片也要留
+                if (NoteLinks.HasAny(n)) return;                                  // 只有链接（一张或多张）的卡片也要留
                 if (!string.IsNullOrWhiteSpace(n.Text)) return;   // 还有文字
                 if (n.Attachments != null && n.Attachments.Count > 0) return;  // 还有附件
                 // 还有「摘下来没彻底删」的附件：不能删这条待办，否则回收站里那些附件就没了宿主，
@@ -2985,6 +3019,7 @@ namespace TempNotes2
             [DataMember(Name = "sort")] public long sort { get; set; }
             [DataMember(Name = "pinned")] public bool pinned { get; set; }
             [DataMember(Name = "link", EmitDefaultValue = false)] public NoteLink link { get; set; }
+            [DataMember(Name = "links", EmitDefaultValue = false)] public List<NoteLink> links { get; set; }
             [DataMember(Name = "atts")] public List<AttDto> atts { get; set; }
         }
 

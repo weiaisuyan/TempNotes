@@ -1,4 +1,4 @@
-:root{
+﻿:root{
   --bg:#060606; --card:#2E3C37; --line:#44574F;
   --text:#EAF3EF; --muted:#A2B8B0; --accent:#4FBF95;
   /* 卡片＝一层很淡的白色透明玻璃，叠在背景上；不是实色块 */
@@ -574,6 +574,16 @@ body.batch .ring{opacity:0;visibility:hidden;pointer-events:none;transform:scale
 .linkedit input::selection{background:color-mix(in srgb,var(--accent) 28%,transparent)}
 .linkedit .lk-ro{margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid color-mix(in srgb,var(--text) 8%,transparent)}
 .linkedit .lk-ro .lk-author,.linkedit .lk-ro .lk-title{opacity:.86}
+/* 多张链接卡（2860）：每张一行，行间细分隔线；× 移除该卡，＋ 链接 加一张 */
+.linkedit .lk-row{padding-top:6px}
+.linkedit .lk-row + .lk-row{border-top:1px solid color-mix(in srgb,var(--text) 7%,transparent)}
+.linkedit .lk-line{display:flex;align-items:center;gap:6px}
+.linkedit .lk-line input{flex:1;min-width:0}
+.linkedit .lk-remove{flex:none;width:18px;height:18px;line-height:17px;text-align:center;border-radius:50%;
+  font-size:13px;color:var(--muted);cursor:pointer;user-select:none}
+.linkedit .lk-remove:hover{background:color-mix(in srgb,var(--text) 10%,transparent);color:var(--text)}
+.linkedit .lk-add{margin-top:6px;font-size:11px;color:var(--accent);cursor:pointer;user-select:none;opacity:.85}
+.linkedit .lk-add:hover{opacity:1}
 
 /* ===== Markdown 渲染态 =====
    pre-wrap 会把块之间的换行再画一遍，所以这里切回 normal；

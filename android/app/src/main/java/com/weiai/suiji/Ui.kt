@@ -996,7 +996,7 @@ internal fun SuijiApp(
     /** 附件管理态在卡片内重排附件顺序 */
     onReorderAttachments: (Note, List<String>) -> Unit = { _, _ -> },
     onCloseViewer: () -> Unit,
-    onSave: (String, String?) -> Unit,
+    onSave: (String, List<String>?) -> Unit,
     onEditorClose: () -> Unit,
     onUndo: () -> Unit,
     onCopyText: (String) -> Unit,
@@ -4539,14 +4539,7 @@ private fun LinkEditBlock(
     }
 }
 
-private fun isSocialHost(url: String): Boolean = runCatching {
-    val h = Uri.parse(url).host?.lowercase().orEmpty()
-    h == "x.com" || h.endsWith("twitter.com") || h == "t.co" ||
-        h == "b23.tv" || h.contains("bilibili.com") ||
-        h == "v.douyin.com" || h.contains("douyin.com") || h.contains("iesdouyin.com") ||
-        h.contains("weibo.com") || h.contains("weibo.cn") ||
-        h.contains("youtube.com") || h == "youtu.be"
-}.getOrDefault(false)
+private fun isSocialHost(url: String): Boolean = CoreLinks.isShareHost(url)
 
 private fun isUrlLike(v: String): Boolean {
     val t = v.trim()
@@ -4560,18 +4553,18 @@ private fun trimLinkAuthor(s: String): String {
 
 /** 正文只取用户写的 text；display 只给没有 text 的老数据兜底。 */
 private fun noteBody(note: Note): String {
-    val lk = note.link
-    if (lk == null) return note.text.ifBlank { note.display }
+    val ls = note.links.ifEmpty { listOfNotNull(note.link) }
+    if (ls.isEmpty()) return note.text.ifBlank { note.display }
     var t = note.text
-    if (lk.url.isNotBlank()) t = t.replace(lk.url, "")
+    for (lk in ls) if (lk.url.isNotBlank()) t = t.replace(lk.url, "")
     t = t.replace('\u00a0', ' ').trim()
     // 早期微信导入会在正文前留「[链接]」，那不是用户正文。
     t = Regex("^\\[(链接|Link)\\]\\s*", RegexOption.IGNORE_CASE).replace(t, "").trim()
-    val title = if (isUrlLike(lk.title)) "" else lk.title.replace(Regex("\\s+"), " ").trim()
+    val title = if (isUrlLike(ls[0].title)) "" else ls[0].title.replace(Regex("\\s+"), " ").trim()
     // 老数据可能把已经进 Link.Title 的原文还留在 text 里：只显示一次。
     if (title.isNotBlank() && t.replace(Regex("\\s+"), " ").trim() == title) return ""
     // 老分享卡片把平台导购文案写进了正文，解析标题又是同一段：按平台文案处理，不占正文。
-    if (title.isNotBlank() && isSocialHost(lk.url)) {
+    if (title.isNotBlank() && isSocialHost(ls[0].url)) {
         if (Regex("复制打开(抖音|快手|小红书)").containsMatchIn(t)) return ""
         val probe = t.take(16)
         if (probe.length >= 8 && title.contains(probe)) return ""
@@ -5063,7 +5056,7 @@ private fun NoteRow(
                     mutableStateOf(false)
                 }
                 if (bodyText.isNotBlank()) {
-                    val body = remember(note.itemId, note.text, note.display, note.link, query, ThemeEpoch) {
+                    val body = remember(note.itemId, note.text, note.display, note.link, note.links, query, ThemeEpoch) {
                         mdCached(bodyText, query)
                     }
                     Text(
@@ -5080,8 +5073,9 @@ private fun NoteRow(
                     )
                 }
 
-                note.link?.let { lk ->
-                    Spacer(Modifier.height(if (bodyText.isNotBlank()) 8.dp else 0.dp))
+                val cardLinks = note.links.ifEmpty { listOfNotNull(note.link) }
+                cardLinks.forEachIndexed { li, lk ->
+                    Spacer(Modifier.height(if (li == 0) (if (bodyText.isNotBlank()) 8.dp else 0.dp) else 6.dp))
                     LinkBlock(
                         link = lk,
                         query = query,
@@ -6669,7 +6663,7 @@ private fun EditorPage(
     state: EditorState,
     busy: Boolean,
     onClose: () -> Unit,
-    onSave: (String, String?) -> Unit,
+    onSave: (String, List<String>?) -> Unit,
     onEdit: () -> Unit,
     onDelete: (Note) -> Unit,
     onOpenFile: (Note, Att) -> Unit,
@@ -6730,11 +6724,13 @@ private fun EditorPage(
         lastPushAt = 0L
     }
 
-    var linkValue by remember(state.token) { mutableStateOf(note?.link?.url.orEmpty()) }
-    var showLinkEdit by remember(state.token) { mutableStateOf(note?.link != null) }
-    val hasLink = note?.link != null
-    val dirty = editing && (text != initialBody || showLinkEdit != hasLink ||
-        (showLinkEdit && linkValue.trim() != note?.link?.url.orEmpty()) ||
+    // 2860：一条待办可挂多张链接卡。编辑页每张一行，可改地址、可移除、可「＋ 链接」再加。
+    val oldLinks = remember(state.token) { note?.links?.ifEmpty { listOfNotNull(note.link) } ?: emptyList() }
+    val oldUrls = remember(state.token) { oldLinks.map { it.url } }
+    var linkRows by remember(state.token) { mutableStateOf(oldUrls) }
+    fun normUrls(l: List<String>): List<String> = l.map { it.trim() }.filter { it.isNotEmpty() }
+    val linksDirty = normUrls(linkRows) != oldUrls
+    val dirty = editing && (text != initialBody || linksDirty ||
         state.pending.isNotEmpty() || state.removed.isNotEmpty())
     var confirmDiscard by remember { mutableStateOf(false) }
     var colorOpen by remember { mutableStateOf(false) }
@@ -6797,12 +6793,9 @@ private fun EditorPage(
             if (editing) {
                 val canSave = dirty && !busy
                 TextButton(onClick = {
-                    val url = when {
-                        showLinkEdit -> linkValue.trim()
-                        note?.link != null -> ""   // 用户点了「移除」，要真的把 link 清掉
-                        else -> null
-                    }
-                    onSave(text, url)
+                    // 链接行没动 → null（后端只看这次新加的正文是否以链接为主体，自动成卡）；
+                    // 动过 → 整份列表以用户为准。
+                    onSave(text, if (linksDirty) normUrls(linkRows) else null)
                 }, enabled = canSave) {
                     Text(
                         "保存",
@@ -6846,16 +6839,15 @@ private fun EditorPage(
                             .padding(end = 14.dp, bottom = 10.dp)
                     )
                 }
-                if (showLinkEdit) {
+                linkRows.forEachIndexed { i, u ->
                     LinkEditBlock(
-                        value = linkValue,
-                        onValueChange = { linkValue = it },
-                        link = note?.link,
-                        onRemove = { linkValue = ""; showLinkEdit = false }
+                        value = u,
+                        onValueChange = { nv -> linkRows = linkRows.toMutableList().also { it[i] = nv } },
+                        link = oldLinks.firstOrNull { it.url == u.trim() },
+                        onRemove = { linkRows = linkRows.toMutableList().also { it.removeAt(i) } }
                     )
-                } else {
-                    FootAction("＋ 链接") { showLinkEdit = true }
                 }
+                FootAction("＋ 链接") { linkRows = linkRows + "" }
             }
             // 桌面端那套 Markdown 快捷语法：手机上收成一条可横滑的工具条，贴在键盘上方
             MarkdownBar(
@@ -6895,8 +6887,9 @@ private fun EditorPage(
                             color = Fg
                         )
                     }
-                    note?.link?.let { lk ->
-                        if (initialBody.isNotBlank()) Spacer(Modifier.height(8.dp))
+                    val roLinks = note?.links?.ifEmpty { listOfNotNull(note.link) } ?: emptyList()
+                    roLinks.forEachIndexed { li, lk ->
+                        if (initialBody.isNotBlank() || li > 0) Spacer(Modifier.height(if (li == 0) 8.dp else 6.dp))
                         LinkBlock(link = lk, query = "", done = false, onClick = { onOpenLink(lk.url) })
                     }
                 }

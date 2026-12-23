@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $work 'Core\Native') | Out-
 Get-ChildItem -LiteralPath $src -Filter 'Bridge*.cs' -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $work -Force
 }
-foreach ($f in @('Models.cs', 'Store.cs', 'DraftStore.cs', 'WeChatRecord.cs', 'LinkResolver.cs', 'OcrHelper.cs')) {
+foreach ($f in @('Models.cs', 'Store.cs', 'DraftStore.cs', 'WeChatRecord.cs', 'LinkResolver.cs', 'LinkCore.cs', 'OcrHelper.cs')) {
     Copy-Item -LiteralPath (Join-Path $src ('Core\' + $f)) -Destination (Join-Path $work 'Core') -Force
 }
 foreach ($f in @('ShellThumbnail.cs', 'RecycleBin.cs', 'Hotkey.cs')) {
@@ -34,7 +34,7 @@ $wpf = Join-Path $fw 'WPF'
     "$work\Bridge.cs" "$work\Bridge.UI.cs" "$work\Bridge.Notes.cs" "$work\Bridge.Files.cs" `
     "$work\Bridge.Trash.cs" "$work\Bridge.Settings.cs" "$work\Bridge.Draft.cs" `
     "$work\Core\Models.cs" "$work\Core\Store.cs" "$work\Core\DraftStore.cs" "$work\Core\WeChatRecord.cs" `
-    "$work\Core\LinkResolver.cs" "$work\Core\OcrHelper.cs" `
+    "$work\Core\LinkResolver.cs" "$work\Core\LinkCore.cs" "$work\Core\OcrHelper.cs" `
     "$work\Core\Native\ShellThumbnail.cs" "$work\Core\Native\RecycleBin.cs" "$work\Core\Native\Hotkey.cs"
 if ($LASTEXITCODE -ne 0) { throw "核心子集编译失败（EXIT=$LASTEXITCODE）" }
 

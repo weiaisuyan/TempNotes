@@ -1,4 +1,4 @@
-/* ============================================================
+﻿/* ============================================================
    随记 v2 · 前端  (build 2026-11-08-1410)
    JS → C#：chrome.webview.postMessage("cmd|a|b…")
    C# → JS：window.api.*
@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-var APPJS_VER = "2026-12-20-2853.5";
+var APPJS_VER = "2026-12-23-2853.6";
   window.__appjsVer = APPJS_VER;
 
   /* ---------- DOM ---------- */
@@ -291,9 +291,9 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
      只在内容真的变了之后重算一次。 */
   var _hayCache = {};
   function hayStamp(n) {
-    var lk = n.link || {};
-    return (n.updated || 0) + "|" + String(n.text || "").length + "|" + String(lk.url || "").length +
-      "|" + String(lk.title || "").length + "|" + ((n.atts || []).length);
+    var ls = linksOf(n), st = (n.updated || 0) + "|" + String(n.text || "").length + "|" + ((n.atts || []).length) + "|L" + ls.length;
+    for (var i = 0; i < ls.length; i++) st += "|" + String(ls[i].url || "").length + "," + String(ls[i].title || "").length + "," + String(ls[i].author || "").length;
+    return st;
   }
   function noteHaystack(n) {
     var key = n.id || "";
@@ -301,7 +301,7 @@ var settings = { palette: 9, topmost: false, autoStart: false, rightDone: true, 
     var c = _hayCache[key];
     if (c && c.stamp === stamp) return c.hay;
     var parts = [n.text || "", n.display || ""];
-    if (n.link) parts.push(n.link.title || "", n.link.author || "", n.link.url || "");
+    linksOf(n).forEach(function (lk) { parts.push(lk.title || "", lk.author || "", lk.url || ""); });
     (n.atts || []).forEach(function (a) { if (a && a.name) parts.push(a.name); });
     var hay = parts.join("\n").normalize("NFKC").toLowerCase().replace(/[\u0300-\u036f]/g, "");
     _hayCache[key] = { stamp: stamp, hay: hay };
@@ -2557,9 +2557,24 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   /* ---------- 正文 / 链接解析块 --------------
      数据层：text 永远只放用户正文，link 只放解析结果。
      老数据（没有 link）仍然回退到 display，保证升级当次不乱。 */
-  function linkOf(n) {
-    return (n && n.link && String(n.link.url || "").trim()) ? n.link : null;
+  // 一条待办的全部链接卡（2860）：links 数组优先；旧数据只有 link 时当一张。
+  function linksOf(n) {
+    var outp = [], seen = {};
+    if (!n) return outp;
+    var push = function (l) {
+      if (!l) return;
+      var u = String(l.url || "").trim();
+      if (!u) return;
+      var k = u.toLowerCase();
+      if (seen[k]) return;
+      seen[k] = 1;
+      outp.push(l);
+    };
+    if (n.links && n.links.length) for (var i = 0; i < n.links.length; i++) push(n.links[i]);
+    if (!outp.length && n.link) push(n.link);
+    return outp;
   }
+  function linkOf(n) { var a = linksOf(n); return a.length ? a[0] : null; }
   function trimAuthor(v) {
     var s = String(v || "").trim().replace(/^[@＠]+/, "");
     if (!s) return "";
@@ -2573,29 +2588,36 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
   function isSocialHost(url) {
     try {
       var h = new URL(String(url || "")).host.toLowerCase();
-      return h === "x.com" || /(^|\.)twitter\.com$/.test(h) || h === "t.co" ||
-        h === "b23.tv" || /(^|\.)bilibili\.com$/.test(h) ||
-        h === "v.douyin.com" || /(^|\.)douyin\.com$/.test(h) ||
-        h === "weibo.com" || h === "weibo.cn" ||
-        h === "youtube.com" || h === "youtu.be";
+      var hosts = ["x.com", "twitter.com", "t.co", "b23.tv", "bilibili.com", "bili2233.cn",
+        "v.douyin.com", "douyin.com", "iesdouyin.com", "xhslink.com", "xiaohongshu.com",
+        "weibo.com", "weibo.cn", "youtube.com", "youtu.be", "kuaishou.com", "v.kuaishou.com",
+        "mp.weixin.qq.com", "weixin.qq.com"];
+      for (var i = 0; i < hosts.length; i++) {
+        var x = hosts[i];
+        if (h === x || h.slice(-(x.length + 1)) === "." + x) return true;
+      }
+      return false;
     } catch (e) { return false; }
   }
   function bodyOf(n) {
     if (!n) return "";
-    if (linkOf(n)) {
+    var bLs = linksOf(n);
+    if (bLs.length) {
       var t = String(n.text || "");
-      var u = String(n.link.url || "");
-      if (u) t = t.split(u).join("");
+      for (var bi = 0; bi < bLs.length; bi++) {
+        var u = String(bLs[bi].url || "");
+        if (u) t = t.split(u).join("");
+      }
       t = t.replace(/\u00a0/g, " ").trim();
       // 早期微信导入会在正文前留「[链接]」，那不是用户正文，去掉后再判重。
       t = t.replace(/^\[(链接|Link)\]\s*/i, "").trim();
       // 老数据里 Text 可能还留着已经进 Link.Title 的那段原文：只显示一次，
       // 正文没有自己的字就不占位。新数据 Text 本来就只有用户正文。
-      var lt = isUrlText(n.link.title) ? "" : String(n.link.title || "").replace(/\s+/g, " ").trim();
+      var lt = isUrlText(bLs[0].title) ? "" : String(bLs[0].title || "").replace(/\s+/g, " ").trim();
       if (lt && t.replace(/\s+/g, " ").trim() === lt) return "";
       // 老分享卡片：平台把「6.10 复制打开抖音…」整段写进了正文，解析标题又是同一段。
       // 只要正文是平台导购文案、或开头就是标题的前 16 个字，就按平台文案处理，不当用户正文。
-      if (lt && isSocialHost(u)) {
+      if (lt && isSocialHost(String(bLs[0].url || ""))) {
         var tn = t.replace(/\s+/g, " ").trim();
         if (/复制打开(抖音|快手|小红书)/.test(tn)) return "";
         var probe = tn.slice(0, Math.min(16, tn.length));
@@ -2626,12 +2648,21 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
              '<div class="lk-url">' + esc(url) + '</div>' +
            '</div>';
   }
+  function linkCardsHtml(n, query) {
+    var ls = linksOf(n), h = "";
+    for (var i = 0; i < ls.length; i++) h += linkCardHtml(ls[i], query);
+    return h;
+  }
   function noteFullText(n) {
     var b = bodyOf(n);
-    var lk = linkOf(n);
-    if (!lk) return b;
-    var title = isUrlText(lk.title) ? "" : String(lk.title || "").trim();
-    return [b, lk.author || "", title, lk.url || ""].filter(Boolean).join("\n");
+    var ls = linksOf(n);
+    if (!ls.length) return b;
+    var parts = [b];
+    ls.forEach(function (lk) {
+      var title = isUrlText(lk.title) ? "" : String(lk.title || "").trim();
+      parts.push(lk.author || "", title, lk.url || "");
+    });
+    return parts.filter(Boolean).join("\n");
   }
 
   function render(animate) {
@@ -2664,12 +2695,11 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
       var atts = (n.atts && n.atts.length)
         ? '<div class="atts">' + n.atts.map(attHtml).join("") + '</div>' : "";
       // v2835：只渲染前 TEXT_LIMIT 个字符，整篇走「预览（N 字）」进大文本查看器
-      var lk = linkOf(n);
       var fullText = bodyOf(n);
       var clipped = fullText.length > TEXT_LIMIT;
       var shownText = clipped ? clipText(fullText, TEXT_LIMIT) : fullText;
       var textHtml = query ? hlText(shownText, query) : mdHtml(shownText);
-      var linkHtml = linkCardHtml(lk, query);
+      var linkHtml = linkCardsHtml(n, query);
       var justToggled = n.id === _toggleAnimId && n.status === _toggleAnimStatus;
 
       return '<div class="note' + (done?" done":"") + (n.id===selectedId?" selected":"") +
@@ -3713,8 +3743,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
 
     editingId = id;
     // 编辑态用 .linkedit 接管链接块，原来的只读块先藏起来，避免同一份标题/作者出现两次。
-    var oldLinkCard = card.querySelector(".linkcard");
-    if (oldLinkCard) oldLinkCard.style.display = "none";
+    var oldLinkCards = card.querySelectorAll(".linkcard");
+    for (var oc = 0; oc < oldLinkCards.length; oc++) oldLinkCards[oc].style.display = "none";
     // 编辑态显示 **原始 Markdown 源**（不是渲染后的 HTML）：
     // 直接把 contenteditable 挂在渲染结果上，保存时 innerText 会丢掉 # * ` 这些标记。
     textEl.classList.remove("md");
@@ -3726,76 +3756,132 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     r.selectNodeContents(textEl); r.collapse(false);
     var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
 
-    // 链接块：解析出的标题/作者只读，放在最上面；URL 单独一行可编辑。
-    var lk = linkOf(n);
-    var linkBox = null, urlInput = null, urlOld = lk ? String(lk.url || "") : "";
-    if (lk) {
-      linkBox = document.createElement("div");
-      linkBox.className = "linkedit";
-      var rTitle = (!isUrlText(lk.title) && lk.title) ? String(lk.title) : "";
-      var rAuthor = lk.author ? trimAuthor(lk.author) : "";
+    // 链接块（2860）：一条待办可挂多张链接卡。每行 = 已解析标题/作者（只读）+ URL 输入框 + ×；
+    // 底部「＋ 链接」加一行。结束编辑时整份走 setlinks 提交（顺序/增删/改地址都在这）。
+    var oldLinks = linksOf(n);
+    var oldUrls = oldLinks.map(function (l) { return String(l.url || ""); });
+    var linkRows = oldLinks.map(function (l) { return { title: l.title || "", author: l.author || "", url: String(l.url || "") }; });
+    var linkBox = document.createElement("div");
+    linkBox.className = "linkedit";
+    textEl.parentNode.insertBefore(linkBox, textEl.nextSibling);
+    // 冒泡阶段才拦（must be false）：捕获阶段 stopPropagation 会把事件在到达「＋ 链接」/「×」按钮之前掐断，
+    // 按钮自己的 click 监听永远收不到（上一版单链接编辑块留下的写法，真机鼠标点击实测踩到）。
+    ["mousedown", "pointerdown", "click"].forEach(function (ev) {
+      linkBox.addEventListener(ev, function (e) { e.stopPropagation(); }, false);
+    });
+    // 鼠标点「＋ 链接」/「×」/标题区时别让正文先失焦：一失焦 blur 处理器就把整个编辑页关掉，
+    // 结果是「点了＋ 链接没反应、直接退出编辑」。输入框本身照常聚焦。
+    linkBox.addEventListener("mousedown", function (e) {
+      var tg = e.target;
+      if (tg && tg.classList && tg.classList.contains("linkurl")) return;
+      e.preventDefault();
+    }, true);
+    var linkRowHtml = function (r, i) {
+      var rTitle = (!isUrlText(r.title) && r.title) ? String(r.title) : "";
+      var rAuthor = r.author ? trimAuthor(r.author) : "";
       var roHtml = (rTitle || rAuthor)
         ? '<div class="lk-title">' +
             (rAuthor ? '<span class="lk-author">【' + esc(rAuthor) + '】</span>' : '') +
             (rTitle ? esc(rTitle) : '') +
           '</div>'
         : "";
-      linkBox.innerHTML =
-        (roHtml ? '<div class="lk-ro">' + roHtml + '</div>' : '') +
-        '<div class="lk-label">链接</div>' +
-        '<input class="linkurl" type="text" spellcheck="false" value="' + esc(urlOld) + '" />';
-      textEl.parentNode.insertBefore(linkBox, textEl.nextSibling);
-      urlInput = linkBox.querySelector(".linkurl");
-      ["mousedown", "pointerdown", "click"].forEach(function (ev) {
-        linkBox.addEventListener(ev, function (e) { e.stopPropagation(); }, true);
+      return '<div class="lk-row" data-i="' + i + '">' +
+               (roHtml ? '<div class="lk-ro">' + roHtml + '</div>' : '') +
+               '<div class="lk-line">' +
+                 '<input class="linkurl" type="text" spellcheck="false" placeholder="粘贴或输入链接" value="' + esc(r.url) + '" />' +
+                 '<span class="lk-remove" data-i="' + i + '" title="移除这张卡">×</span>' +
+               '</div>' +
+             '</div>';
+    };
+    var linkSync = function () {
+      var ins = linkBox.querySelectorAll(".linkurl");
+      for (var i = 0; i < ins.length && i < linkRows.length; i++) linkRows[i].url = ins[i].value;
+    };
+    var linkPaint = function () {
+      var h = "";
+      for (var i = 0; i < linkRows.length; i++) h += linkRowHtml(linkRows[i], i);
+      h += '<div class="lk-add">＋ 链接</div>';
+      linkBox.innerHTML = h;
+      var ins = linkBox.querySelectorAll(".linkurl");
+      for (var j = 0; j < ins.length; j++) {
+        ins[j].addEventListener("keydown", function (e) {
+          if (e.key === "Enter") { e.preventDefault(); finish(true); }
+          if (e.key === "Escape") { e.preventDefault(); finish(false); }
+          e.stopPropagation();
+        });
+        ins[j].addEventListener("blur", function () {
+          setTimeout(function () {
+            if (!editingId || editingId !== id) return;
+            var a = document.activeElement;
+            if (a && (a === textEl || textEl.contains(a) || linkBox.contains(a))) return;
+            finish(true);
+          }, 0);
+        });
+      }
+      var addBtn = linkBox.querySelector(".lk-add");
+      if (addBtn) addBtn.addEventListener("click", function () {
+        linkSync();
+        linkRows.push({ title: "", author: "", url: "" });
+        linkPaint();
+        var ins2 = linkBox.querySelectorAll(".linkurl");
+        if (ins2.length) ins2[ins2.length - 1].focus();
       });
-      urlInput.addEventListener("keydown", function (e) {
-        if (e.key === "Enter") { e.preventDefault(); finish(true); }
-        if (e.key === "Escape") { e.preventDefault(); finish(false); }
-        e.stopPropagation();
-      });
-    }
+      var rms = linkBox.querySelectorAll(".lk-remove");
+      for (var k = 0; k < rms.length; k++) {
+        rms[k].addEventListener("click", function (e) {
+          e.stopPropagation();
+          linkSync();
+          var idx = parseInt(this.getAttribute("data-i"), 10);
+          if (idx >= 0 && idx < linkRows.length) linkRows.splice(idx, 1);
+          linkPaint();
+          // 被删的输入框如果正拿着焦点，重画后焦点会掉到 body 触发 blur 收掉编辑页；留在编辑区里。
+          var leftIns = linkBox.querySelectorAll(".linkurl");
+          if (leftIns.length && leftIns[Math.min(idx, leftIns.length - 1)]) leftIns[Math.min(idx, leftIns.length - 1)].focus();
+          else { try { textEl.focus(); } catch (eF) {} }
+        });
+      }
+    };
+    linkPaint();
 
     var finishing = false;
     var finish = function (commit) {
       if (editingId !== id || finishing) return;
       finishing = true;
       var nt = textEl.innerText.replace(/\u00a0/g, " ").replace(/\r\n/g, "\n").trim();
-      var newUrl = urlInput ? urlInput.value.trim() : null;
+      linkSync();
+      var urlsNow = [];
+      for (var i = 0; i < linkRows.length; i++) {
+        var u = String(linkRows[i].url || "").trim();
+        if (u) urlsNow.push(u);
+      }
       editingId = null;
       textEl.removeAttribute("contenteditable");
       textEl.classList.add("md");
       textEl.innerHTML = mdHtml(commit ? nt : bodyOf(n));
       textEl.style.display = (commit ? nt : bodyOf(n)) ? "" : "none";
       if (linkBox && linkBox.parentNode) linkBox.parentNode.removeChild(linkBox);
-      if (oldLinkCard) oldLinkCard.style.display = "";
+      for (var oc2 = 0; oc2 < oldLinkCards.length; oc2++) oldLinkCards[oc2].style.display = "";
 
       if (commit) {
-        // 正文和链接分开提交：正文走 update，链接走 setlink，互不覆盖。
+        // 正文和链接分开提交：正文走 update，链接整份走 setlinks，互不覆盖。
         if (nt !== (n.text || "")) {
           send("update|" + id + "|" + encodeURIComponent(nt));
         }
-        if (newUrl !== null && newUrl !== urlOld) {
-          send("setlink|" + id + "|" + encodeURIComponent(newUrl));
+        var changed = urlsNow.length !== oldUrls.length;
+        for (var ci = 0; ci < urlsNow.length && !changed; ci++) if (urlsNow[ci] !== oldUrls[ci]) changed = true;
+        if (changed) {
+          send("setlinks|" + id + "|" + encodeURIComponent(JSON.stringify(urlsNow.map(function (u) { return { url: u }; }))));
         }
       }
     };
 
     // 点进链接输入框时正文会先 blur；等一拍再看 activeElement，
-    // 焦点还在链接输入里就不结束编辑，否则用户根本改不了 URL。
+    // 焦点还在链接块里就不结束编辑，否则用户根本改不了 URL。
     textEl.addEventListener("blur", function () {
       setTimeout(function () {
         if (!editingId || editingId !== id) return;
         var a = document.activeElement;
-        if (a && (a === urlInput || textEl.contains(a))) return;
-        finish(true);
-      }, 0);
-    });
-    if (urlInput) urlInput.addEventListener("blur", function () {
-      setTimeout(function () {
-        if (!editingId || editingId !== id) return;
-        var a = document.activeElement;
-        if (a && (a === textEl || textEl.contains(a))) return;
+        if (a && (a === textEl || textEl.contains(a) || linkBox.contains(a))) return;
         finish(true);
       }, 0);
     });
@@ -4885,14 +4971,40 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
         var n = find(id);
         if (!n) return false;
         if (editingId === id) return false;
+        n.links = link ? [link] : null;
         n.link = link || null;
         var card = listEl.querySelector('.note[data-id="' + id + '"]');
         if (!card) return false;
         var host = card.querySelector(".body");
         if (!host) return false;
-        var old = host.querySelector(".linkcard");
-        if (old) old.parentNode.removeChild(old);
-        var html = linkCardHtml(linkOf(n), query);
+        var olds = host.querySelectorAll(".linkcard");
+        for (var oi = 0; oi < olds.length; oi++) if (olds[oi].parentNode) olds[oi].parentNode.removeChild(olds[oi]);
+        var html = linkCardsHtml(n, query);
+        if (html) {
+          var textEl = host.querySelector("[data-act='text']");
+          if (textEl) textEl.insertAdjacentHTML("afterend", html);
+          else host.insertAdjacentHTML("afterbegin", html);
+        }
+        try { syncExpand(card); } catch (e1) { diag("L4581", e1); }
+        try { reportAllAtts(true); } catch (e2) { diag("L4582", e2); }
+        return true;
+      } catch (e) { return false; }
+    },
+    /* 整份链接列表（多卡）：编辑页 setlinks 之后 / 后台补标题回推，都只重画这张卡的链接块。 */
+    setNoteLinks: function (id, links) {
+      try {
+        var n = find(id);
+        if (!n) return false;
+        if (editingId === id) return false;
+        n.links = (links && links.length) ? links : null;
+        n.link = n.links ? n.links[0] : null;
+        var card = listEl.querySelector('.note[data-id="' + id + '"]');
+        if (!card) return false;
+        var host = card.querySelector(".body");
+        if (!host) return false;
+        var olds = host.querySelectorAll(".linkcard");
+        for (var oi = 0; oi < olds.length; oi++) if (olds[oi].parentNode) olds[oi].parentNode.removeChild(olds[oi]);
+        var html = linkCardsHtml(n, query);
         if (html) {
           var textEl = host.querySelector("[data-act='text']");
           if (textEl) textEl.insertAdjacentHTML("afterend", html);
@@ -5794,6 +5906,10 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     if (!uri) { try { uri = dt.getData("URL") || dt.getData("text/x-moz-url") || dt.getData("DownloadURL") || ""; } catch (e4) { diag("L5389", e4); } }
     var link = htmlLinkOf(html);
     var url = firstUrlIn(uri) || firstUrlIn(plain) || (link ? link.url : "");
+    if (url && isSocialHost(url)) {
+      // 分享文案（抖音/小红书/B站…）原样返回：整段交 C# CoreLinks 转链接卡，别包成 md 链接
+      return (plain || "").trim() || url;
+    }
     if (url) {
       var title = (link && link.title) || "";
       if (!title) {
@@ -5833,6 +5949,8 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var link = htmlLinkOf(html);
     var url = (link && link.url) || firstUrlIn(plain) || "";
     if (!url) return;
+    // 抖音/小红书/B站等分享文案：原样粘贴，保存时由 CoreLinks 拆成链接卡片（别包成 md 链接）
+    if (isSocialHost(url)) return;
     if (plain.length > 600) return;
     var rest = plain.split(url).join(" ").replace(/\s+/g, " ").trim();
     if (rest.length > 120) return;
@@ -6006,6 +6124,7 @@ var _dragKind = "file";   // "file" | "text"：这一轮拖进来的是文件还
     var link = html ? htmlLinkOf(html) : null;
     var url = (link && link.url) || firstUrlIn(plain) || "";
     if (!url) return "";
+    if (isSocialHost(url)) return "";   // 分享文案原样进输入框，保存时转链接卡
     if (plain.length > 600) return "";
     var rest = plain.split(url).join(" ").replace(/\s+/g, " ").trim();
     if (rest.length > 120) return "";
